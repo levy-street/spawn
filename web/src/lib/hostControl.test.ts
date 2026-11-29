@@ -2155,13 +2155,14 @@ describe("HostControlClient reconnect backoff", () => {
     client.close();
   });
 
-  test("Retry, a pin change and a wake still try at once, and the schedule carries on", async () => {
+  test("Retry and a pin change try at once every time; a wake only once; the schedule carries on", async () => {
     const client = unsignedClient();
     client.connect();
     await refuseOffers(4);
 
     // Retry, and a pin change, both reach the client as retryConnection(). It
-    // opens a socket without waiting out the 8 s the last failure earned.
+    // opens a socket without waiting out the 8 s the last failure earned, and
+    // does so every time it is asked, working connection or not.
     let { ws, offer } = await acceptAndOffer();
     ws.receive({
       type: "rtc.status",
@@ -2179,22 +2180,131 @@ describe("HostControlClient reconnect backoff", () => {
       status: "unavailable",
       ...metadata,
     });
-    expect(Math.abs(delayUntilNextSocket() - plainDelay(5))).toBeLessThanOrEqual(1);
+    sockets = FakeWebSocket.instances.length;
+    client.retryConnection();
+    expect(FakeWebSocket.instances).toHaveLength(sockets + 1);
+    ({ ws, offer } = await acceptAndOffer());
+    ws.receive({
+      type: "rtc.status",
+      session_id: offer.session_id,
+      status: "unavailable",
+      ...metadata,
+    });
+    expect(Math.abs(delayUntilNextSocket() - plainDelay(6))).toBeLessThanOrEqual(1);
 
-    // The page becoming visible, or the network returning, while a lost
-    // socket waits for its turn: redialNow opens one at once.
-    for (const wake of [
-      () => document.dispatchEvent(new Event("visibilitychange")),
-      () => window.dispatchEvent(new Event("online")),
-    ]) {
-      FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
-      sockets = FakeWebSocket.instances.length;
-      wake();
-      expect(FakeWebSocket.instances).toHaveLength(sockets + 1);
-    }
+    // The page becoming visible while a lost socket waits for its turn opens
+    // one at once. The network returning straight after, with nothing having
+    // worked in between, leaves the wait alone (#176).
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
+    sockets = FakeWebSocket.instances.length;
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(FakeWebSocket.instances).toHaveLength(sockets + 1);
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
+    sockets = FakeWebSocket.instances.length;
+    window.dispatchEvent(new Event("online"));
+    expect(FakeWebSocket.instances).toHaveLength(sockets);
+    expect(Math.abs(delayUntilNextSocket() - plainDelay(8))).toBeLessThanOrEqual(1);
+
+    // Retry still tries at once after the wake's attempt is spent.
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
+    sockets = FakeWebSocket.instances.length;
+    client.retryConnection();
+    expect(FakeWebSocket.instances).toHaveLength(sockets + 1);
     // The schedule is where the failures left it.
     FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
-    expect(Math.abs(delayUntilNextSocket() - plainDelay(8))).toBeLessThanOrEqual(1);
+    expect(Math.abs(delayUntilNextSocket() - plainDelay(10))).toBeLessThanOrEqual(1);
+    client.close();
+  });
+
+  test("a wake while a wait is pending: once at once, then not until the connection works", async () => {
+    const client = unsignedClient();
+    client.connect();
+    await refuseOffers(2);
+    // The socket the last wait opened is lost too: 2 s to the next attempt.
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
+    let sockets = FakeWebSocket.instances.length;
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(FakeWebSocket.instances).toHaveLength(sockets + 1);
+
+    // That attempt fails as well. A second wake, with nothing having worked
+    // since the first, leaves the 4 s wait it earned exactly where it was.
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
+    sockets = FakeWebSocket.instances.length;
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("pageshow"));
+    expect(FakeWebSocket.instances).toHaveLength(sockets);
+    expect(Math.abs(delayUntilNextSocket() - plainDelay(3))).toBeLessThanOrEqual(1);
+    // A 4010 shares the same single attempt at once: it waits its turn too.
+    FakeWebSocket.instances.at(-1).onopen?.();
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 4010 });
+    expect(Math.abs(delayUntilNextSocket() - plainDelay(4))).toBeLessThanOrEqual(1);
+
+    // The connection works: the daemon's hello. When it is lost, the next
+    // wake tries at once again.
+    const { pc } = await acceptAndOffer();
+    hello(pc);
+    expect(client.getState()).toBe("ready");
+    pc.channel.onclose?.();
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
+    sockets = FakeWebSocket.instances.length;
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(FakeWebSocket.instances).toHaveLength(sockets + 1);
+    client.close();
+  });
+
+  test("a spent wake hands a silent socket to the schedule instead of redialing it at once", async () => {
+    const client = new HostControlClient(hostId, {
+      reconnectRandom: () => 0.5,
+      silenceSuspectMs: 1_000,
+    });
+    client.connect();
+    await refuseOffers(2);
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
+    document.dispatchEvent(new Event("visibilitychange"));
+    // The wake's one redial: a socket that claims to open and then hears
+    // nothing, the shape a sleep leaves behind.
+    const silent = FakeWebSocket.instances.at(-1);
+    silent.onopen?.();
+    jest.advanceTimersByTime(5_000);
+    const sockets = FakeWebSocket.instances.length;
+    window.dispatchEvent(new Event("online"));
+    expect(FakeWebSocket.instances).toHaveLength(sockets);
+    expect(Math.abs(delayUntilNextSocket() - plainDelay(3))).toBeLessThanOrEqual(1);
+    expect(silent.closeCalls).toEqual([{ code: undefined, reason: undefined }]);
+    client.close();
+  });
+
+  test("a wake that keeps coming no longer sets the pace: the gaps grow to the cap", () => {
+    // Any signal that skips the wait and repeats faster than the backoff held
+    // the attempts at its own pace, for as long as nothing worked: here a
+    // wake every three seconds, and every attempt refused.
+    const client = unsignedClient();
+    client.connect();
+    const openedAt: number[] = [];
+    let handled = 0;
+    const refuseNewSockets = () => {
+      while (handled < FakeWebSocket.instances.length) {
+        const ws = FakeWebSocket.instances[handled++];
+        openedAt.push(Date.now());
+        ws.onerror?.();
+        ws.onclose?.({ code: 1006 });
+      }
+    };
+    refuseNewSockets();
+    for (let elapsed = 500; elapsed <= 10 * 60_000; elapsed += 500) {
+      jest.advanceTimersByTime(500);
+      refuseNewSockets();
+      if (elapsed % 3_000 === 0) {
+        window.dispatchEvent(new Event("online"));
+        refuseNewSockets();
+      }
+    }
+    const gaps = openedAt.slice(1).map((at, index) => at - openedAt[index]);
+    // One wake tried at once; after it the schedule alone decides, and it
+    // holds at its cap.
+    expect(gaps.slice(-10).every((gap) => Math.abs(gap - schedule.cap) <= 500)).toBe(true);
+    expect(openedAt.length).toBeLessThan(30);
     client.close();
   });
 

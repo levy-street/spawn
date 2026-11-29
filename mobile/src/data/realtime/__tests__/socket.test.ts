@@ -307,6 +307,58 @@ describe("ReconnectingSocket", () => {
     socket.close();
   });
 
+  it("cuts a wait short once for a reopen, and not again until a socket proves useful", async () => {
+    // A reopen (foreground, a network change) that reaches a socket waiting
+    // to retry used to start it at once every time: a signal that kept coming
+    // held the attempts at its own pace for as long as nothing worked (#176).
+    const { socket, sockets } = harness(0.5);
+    socket.connect();
+    await flushPromises();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      sockets.at(-1)?.serverClose();
+      await delayUntilNextSocket(sockets);
+    }
+    sockets.at(-1)?.serverClose();
+    expect(socket.state).toBe("reconnecting");
+    socket.connect();
+    await flushPromises();
+    expect(sockets).toHaveLength(5);
+
+    // That attempt fails too. The next reopen leaves the 15 s wait it earned
+    // exactly where it was.
+    sockets.at(-1)?.serverClose();
+    socket.connect();
+    socket.connect();
+    await flushPromises();
+    expect(sockets).toHaveLength(5);
+    expect(await delayUntilNextSocket(sockets)).toBe(SOCKET_TIMING.reconnectCapMs);
+
+    // A 4010 shares the same single reopen at once: it waits its turn too.
+    sockets.at(-1)?.serverClose(4010);
+    await flushPromises();
+    expect(sockets).toHaveLength(6);
+    expect(await delayUntilNextSocket(sockets)).toBe(SOCKET_TIMING.reconnectCapMs);
+
+    // The owner's explicit reconnect is still at once, every time.
+    sockets.at(-1)?.serverClose();
+    socket.hardReconnect();
+    await flushPromises();
+    expect(sockets).toHaveLength(8);
+    sockets.at(-1)?.serverClose();
+    socket.hardReconnect();
+    await flushPromises();
+    expect(sockets).toHaveLength(9);
+
+    // A socket that proves useful gives the next reopen back.
+    sockets.at(-1)?.open();
+    sockets.at(-1)?.message('{"type":"ping","ts":1}');
+    sockets.at(-1)?.serverClose();
+    socket.connect();
+    await flushPromises();
+    expect(sockets).toHaveLength(10);
+    socket.close();
+  });
+
   it("backs off a refused handshake (error, then close) as before", async () => {
     const { socket, sockets } = harness(0.5);
     socket.connect();

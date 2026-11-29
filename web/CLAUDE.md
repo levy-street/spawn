@@ -145,9 +145,13 @@ from the catalogue. Every claim about spawnd survives a diff against
   over only once the connection has worked: the daemon's hello, a resume the
   server confirmed, or the peer connecting. Being accepted proves nothing —
   the server sends `rtc.config` at once, daemon or no daemon — and neither
-  does a ping or an error frame (#176). Retry, a pin change and a wake still
-  try at once, without starting the wait over. A 4010 close reopens at once,
-  but not twice in a row without a working connection in between.
+  does a ping or an error frame (#176). Retry and a pin change still try at
+  once, every time, without starting the wait over. A wake (the page shown,
+  the network back, the machine resumed) or a 4010 close tries at once only
+  once between working connections; after that it leaves the pending wait
+  alone. `watchSuspendResume` (`lib/ws.ts`) takes a late timer for a resumed
+  machine only while the page is showing: a browser runs a hidden page's
+  timers about once a minute.
   Read `docs/DEVICE_CONNECTIONS.md` before changing attachment or control rules.
 
 ## Account settings

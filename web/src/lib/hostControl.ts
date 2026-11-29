@@ -400,9 +400,11 @@ export class HostControlClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // Grows with every failed attempt; only `connectionWorks` sets it back.
   private reconnectAttempt = 0;
-  // A 4010 close (the server lost its subscription) earns one reopen at once.
-  // A second one with no working connection since waits like any failure.
-  private immediateReopenUsed = false;
+  // One attempt made at once, outside the backoff, is allowed until the
+  // connection works again: a 4010 close's reopen (the server lost its
+  // subscription), or a wake's redial. Once it is spent, both wait their turn
+  // on the schedule; only `connectionWorks` gives it back (#176).
+  private immediateRetryUsed = false;
   private connectionAttempt = 0;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private signalWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1889,11 +1891,12 @@ export class HostControlClient {
         return;
       }
       if (action === "reconnect_immediately") {
-        // The first reopens at once, as a 4010 always has. A second with no
-        // working connection since reopens the same way, on the schedule.
-        if (this.immediateReopenUsed && this.reconnectTimer) return;
-        const delay = this.immediateReopenUsed ? this.nextReconnectDelay() : 0;
-        this.immediateReopenUsed = true;
+        // The first reopens at once, as a 4010 always has. Once the one
+        // attempt at once is spent (by a 4010 or a wake) with no working
+        // connection since, it reopens the same way, on the schedule.
+        if (this.immediateRetryUsed && this.reconnectTimer) return;
+        const delay = this.immediateRetryUsed ? this.nextReconnectDelay() : 0;
+        this.immediateRetryUsed = true;
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
           this.openWebSocket();
@@ -2898,15 +2901,29 @@ export class HostControlClient {
   /**
    * Evidence that the connection works: the daemon's hello, a resume the
    * server confirmed, or the peer reaching connected. Only this restarts the
-   * reconnect backoff. A deliberate restart (Retry, a pin change, a wake) may
-   * still try at once, but leaves the schedule where it was.
+   * reconnect backoff, and only this gives back the one attempt at once. Retry
+   * and a pin change (`retryConnection`) still try at once every time, and a
+   * wake once; none of them moves the schedule.
    */
   private connectionWorks(): void {
     this.reconnectAttempt = 0;
-    this.immediateReopenUsed = false;
+    this.immediateRetryUsed = false;
   }
 
+  /**
+   * A wake's redial: at once, the first time since the connection last worked.
+   * After that a wake leaves the pending reconnect, or an attempt still under
+   * way, exactly as it is, and a silent socket that only claims to be open
+   * waits its turn on the schedule like any failure. A signal that keeps
+   * coming (a background tab's throttled suspend watch, a flapping network)
+   * can then no longer hold the attempts at its own pace (#176).
+   */
   private redialNow(): void {
+    if (this.immediateRetryUsed) {
+      if (this.ws?.readyState === WebSocket.OPEN) this.scheduleReconnect();
+      return;
+    }
+    this.immediateRetryUsed = true;
     const ws = this.ws;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
@@ -2953,7 +2970,8 @@ export class HostControlClient {
     window.addEventListener("online", this.onWake);
     window.addEventListener("pageshow", this.onWake);
     // The desktop shell's webview sleeps and wakes with the machine without
-    // firing any of the three events above; the clock jump always arrives.
+    // firing any of the three events above; the clock jump arrives, and
+    // counts while the page is showing (a hidden page's timers are throttled).
     this.stopSuspendWatch = watchSuspendResume(this.onWake);
   }
 

@@ -124,8 +124,10 @@ export class ReconnectingSocket<Outbound = unknown> {
   private watchdogStarted = false;
   // Set once the current socket has proved useful (`provesUseful`).
   private provenUseful = false;
-  // A 4010 close (the server lost its subscription) earns one reopen at once.
-  // A second one before any socket has proved useful waits like any failure.
+  // One reopen at once outside the backoff is allowed until a socket proves
+  // useful: a 4010 close's (the server lost its subscription), or a `connect`
+  // that cuts a pending wait short (foreground, a network change). Once it is
+  // spent, both wait their turn like any failure (#176).
   private immediateReopenUsed = false;
   private closeInfoValue: SocketCloseInfo | null = null;
   private readonly stateListeners = new Set<Listener<SocketState>>();
@@ -177,6 +179,13 @@ export class ReconnectingSocket<Outbound = unknown> {
   connect(): void {
     if (this.stateValue === "open" || this.stateValue === "connecting") {
       return;
+    }
+    // A wait is under way. Cutting it short is the one reopen at once; after
+    // that the pending attempt stands until a socket proves useful.
+    // `hardReconnect` is the owner's explicit retry and is never held back.
+    if (this.reconnectTimer !== null) {
+      if (this.immediateReopenUsed) return;
+      this.immediateReopenUsed = true;
     }
 
     this.intentionallyClosed = false;

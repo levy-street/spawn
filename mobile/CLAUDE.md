@@ -66,10 +66,13 @@ scripts/, docs/   build helpers and app-specific notes
   proof the socket is useful (`provesUseful`), never because it opened (#176):
   for the host and session signalling sockets a resume the server confirmed or
   the daemon's word that its peer connected, for alerts the server's keepalive
-  (sent only after 25 seconds open) or any event. A 4010 close reopens at
-  once, but not twice in a row without a useful socket in between. Opening on
-  the owner's request (`connect`, `hardReconnect`) is still immediate. The
-  host transport's own reconnect budget (`terminal/transport/`) is separate.
+  (sent only after 25 seconds open) or any event. A 4010 close, or a
+  `connect` that reaches a socket waiting to retry (the app coming to the
+  front, a network change), reopens at once only once between useful
+  sockets; after that the pending wait stands. Opening a socket that is not
+  waiting (`connect` after a retire) and the owner's `hardReconnect` are
+  still immediate. The host transport's own reconnect budget
+  (`terminal/transport/`) is separate.
 - Tests colocate in the nearest `__tests__/` directory (jest).
 - `e2e/NATIVE_ACCEPTANCE.md` describes the GitHub-hosted iOS simulator and Android
   emulator acceptance job. Its controller and RTC observation hook enter only a

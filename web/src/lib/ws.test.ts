@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 
 import {
   backoffDelay,
@@ -132,6 +132,54 @@ describe("connection reliability helpers", () => {
     now += 240_000;
     await Bun.sleep(20);
     expect(resumed).toBe(1);
+  });
+
+  test("a hidden page's throttled timer is not a suspend; a visible page's jump still is", () => {
+    // A browser runs a background tab's chained timers as rarely as once a
+    // minute, so its 15 s tick arrives a minute late for as long as the tab
+    // stays hidden. That is the browser saving power, not the machine waking.
+    const scope = globalThis as { window?: object; document?: { visibilityState: string } };
+    const previousWindow = scope.window;
+    const previousDocument = scope.document;
+    scope.window ??= {};
+    const page = { visibilityState: "hidden" };
+    scope.document = page;
+    jest.useFakeTimers();
+    try {
+      let now = 1_000_000;
+      let resumed = 0;
+      const stop = watchSuspendResume(
+        () => {
+          resumed += 1;
+        },
+        15_000,
+        45_000,
+        () => now,
+      );
+      for (let minute = 0; minute < 10; minute += 1) {
+        now += 60_000;
+        jest.advanceTimersByTime(15_000);
+      }
+      expect(resumed).toBe(0);
+      // Shown again: the first visible tick measures from a hidden one, so it
+      // proves nothing either (becoming visible has its own signal).
+      page.visibilityState = "visible";
+      now += 60_000;
+      jest.advanceTimersByTime(15_000);
+      expect(resumed).toBe(0);
+      // Visible and on time, then a gap only a suspend explains.
+      now += 15_000;
+      jest.advanceTimersByTime(15_000);
+      expect(resumed).toBe(0);
+      now += 600_000;
+      jest.advanceTimersByTime(15_000);
+      expect(resumed).toBe(1);
+      stop();
+    } finally {
+      jest.useRealTimers();
+      scope.window = previousWindow;
+      scope.document = previousDocument;
+    }
   });
 
   test("keeps jitter inside the documented bounds and applies the cap", () => {

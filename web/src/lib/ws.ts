@@ -141,7 +141,11 @@ export const RTC_LATCH_TIMEOUT_MS = 20_000;
  * `online` only if the network stack noticed, and `pageshow` only from
  * bfcache — inside the desktop shell's webview, typically nothing at all. A
  * timer that should have ticked every `intervalMs` and instead skipped more
- * than `gapMs` proves the clock jumped, which only a suspend does.
+ * than `gapMs` proves the clock jumped, which only a suspend does — in a page
+ * that is visible. A browser runs a hidden page's timers as rarely as once a
+ * minute, so there a late tick is the browser saving power, and every one of
+ * them read as a wake (#176). A gap counts only when the page was visible at
+ * both ends of it; a page that is shown again says so with visibilitychange.
  */
 export function watchSuspendResume(
   onResume: () => void,
@@ -150,12 +154,17 @@ export function watchSuspendResume(
   now: () => number = Date.now,
 ): () => void {
   if (typeof window === "undefined") return () => {};
+  const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
   let last = now();
+  let wasVisible = visible();
   const timer = setInterval(() => {
     const current = now();
     const gap = current - last;
     last = current;
-    if (gap > gapMs) onResume();
+    const isVisible = visible();
+    const measured = wasVisible && isVisible;
+    wasVisible = isVisible;
+    if (measured && gap > gapMs) onResume();
   }, intervalMs);
   return () => clearInterval(timer);
 }
