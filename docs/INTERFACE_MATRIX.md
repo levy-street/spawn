@@ -106,7 +106,11 @@ Every `rtc.status` the daemon sends with `failed` or `unavailable` carries a
 does. The status and its `message` keep their meaning; the code says why.
 `not_approved` is a verdict on the offering device (unsigned where signatures
 are required, or admitted by no pin and no chain), never a fault of the host's
-own, which is `other`. `session_ended` means the session backend the peer
+own, which is `other`. A daemon cannot tell a signed envelope it does not
+understand from one that fails verification, so a client must not treat
+`not_approved` as final for an envelope format or protocol version the daemon
+has not advertised support for; gate such versions on a capability first, as
+`supports_device_connections` gates protocol 2. `session_ended` means the session backend the peer
 served, or would have, is gone — ended, restarted or replaced — not that the
 session no longer exists. The server relays a code to the device only when it
 is on its own copy of the list (`DAEMON_RTC_STATUS_CODES` in
