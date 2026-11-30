@@ -5,6 +5,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import { DaemonConnectionsProvider } from "@/components/hosts/DaemonConnectionsProvider";
 import { ReleaseWatcher } from "@/components/release/ReleaseWatcher";
 import { LiveTerminalProvider } from "@/components/terminal/LiveTerminalProvider";
+import { askInFlight } from "@/lib/in-flight";
 import { useViewportInset } from "@/lib/viewport";
 import { SOCKET_UNAUTHORIZED_EVENT } from "@/lib/ws";
 
@@ -44,6 +45,10 @@ export function AppProviders({ children }: { children: ReactNode }) {
     else window.addEventListener("load", onLoad, { once: true });
     return () => window.removeEventListener("load", onLoad);
   }, []);
+
+  // A change sent to the server and not yet answered would be lost to a
+  // reload of the page: it counts as in flight (`lib/in-flight.ts`).
+  useEffect(() => askInFlight(() => client.isMutating() > 0), [client]);
 
   useEffect(() => {
     const onUnauthorized = () => {

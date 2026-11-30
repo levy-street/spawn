@@ -27,6 +27,7 @@ import {
 } from "@/lib/ws";
 import type { DaemonChannel } from "./daemon-channel";
 import type { DaemonConnection } from "./daemon-connection";
+import { holdInFlight } from "./in-flight";
 
 export const HOST_CONTROL_PROTOCOL = "spawn.host.ctl";
 export const HOST_CONTROL_VERSION = 1;
@@ -573,6 +574,9 @@ export class HostControlClient {
   private incomingStreams = new Map<string, IncomingStream>();
   private cancelledIncomingStreams = new Map<string, CancelledIncomingStream>();
   private outgoingStreams = new Map<string, OutgoingStream>();
+  // Held while a stream is opening or under way either way: a reload of the
+  // page would lose it (`lib/in-flight.ts`, `syncInFlight`).
+  private releaseInFlight: (() => void) | null = null;
   private listeners = new Set<(state: HostControlState) => void>();
   private globalListenersInstalled = false;
   private readonly onVisibilityChange = () => {
@@ -817,8 +821,22 @@ export class HostControlClient {
 
   /** Every place work on the channel settles calls this; cheap when not due. */
   private noteSettled(): void {
+    this.syncInFlight();
     if (this.rotating || this.channelRequests < CHANNEL_ROTATE_AFTER_REQUESTS) return;
     queueMicrotask(() => this.rotateChannelWhenIdle());
+  }
+
+  /** Tell the page's count of work in flight (`lib/in-flight.ts`) whether a
+   *  stream is opening or under way on this client: a file read, written or
+   *  previewed, which a reload of the page would cut off. */
+  private syncInFlight(): void {
+    const streaming =
+      this.openingStreams > 0 || this.incomingStreams.size > 0 || this.outgoingStreams.size > 0;
+    if (streaming && !this.releaseInFlight) this.releaseInFlight = holdInFlight();
+    else if (!streaming && this.releaseInFlight) {
+      this.releaseInFlight();
+      this.releaseInFlight = null;
+    }
   }
 
   private channelIdle(): boolean {
@@ -881,6 +899,7 @@ export class HostControlClient {
       if (pending.opening) {
         pending.opening.onChannel = true;
         this.openingStreams += 1;
+        this.syncInFlight();
       }
     } catch (error) {
       this.finishPending(requestId);
@@ -894,6 +913,7 @@ export class HostControlClient {
     if (!opening.onChannel) return;
     opening.onChannel = false;
     this.openingStreams -= 1;
+    this.syncInFlight();
   }
 
   private flushHeld(): void {
@@ -1212,6 +1232,7 @@ export class HostControlClient {
             hash: new Sha256(),
           };
           this.incomingStreams.set(streamId, state);
+          this.syncInFlight();
           this.resetIncomingTimeout(streamId, state);
         },
         pull: () => {
@@ -1615,19 +1636,26 @@ export class HostControlClient {
     file: File,
     options: { dir: string; overwrite?: boolean; signal?: AbortSignal },
   ): Promise<HostFileOp> {
-    const sha256 = await hashStream(file.stream());
-    const path = await this.writeStream(
-      file.stream(),
-      {
-        dir: options.dir,
-        name: file.name || "file",
-        length: file.size,
-        sha256,
-        overwrite: options.overwrite,
-      },
-      options.signal,
-    );
-    return { path };
+    // The file is hashed before its stream exists; a reload would lose that
+    // too (`lib/in-flight.ts`).
+    const release = holdInFlight();
+    try {
+      const sha256 = await hashStream(file.stream());
+      const path = await this.writeStream(
+        file.stream(),
+        {
+          dir: options.dir,
+          name: file.name || "file",
+          length: file.size,
+          sha256,
+          overwrite: options.overwrite,
+        },
+        options.signal,
+      );
+      return { path };
+    } finally {
+      release();
+    }
   }
 
   async writeStream(
@@ -1681,6 +1709,7 @@ export class HostControlClient {
         cancelSent: false,
       };
       this.outgoingStreams.set(streamId, outgoing);
+      this.syncInFlight();
       this.resetOutgoingTimeout(streamId, outgoing);
     });
     // Registered: the stream itself now keeps the channel from being swapped.
@@ -2999,6 +3028,7 @@ export class HostControlClient {
       clearTimeout(outgoing.timer);
       outgoing.reject(this.writeAcknowledgementLost(outgoing, streamError));
     }
+    this.syncInFlight();
     if (!this.stopped && this.state === "ready") this.setState("open");
   }
 

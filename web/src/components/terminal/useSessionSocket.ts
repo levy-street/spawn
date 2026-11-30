@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DaemonChannel } from "@/lib/daemon-channel";
 import type { DaemonConnection } from "@/lib/daemon-connection";
+import { holdInFlight } from "@/lib/in-flight";
 import {
   DirectSessionUploadError,
   decodeSessionCtlChunk,
@@ -1372,14 +1373,21 @@ export function useSessionSocket({
 
   const uploadFile = useCallback(
     async (blob: Blob, options: DirectSessionUploadOptions) => {
-      if (!uploadReadyRef.current) await waitForUploadReadiness(options.signal);
-      // A caller holding this hook's return from an earlier session must not
-      // dispatch into the current session's channel — re-checked after the wait
-      // because readiness may have been restored by a successor generation.
-      if (activeSessionIdRef.current !== sessionId) {
-        throw new Error("Session upload generation changed.");
+      // A reload of the page would lose the upload: it counts as in flight
+      // (`lib/in-flight.ts`) from the call until it settles.
+      const release = holdInFlight();
+      try {
+        if (!uploadReadyRef.current) await waitForUploadReadiness(options.signal);
+        // A caller holding this hook's return from an earlier session must not
+        // dispatch into the current session's channel — re-checked after the wait
+        // because readiness may have been restored by a successor generation.
+        if (activeSessionIdRef.current !== sessionId) {
+          throw new Error("Session upload generation changed.");
+        }
+        return await uploadRef.current(blob, options);
+      } finally {
+        release();
       }
-      return uploadRef.current(blob, options);
     },
     [sessionId, waitForUploadReadiness],
   );
