@@ -56,15 +56,16 @@ const OWNER_SILENCE_MS = 10_000;
 // trying and the server keeps saying its host is online, gets a fresh attempt
 // from the tab a person is looking at (`stuck`).
 //
-// A take-over is one of the ways this browser replaces a host's connection
-// because it is not working; the owner's rebuild of a peer on which no
-// channel opens (`channel-watch.ts`) and a person's Retry are the others. All
-// of them count in one row kept in local storage, `<count>:<when>` under
+// A take-over is one of the two ways this browser replaces a host's
+// connection because it is not working; the owner's rebuild of a peer on
+// which no channel opens (`channel-watch.ts`) is the other. Both count in one
+// row kept in local storage, `<count>:<when>` under
 // `spawn.daemon.takeover:<key>`, the format tabs on older page code read and
-// write too, and each waits `stuckBound(count)` after the row's last action:
-// thirty seconds, doubling with each one in a row, up to the cap (a Retry
-// never waits). A new owner, a new connection or a new watch inherits the row
-// instead of starting again from nothing.
+// write too, and wait on it: a rebuild `stuckBound(count - 1)` after the row's
+// last action (the first in a row at once, then thirty seconds, doubling, up
+// to the cap), a take-over as `stuck` says. A new owner, a new connection or a
+// new watch inherits the row instead of starting again from nothing. A
+// person's Retry is neither counted nor held back.
 export const STUCK_LEAD_MS = 30_000;
 export const STUCK_LEAD_CAP_MS = 600_000;
 // A row of take-overs this old belongs to an earlier episode: it reads as none.
@@ -76,7 +77,9 @@ const TAKEOVER_ROW_MS = 2 * STUCK_LEAD_CAP_MS;
 export const ROW_ENDS_AFTER_WORKING_MS = 5 * 60_000;
 // After this many replacements in a row with nothing answered since the last,
 // the person is told, with Retry (`DaemonSnapshot.cannotOpen`). The slow
-// attempts carry on at the bound for as long as the rules above allow them.
+// attempts carry on at the bound while views keep opening channels on the
+// host, or, before the link is ready, while a take-over is allowed; a ready
+// link with nothing opened on it is not tried again until something is.
 export const CANNOT_OPEN_AFTER_REPLACEMENTS = 3;
 // Nothing else ever ages a connection (#184), and Chrome (from M153) refuses
 // a new data channel once the labels and protocols of the channels a peer
@@ -189,6 +192,8 @@ export class SharedDaemonConnection implements DaemonConnection {
   // quota spent): read back before local storage, so the term and the row of
   // take-overs still hold for this tab when they cannot be shared.
   private readonly unstored = new Map<string, string>();
+  // The row as this tab last wrote it (`readTakeovers`).
+  private ownRow = { count: 0, at: 0 };
   private lockAbort: AbortController | null = null;
   private releaseLock: (() => void) | null = null;
   private stopRoot: (() => void) | null = null;
@@ -540,32 +545,37 @@ export class SharedDaemonConnection implements DaemonConnection {
       });
   }
 
-  /** Replacements in the current row (take-overs, rebuilds, Retries, by any
-   *  tab), and when the last one was. A row older than `TAKEOVER_ROW_MS`, or
-   *  from a clock that has since gone back, belongs to an earlier episode and
-   *  reads as none. */
+  /** Replacements in the current row (take-overs and rebuilds, by any tab),
+   *  and when the last one was: the stored row, or this tab's own record of
+   *  the row where that is further on. A tab on page code from before the row
+   *  was shared deletes the stored row whenever its link becomes ready, so a
+   *  replacement that comes up ready would otherwise start the row again from
+   *  nothing, and the next one would be due at once. A row older than
+   *  `TAKEOVER_ROW_MS`, or from a clock that has since gone back, belongs to
+   *  an earlier episode and reads as none. */
   private readTakeovers(now: number): { count: number; at: number } {
+    const recent = (count: number, at: number) =>
+      Number.isSafeInteger(count) && count >= 1 && now - at >= 0 && now - at <= TAKEOVER_ROW_MS;
     const [count, at] = (this.readStored(`spawn.daemon.takeover:${this.key}`) ?? "")
       .split(":")
       .map(Number);
-    if (
-      !Number.isSafeInteger(count) ||
-      count < 1 ||
-      !(now - at >= 0 && now - at <= TAKEOVER_ROW_MS)
-    )
-      return { count: 0, at: 0 };
-    return { count, at };
+    const stored = recent(count, at) ? { count, at } : { count: 0, at: 0 };
+    const own = recent(this.ownRow.count, this.ownRow.at) ? this.ownRow : { count: 0, at: 0 };
+    return { count: Math.max(stored.count, own.count), at: Math.max(stored.at, own.at) };
   }
 
-  /** Whether the bound since the row's last action has passed. */
+  /** Whether a rebuild is due: the first in a row at once, the second thirty
+   *  seconds after the first, each further one twice the wait before, to at
+   *  most the cap. (A take-over is paced by `stuck`, from the link's loss.) */
   private replacementDue(now: number): boolean {
     const { count, at } = this.readTakeovers(now);
-    return now - at >= stuckBound(count);
+    return now - at >= stuckBound(Math.max(0, count - 1));
   }
 
   /** One more replacement in the row, now; how many that makes. */
   private recordReplacement(now: number): number {
     const count = this.readTakeovers(now).count + 1;
+    this.ownRow = { count, at: now };
     this.writeStored(`spawn.daemon.takeover:${this.key}`, `${count}:${now}`);
     return count;
   }
@@ -604,6 +614,7 @@ export class SharedDaemonConnection implements DaemonConnection {
     const { count, at } = this.readTakeovers(now);
     if (!count || this.answeredAt <= at) return;
     if (now - Math.max(at, this.troubleAt, this.readySince) < ROW_ENDS_AFTER_WORKING_MS) return;
+    this.ownRow = { count: 0, at: 0 };
     this.removeStored(`spawn.daemon.takeover:${this.key}`);
   }
 
@@ -811,9 +822,12 @@ export class SharedDaemonConnection implements DaemonConnection {
     }
     if (message.owner !== this.leader) return;
     if (message.type === "retry") {
-      // A person's Retry (or a changed host approval) replaces the connection
-      // now, ready or not, whatever the bound says, and counts in the row.
-      this.recordReplacement(Date.now());
+      // A person's Retry, or a change to this browser's host approvals (which
+      // retries every host), replaces the connection now, ready or not,
+      // whatever the bound says. It is not counted in the row: Retry pressed
+      // three times would tell the person replacing is not working, and an
+      // approval for one host would hold back every other host's next
+      // replacement.
       root.retryConnection();
       return;
     }

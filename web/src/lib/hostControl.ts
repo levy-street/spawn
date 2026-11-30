@@ -563,8 +563,8 @@ export class HostControlClient {
   private openingStreams = 0;
   private consumerRefusals = 0;
   private refusalTimer: ReturnType<typeof setTimeout> | null = null;
-  // A consumer's failed, refused or lost channels in a row, which its retry
-  // wait doubles with, and the shared connection as it was when this
+  // A consumer's failed or lost channels in a row, which its retry wait
+  // doubles with, and the shared connection as it was when this
   // consumer last tried to open one: null until it tries on the connection as
   // it now is. Only a connection it has not tried opens one without the wait.
   private consumerFailures = 0;
@@ -779,22 +779,20 @@ export class HostControlClient {
     this.connectionError = CONSUMER_REFUSED_MESSAGE;
     this.setState("error");
     if (this.refusalTimer) clearTimeout(this.refusalTimer);
-    this.refusalTimer = setTimeout(() => {
-      this.refusalTimer = null;
-      this.syncShared();
-    }, this.nextConsumerWait());
-  }
-
-  /** How long a consumer waits before its next channel: from 2 s, doubling
-   *  with each failed, refused or lost one in a row, to 30 s. */
-  private nextConsumerWait(): number {
-    const delay = backoffDelay(
-      this.consumerFailures,
-      { base: 4 * this.sharedReconnectDelayMs(), cap: CONSUMER_REFUSED_RETRY_CAP_MS },
-      this.options.reconnectRandom,
+    this.refusalTimer = setTimeout(
+      () => {
+        this.refusalTimer = null;
+        this.syncShared();
+      },
+      backoffDelay(
+        this.consumerRefusals - CONSUMER_REFUSALS_BEFORE_ERROR,
+        {
+          base: 4 * this.sharedReconnectDelayMs(),
+          cap: CONSUMER_REFUSED_RETRY_CAP_MS,
+        },
+        this.options.reconnectRandom,
+      ),
     );
-    this.consumerFailures = Math.min(this.consumerFailures + 1, 30);
-    return delay;
   }
 
   private clearConsumerRefusal(): void {
@@ -1809,6 +1807,8 @@ export class HostControlClient {
         HOST_SIGNAL_SUBPROTOCOL,
       );
     } catch {
+      // No socket, so no word from the host: what it said before is stale.
+      this.hostFull = false;
       this.setState("error");
       this.scheduleReconnect();
       return;
@@ -1953,7 +1953,8 @@ export class HostControlClient {
           this.pendingRemoteCandidates.push(message.candidate);
         }
       } else if (message.type === "rtc.status" && message.session_id === this.sessionId) {
-        if (message.code === "daemon_update_required") {
+        const code = RTC_STATUS_CODES_ACTED_ON.find((acted) => acted === message.code);
+        if (code === "daemon_update_required") {
           this.requireTransportUpdate("Update SPAWN D on this host to share its connection.");
           return;
         }
@@ -1968,7 +1969,7 @@ export class HostControlClient {
         }
         const failure = ["failed", "disabled", "unavailable"].includes(message.status);
         if (
-          message.code === "capacity" &&
+          code === "capacity" &&
           (message.status === "failed" || message.status === "unavailable")
         ) {
           // No room at the host: neither a refusal of this device nor a
@@ -1980,7 +1981,7 @@ export class HostControlClient {
         }
         if (failure) this.hostFull = false;
         // The server's own answer when no daemon is connected.
-        const status = message.code === "host_offline" && failure ? "unavailable" : message.status;
+        const status = code === "host_offline" && failure ? "unavailable" : message.status;
         if (this.resumeInFlight && status === "unavailable") {
           this.fallBackFromResume();
           return;
@@ -1997,10 +1998,14 @@ export class HostControlClient {
     };
     ws.onerror = () => {
       if (!this.isCurrentWebSocket(ws, attempt)) return;
+      // The signalling socket failed: "no room" was the host's word on it,
+      // and says nothing about this outage. It returns if the host says so again.
+      this.hostFull = false;
       this.setState("error");
     };
     ws.onclose = (event) => {
       if (!this.isCurrentWebSocket(ws, attempt)) return;
+      this.hostFull = false;
       this.detachWebSocket(ws);
       this.ws = null;
       this.clearSignalWatchdog();
@@ -2999,14 +3004,22 @@ export class HostControlClient {
 
   private scheduleReconnect(): void {
     if (this.options.sharedConnection) {
-      // A consumer's next channel after a failed, refused or lost one waits
-      // as a refused one's always has (`nextConsumerWait`). Only this wait,
-      // or a connection not tried yet, opens it (`syncShared`).
+      // A consumer's next channel after a failed or lost one, or one refused
+      // once: from half a second, doubling with each in a row to 30 s, and
+      // starting again after a hello (a channel refused twice waits on its own
+      // timer, from 2 s). Only this wait, or a connection not tried yet,
+      // opens it (`syncShared`).
       if (this.stopped || this.reconnectTimer) return;
+      const delay = backoffDelay(
+        this.consumerFailures,
+        { base: this.sharedReconnectDelayMs(), cap: CONSUMER_REFUSED_RETRY_CAP_MS },
+        this.options.reconnectRandom,
+      );
+      this.consumerFailures = Math.min(this.consumerFailures + 1, 30);
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null;
         this.syncShared();
-      }, this.nextConsumerWait());
+      }, delay);
       return;
     }
     if (

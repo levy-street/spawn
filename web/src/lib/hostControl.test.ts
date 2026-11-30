@@ -2346,6 +2346,34 @@ describe("HostControlClient reconnect backoff", () => {
     client.close();
   });
 
+  test("no room is the host's word on its socket: a socket that closes or fails ends it until the host says it again", async () => {
+    const client = unsignedClient();
+    client.connect();
+    for (const lose of [
+      (ws) => ws.onclose?.({ code: 1006 }),
+      (ws) => {
+        ws.onerror?.();
+        ws.onclose?.({ code: 1006 });
+      },
+    ]) {
+      const { ws, offer } = await acceptAndOffer();
+      answer(ws, offer, "failed", "capacity");
+      expect(client.getConnectionError()).toBe(HOST_FULL_MESSAGE);
+      // The redial on the backoff is deliberate: the host's word stands.
+      delayUntilNextSocket();
+      expect(client.getConnectionError()).toBe(HOST_FULL_MESSAGE);
+      // The server goes away: a dropped link, not a full host.
+      lose(FakeWebSocket.instances.at(-1));
+      expect(client.getConnectionError()).toBeNull();
+      delayUntilNextSocket();
+    }
+    // Said again, shown again.
+    const { ws, offer } = await acceptAndOffer();
+    answer(ws, offer, "unavailable", "capacity");
+    expect(client.getConnectionError()).toBe(HOST_FULL_MESSAGE);
+    client.close();
+  });
+
   test("host_offline is the server's word that no daemon is connected: handled as unavailable", async () => {
     const client = unsignedClient();
     client.connect();
@@ -3317,8 +3345,10 @@ describe("HostControlClient refused consumer channel", () => {
 });
 
 describe("HostControlClient tool channel retries wait their turn", () => {
-  // The default wait: 2 s, doubling to 30 s, here with no jitter.
-  const wait = (failures: number) => Math.min(30_000, 2_000 * 2 ** failures);
+  // The default waits, here with no jitter: a lost or failed channel's from
+  // half a second, doubling to 30 s; one refused twice, from 2 s as before.
+  const wait = (failures: number) => Math.min(30_000, 500 * 2 ** failures);
+  const refusedWait = (beyondTwo: number) => Math.min(30_000, 2_000 * 2 ** beyondTwo);
 
   beforeEach(() => {
     jest.useFakeTimers();
@@ -3350,8 +3380,9 @@ describe("HostControlClient tool channel retries wait their turn", () => {
     connection.latest().open();
     connection.latest().hello();
     expect(client.getState()).toBe("ready");
-    for (let failures = 0; failures < 6; failures += 1) {
-      // Lost: the daemon closed it, or the owner tab did.
+    const waited: number[] = [];
+    for (let failures = 0; failures < 8; failures += 1) {
+      // Lost: closed by the daemon or the owner tab, or never opened at all.
       connection.latest().close();
       const before = connection.channels.length;
       notify(connection, 20);
@@ -3360,9 +3391,11 @@ describe("HostControlClient tool channel retries wait their turn", () => {
       expect(connection.channels).toHaveLength(before);
       jest.advanceTimersByTime(1);
       expect(connection.channels).toHaveLength(before + 1);
-      connection.latest().open();
+      waited.push(wait(failures));
     }
+    expect(waited).toEqual([500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
     // A hello: the wait starts again from the beginning.
+    connection.latest().open();
     connection.latest().hello();
     expect(client.getState()).toBe("ready");
     connection.latest().close();
@@ -3375,13 +3408,22 @@ describe("HostControlClient tool channel retries wait their turn", () => {
   test("a refused tool channel and one that cannot be created wait their turn too", () => {
     const connection = new FakeSharedConnection();
     const client = toolOn(connection);
-    // Refused once: not yet the view limit, but still a failed attempt.
+    // Refused once: not yet the view limit, retried as a lost one is.
     connection.latest().refuse();
     notify(connection, 20);
     expect(connection.channels).toHaveLength(1);
     jest.advanceTimersByTime(wait(0));
     expect(connection.channels).toHaveLength(2);
-    // The owner tab cannot create one.
+    // Refused twice: the view limit, said, and retried from 2 s as before.
+    connection.latest().refuse();
+    expect(client.getConnectionError()).toBe(CONSUMER_REFUSED_MESSAGE);
+    notify(connection, 20);
+    jest.advanceTimersByTime(refusedWait(0) - 1);
+    notify(connection, 20);
+    expect(connection.channels).toHaveLength(2);
+    jest.advanceTimersByTime(1);
+    expect(connection.channels).toHaveLength(3);
+    // Lost before it opened, then the owner tab cannot create the next one.
     const createChannel = connection.createChannel.bind(connection);
     let refusals = 1;
     connection.createChannel = (label: string) => {
@@ -3391,11 +3433,11 @@ describe("HostControlClient tool channel retries wait their turn", () => {
     connection.latest().close();
     jest.advanceTimersByTime(wait(1));
     expect(refusals).toBe(0);
-    expect(connection.channels).toHaveLength(2);
-    notify(connection, 20);
-    expect(connection.channels).toHaveLength(2);
-    jest.advanceTimersByTime(wait(2));
     expect(connection.channels).toHaveLength(3);
+    notify(connection, 20);
+    expect(connection.channels).toHaveLength(3);
+    jest.advanceTimersByTime(wait(2));
+    expect(connection.channels).toHaveLength(4);
     client.close();
   });
 

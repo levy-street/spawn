@@ -132,9 +132,9 @@ from the catalogue. Every claim about spawnd survives a diff against
   Web Locks and BroadcastChannel; terminal hooks and host/file consumers own
   channels only. Never create a peer or signaling websocket in a terminal.
   A host tool's next channel (`HostControlClient` on a shared connection)
-  after a failed, refused or lost one opens only from its wait, 2 s doubling
-  to 30 s, never on a snapshot notice; only a connection generation it has
-  not tried opens one at once.
+  after a failed or lost one opens only from its wait, 0.5 s doubling to 30 s
+  (2 s doubling for one refused twice), never on a snapshot notice; only a
+  connection generation it has not tried opens one at once.
   The owner treats a peer as ready only while a child channel can open on it:
   `lib/channel-watch.ts` probes a peer whose daemon-first channels go
   unanswered and has `HostControlClient.rebuildPeer` replace it, and replaces
@@ -146,13 +146,17 @@ from the catalogue. Every claim about spawnd survives a diff against
   the server's recent word that the host is online. A snapshot whose owner's
   name does not end in its term comes from
   a deposed tab on page code from before #101 and is never followed.
-  Those rebuilds and take-overs, and Retry, count in one row in local storage
+  Those rebuilds and take-overs count in one row in local storage
   (`spawn.daemon.takeover:<key>`, `<count>:<when>`, the format older page code
-  shares) and wait on one bound, `stuckBound(count)` after the row's last
-  action: 30 s doubling to 10 minutes; Retry never waits. A new owner, root or
-  watch inherits it. The row ends only after five minutes of a ready
-  connection on which a daemon-first channel was answered since its last
-  action, with no suspicion since; becoming ready does not end it. At three
+  shares), which a new owner, root or watch inherits. A rebuild is due
+  `stuckBound(count - 1)` after the row's last action (at once, then 30 s
+  doubling to 10 minutes); a take-over as `stuck` says. Retry and host
+  approval changes are not counted and never wait. The tab that wrote the row
+  keeps its own copy (`ownRow`, 20 minutes), because older page code deletes
+  the stored row whenever its link becomes ready. The row ends only after five
+  minutes of a ready connection on which a daemon-first channel was answered
+  since its last action, with no suspicion since; becoming ready does not end
+  it. At three
   in a row with nothing answered since the last, the snapshot carries
   `cannotOpen` and the terminal overlay and host status show
   `CANNOT_OPEN_MESSAGE` with Retry until a channel is answered. The owner
@@ -172,8 +176,9 @@ from the catalogue. Every claim about spawnd survives a diff against
   The `rtc.status` codes it acts on are `RTC_STATUS_CODES_ACTED_ON` (the
   whole list lives in `daemon/src`, mirrored in `server/spawn_server/ws/`):
   `capacity` shows `HOST_FULL_MESSAGE` and retries on the backoff, never as a
-  refused offer, take-over or rebuild; `host_offline` is `unavailable`; any
-  other code, or none, behaves as a status without one always did.
+  refused offer, take-over or rebuild, until another answer, a hello or a
+  socket that closes or fails; `host_offline` is `unavailable`; any other
+  code, or none, behaves as a status without one always did.
   An owner that gives up a peer before its offer goes out says why on that
   socket, once per peer: `{"type": "rtc.abandon", "reason": …, "stage": …}`,
   the reason from `RTC_ABANDON_REASONS`, the stage that peer had reached from
