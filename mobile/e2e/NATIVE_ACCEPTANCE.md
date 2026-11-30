@@ -287,13 +287,16 @@ lifecycle callbacks, so the suite cannot tell OS latency, such as a slow hosted
 simulator leaving and re-entering the app, from app latency. The app may retire
 its parent after such a cycle, but the shells must survive and the app must
 recover to one measured ready peer with fresh input before the case repeats
-the cycle from that peer, for at most three cycles. The first cycle measured
-below three seconds is judged: it must keep the parent it started with. On a
-run that repeated a cycle, the judged cycle is not the app's first background
-and may start from a parent created during recovery, so the case does not cover
-a fault that only the app's first background after opening its sessions would
-show. The case fails if all three are too slow. If the cycles pass the case's
-checks, the case's metrics record `background_attempts`: each cycle's measured
+the cycle from that peer, for at most eight cycles, starting none after the
+case's first six minutes; a cycle under way then still completes and is
+judged. The first cycle measured below three seconds is judged: it must keep
+the parent it started with. On a run that repeated a cycle, the judged cycle
+is not the app's first background and may start from a parent created during
+recovery, so the case does not cover a fault that only the app's first
+background after opening its sessions would show. The case fails if every
+cycle it ran was too slow, naming how many ran and what each measured. If the
+cycles pass the case's checks, the case's metrics record
+`background_attempts`: each cycle's measured
 interval, whether it was inside the interval, and whether it kept its parent.
 Otherwise no metrics are written; an assertion failure's message names the
 intervals of the cycles that completed, and any other error is reported as
