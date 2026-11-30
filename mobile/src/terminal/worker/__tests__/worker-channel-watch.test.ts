@@ -188,7 +188,8 @@ const SUSPECT = 10_000;
 const PROBE = 10_000;
 const ROOT = 20_000;
 const BASE = 30_000;
-const CAP = 300_000;
+const CAP = 600_000;
+const WORKING = 300_000;
 
 beforeEach(() => jest.useFakeTimers());
 afterEach(() => jest.useRealTimers());
@@ -282,16 +283,18 @@ test("a silent root gets two pings of twenty seconds before the peer is replaced
   }
 });
 
-test("a fault a new peer does not fix: rebuilds back off 30 s, 60 s, 120 s, 240 s, then 5 min, though views reattach and are answered each time", async () => {
+test("a fault a new peer does not fix: rebuilds back off 30 s, 60 s, 120 s, 240 s, 480 s, then 10 min, though views reattach and are answered each time", async () => {
   const worker = hostWorker();
   const rebuiltAt: number[] = [];
+  // A terminal retrying this often on a peer that never answers it. Coarser
+  // than a real one, which keeps the suite quick; the bounds allow for it.
+  const STEP = SUSPECT + 5_000;
   let next = 1;
   try {
-    // A terminal that keeps retrying on a peer that never answers it.
-    for (let step = 0; step < 300 && rebuiltAt.length < 7; step++) {
+    for (let step = 0; step < 200 && rebuiltAt.length < 7; step++) {
       const stuck = next++;
       worker.attach(stuck);
-      await jest.advanceTimersByTimeAsync(SUSPECT + 500);
+      await jest.advanceTimersByTimeAsync(STEP);
       worker.detach(stuck);
       if (worker.rebuilds().length > rebuiltAt.length) {
         rebuiltAt.push(performance.now());
@@ -306,23 +309,89 @@ test("a fault a new peer does not fix: rebuilds back off 30 s, 60 s, 120 s, 240 
     }
     const gaps = rebuiltAt.slice(1).map((at, index) => at - (rebuiltAt[index] ?? 0));
     expect(gaps).toHaveLength(6);
-    const [first = 0, second = 0, third = 0, fourth = 0, ...capped] = gaps;
+    const [first = 0, second = 0, third = 0, fourth = 0, fifth = 0, capped = 0] = gaps;
     expect(first).toBeGreaterThanOrEqual(BASE);
     expect(second).toBeGreaterThanOrEqual(2 * BASE);
     expect(third).toBeGreaterThanOrEqual(4 * BASE);
     expect(fourth).toBeGreaterThanOrEqual(8 * BASE);
-    for (const gap of capped) {
-      expect(gap).toBeGreaterThanOrEqual(CAP);
-      expect(gap).toBeLessThan(CAP + 2 * (SUSPECT + 500) + 2 * PROBE + 1_000);
-    }
+    expect(fifth).toBeGreaterThanOrEqual(16 * BASE);
+    expect(fifth).toBeLessThan(CAP);
+    expect(capped).toBeGreaterThanOrEqual(CAP);
+    expect(capped).toBeLessThan(CAP + 2 * STEP + 2 * PROBE + 1_000);
     expect(worker.rebuilds().map((message) => message["rebuilds"])).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  } finally {
+    worker.close();
+  }
+});
 
-    // Five healthy minutes end the run: the next fault starts at the first rung.
+test("a row ends only when a peer has worked for five minutes, not when five minutes pass", async () => {
+  const worker = hostWorker();
+  // A peer that cannot be given a channel: proof at once, so each rebuild
+  // lands exactly when the row allows it.
+  const fail = (n: number) => {
+    worker.peer.cannotCreate = "ready";
+    worker.attach(n);
+    worker.peer.cannotCreate = false;
+  };
+  try {
+    fail(1);
+    expect(worker.rebuilds()).toHaveLength(1);
+    // Replaced, and the new peer is out of reach for longer than five
+    // minutes: nothing worked, so the row goes on.
     worker.harness.channelWatch?.reset();
-    await jest.advanceTimersByTimeAsync(CAP);
-    worker.attach(next++);
-    await jest.advanceTimersByTimeAsync(SUSPECT + 2 * PROBE);
+    await jest.advanceTimersByTimeAsync(WORKING + 60_000);
+    fail(2);
+    expect(worker.rebuilds().at(-1)).toMatchObject({ rebuilds: 2 });
+
+    // The next peer works (views answered), but for less than five minutes.
+    worker.harness.channelWatch?.reset();
+    worker.peer.daemon = speaks;
+    worker.attach(3);
+    await jest.advanceTimersByTimeAsync(2 * BASE + 1_000);
+    worker.peer.daemon = silent;
+    fail(4);
+    expect(worker.rebuilds().at(-1)).toMatchObject({ rebuilds: 3 });
+
+    // This one works for five minutes, then fails: a new row.
+    worker.harness.channelWatch?.reset();
+    worker.peer.daemon = speaks;
+    worker.attach(5);
+    await jest.advanceTimersByTimeAsync(WORKING);
+    worker.peer.daemon = silent;
+    fail(6);
     expect(worker.rebuilds().at(-1)).toMatchObject({ rebuilds: 1 });
+    // And the new row is paced from its own first rung.
+    fail(7);
+    expect(worker.rebuilds()).toHaveLength(4);
+    await jest.advanceTimersByTimeAsync(BASE);
+    fail(8);
+    expect(worker.rebuilds().at(-1)).toMatchObject({ rebuilds: 2 });
+  } finally {
+    worker.close();
+  }
+});
+
+test("native hears once per peer that a channel opened on it: when the daemon first speaks, not when it refuses", async () => {
+  const worker = hostWorker();
+  const told = () =>
+    worker.harness.post.mock.calls
+      .map(([message]) => message as Record<string, unknown>)
+      .filter((message) => message["type"] === "connection-works");
+  try {
+    worker.peer.daemon = refuses;
+    worker.attach(1);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(told()).toHaveLength(0);
+    worker.peer.daemon = speaks;
+    worker.attach(2);
+    worker.openTool(3);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(told()).toEqual([{ type: "connection-works", rtcSessionId: "rtc-1" }]);
+    // The next peer is news again.
+    worker.harness.channelWatch?.reset();
+    worker.attach(4);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(told()).toHaveLength(2);
   } finally {
     worker.close();
   }

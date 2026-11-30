@@ -1,3 +1,4 @@
+import { AppState } from "react-native";
 import { openHostSignal } from "@/data/realtime/host-signal";
 import { loadMemoizedCarriedEndorsements } from "@/data/trust/carried-endorsements";
 import {
@@ -78,12 +79,17 @@ import type {
   WorkerDiagnostic,
 } from "@/terminal/transport/types";
 import {
+  CANNOT_OPEN_CODE,
+  CANNOT_OPEN_MESSAGE,
   CHANNELS_UNANSWERED_CODE,
   CHANNELS_UNANSWERED_MESSAGE,
   CONNECT_TIMEOUT_MESSAGE,
   CONNECT_TIMEOUT_MS,
+  HOST_NO_ROOM_CODE,
+  HOST_NO_ROOM_MESSAGE,
   iceServersNeedRefresh,
   LOST_CONNECTION_MESSAGE,
+  RTC_STATUS_CODES,
   readTransportPolicy,
   sanitizeIceServers,
 } from "@/terminal/transport/types";
@@ -96,6 +102,27 @@ const HOST_HELLO_BRIDGE_ID = "$host.hello";
 const HOST_STREAM_BRIDGE_PREFIX = "$host.stream:";
 const STREAM_COMMAND_PREFIX = "$host.stream.";
 const RECONNECT_BUDGET_MS = 3 * 60_000;
+/** Once a lost connection's quick attempts are spent: one attempt this often,
+ *  while the app is in the foreground and the server lists the host online. */
+const SLOW_RETRY_MS = 5 * 60_000;
+/** Replacements in a row, without a working connection, at which the person
+ *  is told that SPAWN D cannot open terminals on the host. */
+const STALLED_AFTER_REBUILDS = 3;
+const CONNECTION_LOST: TransportError = {
+  code: "connection_lost",
+  message: "The host connection was lost. Retry the request when it reconnects.",
+  retryable: true,
+};
+const CANNOT_OPEN: TransportError = {
+  code: CANNOT_OPEN_CODE,
+  message: CANNOT_OPEN_MESSAGE,
+  retryable: true,
+};
+const NO_ROOM: TransportError = {
+  code: HOST_NO_ROOM_CODE,
+  message: HOST_NO_ROOM_MESSAGE,
+  retryable: true,
+};
 const INDETERMINATE_OPERATIONS = new Set([
   "fs.mkdir",
   "fs.rename",
@@ -202,6 +229,19 @@ class WebViewHostTransport implements StreamingHostTransport {
   #reconnectAttempt = 0;
   #connectDeadline: number | null = null;
   #hasEverReady = false;
+  /** The quick attempts' budget is spent: one attempt every five minutes
+   *  until the connection is ready again or the owner retries it. */
+  #slow = false;
+  #listedOnline = true;
+  /** The person has been told SPAWN D cannot open terminals on this host.
+   *  Ready does not end that (a peer whose channels do not open is ready
+   *  too); a channel opening does, as the worker reports it. Kept across
+   *  Retry and the background: nothing has worked since. */
+  #stalled = false;
+  /** The newest word on this connection's offers, from the host or the
+   *  server, was that there is no room for it (`capacity`). Until ready, or
+   *  another word, that is what a reconnect says. */
+  #noRoom = false;
   /** True once this host has refused an offer from this device. */
   #refused = false;
   #connectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -212,6 +252,7 @@ class WebViewHostTransport implements StreamingHostTransport {
   readonly #stateListeners = new Set<(state: TransportState) => void>();
   readonly #errorListeners = new Set<(error: TransportError) => void>();
   readonly #diagnosticListeners = new Set<(diagnostic: WorkerDiagnostic) => void>();
+  readonly #workingListeners = new Set<() => void>();
   #consumerId: string | null = null;
   #parentUnsubscribe: (() => void) | null = null;
   // Tool channel accounting against the daemon's per-channel id budget
@@ -296,6 +337,10 @@ class WebViewHostTransport implements StreamingHostTransport {
           : {}),
       });
     });
+  }
+
+  setListedOnline(online: boolean): void {
+    this.#listedOnline = online;
   }
 
   hasCapability(operation: string): boolean {
@@ -420,6 +465,10 @@ class WebViewHostTransport implements StreamingHostTransport {
     this.#clearConnectWatchdog();
     this.#clearReconnectTimer();
     this.#connectDeadline = null;
+    // Reopening (Retry, or coming back to the foreground) starts a fresh
+    // three minutes of quick attempts.
+    this.#slow = false;
+    this.#noRoom = false;
     clearTimeout(this.#resumeTimer ?? undefined);
     this.#resumeTimer = null;
     this.#workerStarted = false;
@@ -939,13 +988,20 @@ class WebViewHostTransport implements StreamingHostTransport {
   on(ev: "state", fn: (state: TransportState) => void): () => void;
   on(ev: "error", fn: (error: TransportError) => void): () => void;
   on(ev: "diagnostic", fn: (diagnostic: WorkerDiagnostic) => void): () => void;
+  on(ev: "working", fn: () => void): () => void;
   on(
-    ev: "state" | "error" | "diagnostic",
+    ev: "state" | "error" | "diagnostic" | "working",
     fn:
       | ((state: TransportState) => void)
       | ((error: TransportError) => void)
-      | ((diagnostic: WorkerDiagnostic) => void),
+      | ((diagnostic: WorkerDiagnostic) => void)
+      | (() => void),
   ): () => void {
+    if (ev === "working") {
+      const listener = fn as () => void;
+      this.#workingListeners.add(listener);
+      return () => this.#workingListeners.delete(listener);
+    }
     if (ev === "state") {
       const listener = fn as (state: TransportState) => void;
       this.#stateListeners.add(listener);
@@ -1176,7 +1232,8 @@ class WebViewHostTransport implements StreamingHostTransport {
     }
     if (frame.type === "rtc.status") {
       const matchesActiveBinding = frame["session_id"] === this.#activeRtcSessionId;
-      if (matchesActiveBinding && frame["code"] === "daemon_update_required") {
+      const code = frame["code"];
+      if (matchesActiveBinding && code === RTC_STATUS_CODES.daemonUpdateRequired) {
         this.#fail(
           "daemon_update_required",
           "Update SPAWN D on this host to share its connection.",
@@ -1186,9 +1243,21 @@ class WebViewHostTransport implements StreamingHostTransport {
       if (matchesActiveBinding && Number.isSafeInteger(frame["binding_generation"])) {
         this.#activeBindingGeneration = frame["binding_generation"] as number;
       }
+      const ended = frame["status"] === "failed" || frame["status"] === "unavailable";
+      // No room, at the host or the server: neither a refusal nor a reason to
+      // replace anything. The worker ends the attempt as for `unavailable`,
+      // and the reconnect waits its usual backoff, saying why.
+      const noRoom = ended && code === RTC_STATUS_CODES.capacity;
+      // No daemon for the host: `unavailable`, whatever the status says.
+      const status =
+        frame["status"] === "failed" && code === RTC_STATUS_CODES.hostOffline
+          ? "unavailable"
+          : frame["status"];
+      if (matchesActiveBinding && ended) this.#noRoom = noRoom;
       if (
         matchesActiveBinding &&
-        frame["status"] === "unavailable" &&
+        status === "unavailable" &&
+        !noRoom &&
         this.#resumeTimer !== null &&
         this.#cachedConfig &&
         this.#workerStarted
@@ -1202,12 +1271,13 @@ class WebViewHostTransport implements StreamingHostTransport {
       }
       if (
         matchesActiveBinding &&
-        ["resumed", "rebound", "connected", "negotiating"].includes(String(frame["status"]))
+        (noRoom ||
+          ["resumed", "rebound", "connected", "negotiating"].includes(String(frame["status"])))
       ) {
         clearTimeout(this.#resumeTimer ?? undefined);
         this.#resumeTimer = null;
       }
-      if (matchesActiveBinding && frame["status"] === "failed") this.#handleRtcRefusal();
+      if (matchesActiveBinding && status === "failed" && !noRoom) this.#handleRtcRefusal();
     }
     try {
       const verified = verifyAnswerFrame(
@@ -1236,6 +1306,10 @@ class WebViewHostTransport implements StreamingHostTransport {
 
   #startPeer(config: CachedRtcConfig, forceRebuild = false, closePrevious = false): void {
     if (this.#remainingConnectTime() === 0) {
+      if (this.#keepsTrying()) {
+        this.#scheduleReconnect();
+        return;
+      }
       this.#fail(
         "connect_timeout",
         this.#hasEverReady ? LOST_CONNECTION_MESSAGE : CONNECT_TIMEOUT_MESSAGE,
@@ -1292,12 +1366,26 @@ class WebViewHostTransport implements StreamingHostTransport {
       `SPAWN D: host ${this.hostId}: no new channel opens on its connection (${why}); ` +
         `making a new connection (${message.rebuilds} in a row).`,
     );
-    this.#emitError({
-      code: CHANNELS_UNANSWERED_CODE,
-      message: CHANNELS_UNANSWERED_MESSAGE,
-      retryable: true,
-    });
+    // From the third replacement in a row, replacing is not working, and the
+    // person is told so until a channel opens.
+    if (message.rebuilds >= STALLED_AFTER_REBUILDS) {
+      this.#stalled = true;
+      this.#emitError(CANNOT_OPEN);
+    } else {
+      this.#emitError({
+        code: CHANNELS_UNANSWERED_CODE,
+        message: CHANNELS_UNANSWERED_MESSAGE,
+        retryable: true,
+      });
+    }
     this.#startPeer(this.#cachedConfig, true, true);
+  }
+
+  /** The worker heard the daemon speak first on a channel of its peer. */
+  #connectionWorks(message: Extract<WorkerToNativeMessage, { type: "connection-works" }>): void {
+    if (this.parent || message.rtcSessionId !== this.#activeRtcSessionId || !this.#stalled) return;
+    this.#stalled = false;
+    for (const listener of this.#workingListeners) listener();
   }
 
   #handleSignalState(state: string): void {
@@ -1423,6 +1511,9 @@ class WebViewHostTransport implements StreamingHostTransport {
       case "rebuild":
         this.#rebuildPeer(message);
         break;
+      case "connection-works":
+        this.#connectionWorks(message);
+        break;
       case "diagnostic":
         for (const listener of this.#diagnosticListeners) listener(message.diagnostic);
         if (
@@ -1446,6 +1537,12 @@ class WebViewHostTransport implements StreamingHostTransport {
         }
         if (!message.retryable) {
           this.#fail(message.code, message.message);
+          break;
+        }
+        // The worker closing its peer for a no-room answer, which carries no
+        // text of its own: say why, not "closed before the session retired".
+        if (!this.parent && this.#noRoom && message.code === "channel_closed") {
+          this.#emitError(NO_ROOM);
           break;
         }
         this.#emitError({
@@ -1543,6 +1640,8 @@ class WebViewHostTransport implements StreamingHostTransport {
       this.#hasEverReady = true;
       this.#reconnectAttempt = 0;
       this.#connectDeadline = null;
+      this.#slow = false;
+      this.#noRoom = false;
       this.#clearConnectWatchdog();
       if (!this.#capabilities) {
         this.#fail("host_hello", "Host became ready without a capability hello.");
@@ -1550,6 +1649,10 @@ class WebViewHostTransport implements StreamingHostTransport {
       }
       this.#resolveOpen?.();
       this.#settleOpening();
+      // Ready is not working: told SPAWN D cannot open terminals here, the
+      // person goes on being told so, over whatever cleared it on ready,
+      // until a channel opens.
+      if (this.#stalled) this.#emitError(CANNOT_OPEN);
     }
   }
 
@@ -1562,7 +1665,7 @@ class WebViewHostTransport implements StreamingHostTransport {
         if (this.#state === "ready" || this.#state === "closed" || this.#state === "failed") return;
         // An attempt that timed out was not refused; it breaks a row of refusals.
         this.#consumerRefusals = 0;
-        if (this.#hasEverReady && this.#remainingConnectTime() > 0) {
+        if (this.#keepsTrying() || (this.#hasEverReady && this.#remainingConnectTime() > 0)) {
           this.#scheduleReconnect();
           return;
         }
@@ -1577,12 +1680,45 @@ class WebViewHostTransport implements StreamingHostTransport {
 
   #remainingConnectTime(): number {
     // Prompt refusals must not extend the same connection attempt indefinitely.
+    // Once the quick attempts are spent, each slow attempt has one attempt's time.
     this.#connectDeadline ??=
       Date.now() +
-      (this.#hasEverReady
+      (this.#hasEverReady && !this.#slow
         ? RECONNECT_BUDGET_MS
         : (this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS));
     return Math.max(0, this.#connectDeadline - Date.now());
+  }
+
+  /**
+   * Whether a spent budget leaves this connection trying slowly rather than
+   * failed. A host's connection that has worked is never given up: the person
+   * is told SPAWN D can't open terminals on it, and it tries again every five
+   * minutes. So does a first connection the host or server answered with no
+   * room: it was answered, and failing it would say the host may not have
+   * approved this device. A first connection that never got an answer, and a
+   * host tool's own channel, still fail as before.
+   */
+  #keepsTrying(): boolean {
+    return !this.parent && (this.#hasEverReady || this.#noRoom);
+  }
+
+  /** Slow attempts happen only while someone could be waiting for them: the
+   *  app is in the foreground and the server lists the host as online. */
+  #mayTrySlowly(): boolean {
+    const foreground = this.options.isForeground ?? (() => AppState.currentState !== "background");
+    return foreground() && this.#listedOnline;
+  }
+
+  /** Say what a reconnect means: that the host has no room, if that was its
+   *  newest word; that SPAWN D cannot open terminals here, once the quick
+   *  attempts are spent and until a channel opens; or the plain loss. */
+  #tellReconnecting(): void {
+    if (this.#noRoom) {
+      this.#emitError(NO_ROOM);
+      return;
+    }
+    if (this.#slow) this.#stalled = true;
+    this.#emitError(this.#stalled ? CANNOT_OPEN : CONNECTION_LOST);
   }
 
   #clearConnectWatchdog(): void {
@@ -1597,35 +1733,54 @@ class WebViewHostTransport implements StreamingHostTransport {
     }
     this.#clearConnectWatchdog();
     const remaining = this.#remainingConnectTime();
+    if (remaining === 0 && this.#keepsTrying()) this.#slow = true;
     this.#setState("reconnecting");
-    const lost = new HostControlTransportError(
-      "connection_lost",
-      "The host connection was lost. Retry the request when it reconnects.",
+    this.#tellReconnecting();
+    this.#rejectActive(
+      new HostControlTransportError(CONNECTION_LOST.code, CONNECTION_LOST.message),
     );
-    this.#emitError({ code: lost.code, message: lost.message, retryable: true });
-    this.#rejectActive(lost);
-    const delay = Math.min(remaining, reconnectDelay(this.#reconnectAttempt++));
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      if (this.#state === "closed" || this.#state === "failed") return;
-      if (this.#remainingConnectTime() === 0) {
+    const delay = this.#slow
+      ? SLOW_RETRY_MS
+      : Math.min(remaining, reconnectDelay(this.#reconnectAttempt++));
+    this.#reconnectTimer = setTimeout(() => this.#reconnect(), delay);
+  }
+
+  #reconnect(): void {
+    this.#reconnectTimer = null;
+    if (this.#state === "closed" || this.#state === "failed") return;
+    if (this.#slow) {
+      // Not now (in the background, or the host is listed offline): the next
+      // look is five minutes on. Reopening on return to the foreground and
+      // Retry do not wait for it.
+      if (!this.#mayTrySlowly()) {
+        this.#reconnectTimer = setTimeout(() => this.#reconnect(), SLOW_RETRY_MS);
+        return;
+      }
+      this.#connectDeadline = null;
+    } else if (this.#remainingConnectTime() === 0) {
+      if (!this.#keepsTrying()) {
         this.#fail(
           "connect_timeout",
           this.#hasEverReady ? LOST_CONNECTION_MESSAGE : CONNECT_TIMEOUT_MESSAGE,
         );
         return;
       }
-      this.#capabilities = null;
-      if (this.parent) {
-        this.#detachConsumer();
-        this.#syncConsumer();
-        return;
-      }
-      this.#setState("signalling");
-      this.#loadEndorsements(this.#preflightTrust());
-      this.#armConnectWatchdog();
-      this.#startSignal();
-    }, delay);
+      // The quick attempts are spent: say so, and try again in five minutes.
+      this.#slow = true;
+      this.#tellReconnecting();
+      this.#reconnectTimer = setTimeout(() => this.#reconnect(), SLOW_RETRY_MS);
+      return;
+    }
+    this.#capabilities = null;
+    if (this.parent) {
+      this.#detachConsumer();
+      this.#syncConsumer();
+      return;
+    }
+    this.#setState("signalling");
+    this.#loadEndorsements(this.#preflightTrust());
+    this.#armConnectWatchdog();
+    this.#startSignal();
   }
 
   #clearReconnectTimer(): void {

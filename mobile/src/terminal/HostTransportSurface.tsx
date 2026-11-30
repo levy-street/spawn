@@ -28,6 +28,8 @@ export interface HostTransportSurfaceProps extends Omit<HostTransportOptions, "b
   onStateChange?(state: TransportState): void;
   onError?(error: TransportError): void;
   onDiagnostic?(diagnostic: WorkerDiagnostic): void;
+  /** A channel opened after the person was told none would (`on("working")`). */
+  onWorking?(): void;
 }
 
 export function HostTransportSurface(props: HostTransportSurfaceProps): React.JSX.Element {
@@ -49,12 +51,13 @@ function HostTransportInstance({
   onStateChange,
   onError,
   onDiagnostic,
+  onWorking,
 }: HostTransportSurfaceProps): React.JSX.Element | null {
   const webViewRef = useRef<WebView>(null);
   const workerLoaded = useRef(false);
   const retiredForBackground = useRef(false);
-  const callbacks = useRef({ onTransport, onStateChange, onError, onDiagnostic });
-  callbacks.current = { onTransport, onStateChange, onError, onDiagnostic };
+  const callbacks = useRef({ onTransport, onStateChange, onError, onDiagnostic, onWorking });
+  callbacks.current = { onTransport, onStateChange, onError, onDiagnostic, onWorking };
   const lease = useMemo(
     () =>
       retainHostTransport({
@@ -89,6 +92,7 @@ function HostTransportInstance({
       transport.on("state", (state) => callbacks.current.onStateChange?.(state)),
       transport.on("error", (error) => callbacks.current.onError?.(error)),
       transport.on("diagnostic", (diagnostic) => callbacks.current.onDiagnostic?.(diagnostic)),
+      transport.on("working", () => callbacks.current.onWorking?.()),
     ];
     callbacks.current.onStateChange?.(transport.state);
     if (transport !== rootTransport) void transport.open().catch(() => {});

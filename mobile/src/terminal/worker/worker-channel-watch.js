@@ -40,19 +40,24 @@
   // peer is not connected says nothing.
   //
   // A refusal is an answer: the daemon closes a channel it refuses at once.
-  // One proof at a time. Rebuilds for these reasons are at least thirty seconds
-  // apart and each one in a run doubles that, up to five minutes; a run ends
-  // only when the peer has gone five minutes without a suspicion, since views
-  // reattaching and being answered after a rebuild say nothing about whether
-  // the fault comes back.
+  // One proof at a time. Replacements for these reasons make one row for the
+  // host: each waits thirty seconds after the one before, doubled for every
+  // replacement already in the row, up to ten minutes (the browser's
+  // take-over row has the same numbers). A row ends only once a peer has
+  // worked for five minutes — a channel heard opening on it, and no suspicion
+  // and no channel it could not create since — because views reattaching and
+  // being answered after a rebuild say nothing about whether the fault comes
+  // back, and a host that is merely out of reach has not worked at all. The
+  // row belongs to this document, so it outlasts every peer and signalling
+  // socket; each request tells native how many replacements the row holds.
   const api = globalThis.spawnWorker;
   const state = api.state;
   const UNANSWERED_MS = 10_000;
   const PROBE_MS = 10_000;
   const ROOT_SILENCE_MS = 20_000;
   const REBUILD_BACKOFF_MS = 30_000;
-  const REBUILD_BACKOFF_CAP_MS = 300_000;
-  const RUN_QUIET_MS = 300_000;
+  const REBUILD_BACKOFF_CAP_MS = 600_000;
+  const ROW_WORKING_MS = 300_000;
   const DAEMON_SPEAKS_FIRST = /^spawn\.(?:ctl|host\.ctl)\//;
   // Monotonic: a clock jump or a sleeping phone must not move a decision.
   const now = () => performance.now();
@@ -61,7 +66,13 @@
   let proof = null;
   let rebuilds = 0;
   let notBefore = Number.NEGATIVE_INFINITY;
-  let troubleAt = Number.NEGATIVE_INFINITY;
+  // Since when the current peer has worked: null until a channel is heard
+  // opening on it, and again after any trouble or once the peer is gone.
+  let workingSince = null;
+  // Whether native has heard that the current peer works. Once per peer: a
+  // person told SPAWN D cannot open terminals on the host is told otherwise
+  // the moment one opens.
+  let told = false;
 
   function peerReady() {
     return (
@@ -77,6 +88,28 @@
     clearTimeout(entry.timer);
     pending.delete(label);
     return entry;
+  }
+
+  /** The daemon spoke first on a channel of the ready peer: it works. */
+  function worked() {
+    if (!peerReady()) return;
+    workingSince ??= now();
+    if (told) return;
+    told = true;
+    api.post({
+      type: "connection-works",
+      rtcSessionId: state.connectRtcSessionId ?? state.rtcSessionId,
+    });
+  }
+
+  /** Trouble, or the peer gone: whatever stretch of working it had is over,
+   * and if it lasted five minutes the row ended with it. */
+  function stopWorking(at) {
+    if (workingSince !== null && at - workingSince >= ROW_WORKING_MS) {
+      rebuilds = 0;
+      notBefore = Number.NEGATIVE_INFINITY;
+    }
+    workingSince = null;
   }
 
   function endProof(current) {
@@ -106,12 +139,13 @@
       return false;
     }
     current.probes.push(channel);
-    channel.onmessage =
-      channel.onclose =
-      channel.onerror =
-        () => {
-          if (proof === current) endProof(current);
-        };
+    channel.onclose = channel.onerror = () => {
+      if (proof === current) endProof(current);
+    };
+    channel.onmessage = () => {
+      worked();
+      if (proof === current) endProof(current);
+    };
     return true;
   }
 
@@ -177,13 +211,12 @@
     });
   }
 
-  /** End any proof and ask native for a new peer, no sooner than the run allows. */
+  /** End any proof and ask native for a new peer, no sooner than the row allows. */
   function replace(current, why) {
     const at = now();
     if (current) endProof(current);
     if (at < notBefore || !peerReady()) return;
     rebuilds += 1;
-    troubleAt = at;
     notBefore = at + Math.min(REBUILD_BACKOFF_CAP_MS, REBUILD_BACKOFF_MS * 2 ** (rebuilds - 1));
     // Native replaces this peer, and only this one, and says why; nothing a
     // terminal carries is in it. It acts only while the session it last asked
@@ -214,8 +247,7 @@
 
   function suspect(waitedMs) {
     const at = now();
-    if (rebuilds > 0 && at - troubleAt >= RUN_QUIET_MS) rebuilds = 0;
-    troubleAt = at;
+    stopWorking(at);
     if (proof || at < notBefore || !peerReady()) return;
     const current = {
       probes: [],
@@ -247,9 +279,12 @@
       }, UNANSWERED_MS);
       pending.set(label, { since, timer });
     },
-    /** The daemon spoke on the channel, or closed it: either way it answered. */
-    answered(label) {
-      if (take(label) && proof) endProof(proof);
+    /** The daemon spoke on the channel (`spoke`), or closed it: either way it
+     * answered, and only speaking shows the peer working. */
+    answered(label, spoke = false) {
+      if (!take(label)) return;
+      if (spoke) worked();
+      if (proof) endProof(proof);
     },
     /** The channel went for a reason that says nothing about the daemon. */
     forget(label) {
@@ -259,14 +294,15 @@
      * been answered: proof by itself while the peer is ready. */
     creationFailed() {
       if (!peerReady()) return;
-      const at = now();
-      if (rebuilds > 0 && at - troubleAt >= RUN_QUIET_MS) rebuilds = 0;
-      troubleAt = at;
+      stopWorking(now());
       replace(proof, { reason: "channel_not_created" });
     },
-    /** The peer left `connected` or was torn down. The run of rebuilds and
-     * its backoff carry over to the next peer. */
+    /** The peer left `connected` or was torn down. The row of rebuilds and
+     * its backoff carry over to the next peer, unless this one had worked
+     * for five minutes. */
     reset() {
+      stopWorking(now());
+      told = false;
       for (const entry of pending.values()) clearTimeout(entry.timer);
       pending.clear();
       for (const settle of [...pings.values()]) settle(new Error("The peer was replaced."));
