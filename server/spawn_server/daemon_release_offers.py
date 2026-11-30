@@ -401,9 +401,10 @@ class DaemonReleaseOffers:
         the active release was interrupted, whose last offer is at least
         `RETRY_SPACING` old, that is still behind the release, can update
         itself and has no mismatched worker pair, with automatic updates on.
-        Registration stamps its own connection on the row and leaves a failed
-        row's update fields alone, so the failure may have been recorded on
-        any earlier connection. Read in a short session of its own, as `_due`.
+        Registration stamps its own connection on the row and, from a daemon
+        on any tree but the one the row names, leaves a failed row's update
+        fields alone, so the failure may have been recorded on any earlier
+        connection. Read in a short session of its own, as `_due`.
         """
         broker = get_broker()
         if broker.get_daemon_for_host(conn.host_id) is not conn:
