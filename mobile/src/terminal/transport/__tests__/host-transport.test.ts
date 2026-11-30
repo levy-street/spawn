@@ -11,7 +11,12 @@ import type { NativeToWorkerMessage, WorkerToNativeMessage } from "@/terminal/tr
 import { decodeBridgeBytes, encodeBridgeBytes } from "@/terminal/transport/bridge";
 import { HOST_FILE_MAX_BYTES, HOST_STREAM_CHUNK_BYTES } from "@/terminal/transport/host-ctl-codec";
 import { createHostTransport } from "@/terminal/transport/host-transport";
-import type { SignalChannelLike, WorkerEndpoint } from "@/terminal/transport/types";
+import type {
+  HostTransportOptions,
+  SignalChannelLike,
+  TransportError,
+  WorkerEndpoint,
+} from "@/terminal/transport/types";
 import { TERMINAL_WORKER_HTML } from "@/terminal/worker/worker-html";
 
 jest.mock("@/terminal/transport/signed-signalling", () => ({
@@ -149,18 +154,28 @@ async function readyTransport(options?: {
   omitCapabilities?: boolean;
   streamTimeoutMs?: number;
   loadCarriedEndorsements?: () => Promise<readonly CarriedEndorsement[]>;
+  probeTrustResult?: HostTransportOptions["probeTrustResult"];
+  isForeground?: () => boolean;
 }) {
   const bridge = new FakeBridge();
   const signal = new FakeSignal();
+  let signals = 0;
   const transport = createHostTransport({
     hostId: "00112233-4455-6677-8899-aabbccddeeff",
     hostIdentityPublicKey: "host-key",
     bridge,
-    openSignal: () => signal,
+    openSignal: () => {
+      signals += 1;
+      return signal;
+    },
     ...(options?.streamTimeoutMs === undefined ? {} : { streamTimeoutMs: options.streamTimeoutMs }),
     ...(options?.loadCarriedEndorsements === undefined
       ? {}
       : { loadCarriedEndorsements: options.loadCarriedEndorsements }),
+    ...(options?.probeTrustResult === undefined
+      ? {}
+      : { probeTrustResult: options.probeTrustResult }),
+    ...(options?.isForeground === undefined ? {} : { isForeground: options.isForeground }),
   });
   const opening = transport.open();
   await flush();
@@ -204,7 +219,8 @@ async function readyTransport(options?: {
     transport.close();
     throw error;
   }
-  return { bridge, signal, transport };
+  /** How many signalling sockets the transport has opened: one per attempt. */
+  return { bridge, signal, transport, signals: () => signals };
 }
 
 test("reconfirmed trust preserves a ready root and retries a refused root only once", async () => {
@@ -278,6 +294,13 @@ async function beginRead(
 }
 
 const HOST_ID = "00112233-4455-6677-8899-aabbccddeeff";
+const SLOW_RETRY_MS = 5 * 60_000;
+/** The words are the browser's too: asserted literally, not through the constant. */
+const CANNOT_OPEN = {
+  code: "cannot_open_terminals",
+  message: "SPAWN D can't open terminals on this host right now. It keeps trying.",
+  retryable: true,
+};
 
 function openTransport(bridge: FakeBridge, signal: FakeSignal) {
   const transport = createHostTransport({
@@ -426,12 +449,16 @@ function bundledHostWorker(bridge: WiredBridge, signal: FakeSignal) {
     connectionState = "new";
     remoteDescription: unknown = null;
     readonly channels: WorkerChannel[] = [];
+    /** Set once the peer is up: `createDataChannel` throws, as it does on a
+     *  peer that has nothing left to give a new channel (#184). */
+    cannotCreate = false;
     onicecandidate: ((event: { candidate: unknown }) => void) | null = null;
     onconnectionstatechange: (() => void) | null = null;
     constructor() {
       peers.push(this);
     }
     createDataChannel(label: string) {
+      if (this.cannotCreate) throw new Error("RTCDataChannel creation failed");
       const created = channel(label);
       this.channels.push(created);
       return created;
@@ -668,30 +695,72 @@ describe("HostTransport signalling", () => {
     }
   });
 
-  test("prompt repeated refusals stop at the established connection recovery budget", async () => {
-    const { transport, signal, bridge } = await readyTransport();
+  test("a lost connection is never given up: three minutes of quick attempts, then one every five minutes in the foreground while the host is listed online, and Retry at once", async () => {
+    let foreground = true;
+    const { transport, signal, bridge, signals } = await readyTransport({
+      isForeground: () => foreground,
+    });
+    const told: Array<{ at: number; error: TransportError }> = [];
+    transport.on("error", (error) => told.push({ at: Date.now(), error }));
+    const connects = () => bridge.sent.filter((message) => message.type === "connect").length;
+    /** The host answers every offer with a prompt refusal. */
+    const refuse = () => {
+      signal.emit(HOST_RTC_CONFIG);
+      bridge.emit({ v: 1, type: "state", state: "reconnecting" });
+    };
     jest.useFakeTimers();
     try {
       bridge.emit({ v: 1, type: "state", state: "reconnecting" });
       for (let second = 0; second < 180; second += 1) {
-        signal.emit({
-          type: "rtc.config",
-          enabled: true,
-          ice_servers: [],
-          scope_type: "host",
-          scope_id: HOST_ID,
-          protocol: "spawn.host.ctl",
-          protocol_version: 2,
-        });
-        bridge.emit({ v: 1, type: "state", state: "reconnecting" });
+        refuse();
         await jest.advanceTimersByTimeAsync(1_000);
       }
-      expect(transport.state).toBe("failed");
-      expect(transport.lastError).toMatchObject({ code: "connect_timeout", retryable: false });
-      const created = bridge.sent.filter((message) => message.type === "connect").length;
-      expect(created).toBeLessThan(20);
-      await jest.advanceTimersByTimeAsync(180_000);
-      expect(bridge.sent.filter((message) => message.type === "connect")).toHaveLength(created);
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(connects()).toBeLessThan(20);
+      // Not failed: the person is told, and it keeps trying.
+      expect(transport.state).toBe("reconnecting");
+      expect(transport.lastError).toEqual(CANNOT_OPEN);
+      const toldAt = told.find(({ error }) => error.code === CANNOT_OPEN.code)?.at ?? 0;
+      expect(toldAt).toBeGreaterThan(0);
+
+      // Five minutes after that, one attempt.
+      const attempts = signals();
+      await jest.advanceTimersByTimeAsync(toldAt + SLOW_RETRY_MS - Date.now() - 1);
+      expect(signals()).toBe(attempts);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(signals()).toBe(attempts + 1);
+      expect(transport.state).toBe("signalling");
+      // Refused at once: said again, and the next is five minutes on.
+      refuse();
+      expect(transport.state).toBe("reconnecting");
+      expect(transport.lastError).toEqual(CANNOT_OPEN);
+      await jest.advanceTimersByTimeAsync(SLOW_RETRY_MS - 1);
+      expect(signals()).toBe(attempts + 1);
+      // Due in the background: none.
+      foreground = false;
+      await jest.advanceTimersByTimeAsync(1);
+      expect(signals()).toBe(attempts + 1);
+      // Nor while the server lists the host offline.
+      foreground = true;
+      transport.setListedOnline?.(false);
+      await jest.advanceTimersByTimeAsync(SLOW_RETRY_MS);
+      expect(signals()).toBe(attempts + 1);
+      // Listed online again: at the next look.
+      transport.setListedOnline?.(true);
+      await jest.advanceTimersByTimeAsync(SLOW_RETRY_MS);
+      expect(signals()).toBe(attempts + 2);
+      refuse();
+
+      // Retry, as the host's card does it: at once, without waiting.
+      const before = connects();
+      transport.close();
+      const retried = transport.open().catch(() => {});
+      expect(signals()).toBe(attempts + 3);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(connects()).toBe(before + 1);
+      expect(transport.state).toBe("connecting");
+      transport.close();
+      await retried;
     } finally {
       transport.close();
       jest.useRealTimers();
@@ -951,6 +1020,103 @@ describe("HostTransport signalling", () => {
         expect.objectContaining({ type: "rtc.close", session_id: kept }),
       );
       expect(worker.peers()).toHaveLength(3);
+    } finally {
+      jest.useRealTimers();
+      warn.mockRestore();
+      transport.close();
+      worker.retire();
+      ids.mockImplementation((length: number) => new Uint8Array(length));
+    }
+  });
+
+  test("replacements share one row across new peers: 30 s, then 60 s, and each says how many the row holds", async () => {
+    const ids = jest.mocked(randomBytes);
+    let drawn = 0;
+    ids.mockImplementation((length: number) => {
+      const bytes = new Uint8Array(length);
+      new DataView(bytes.buffer).setUint32(0, ++drawn);
+      return bytes;
+    });
+    const bridge = new WiredBridge();
+    const signal = new FakeSignal();
+    const worker = bundledHostWorker(bridge, signal);
+    const transport = createHostTransport({
+      hostId: HOST_ID,
+      hostIdentityPublicKey: "host-key",
+      bridge,
+      openSignal: () => signal,
+      probeTrustResult: async () => ({ status: "trusted", directlyPinned: true, confirmed: true }),
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const connects = () =>
+      bridge.sent.filter(
+        (message): message is Extract<NativeToWorkerMessage, { type: "connect" }> =>
+          message.type === "connect",
+      );
+    const asked: Array<{ at: number; rebuilds: number }> = [];
+    bridge.onMessage((message) => {
+      if (message.type === "rebuild") asked.push({ at: Date.now(), rebuilds: message.rebuilds });
+    });
+    let attachments = 0;
+    /** A terminal asks for its channels on the newest peer. */
+    const attach = async () => {
+      attachments += 1;
+      bridge.send({
+        v: 1,
+        type: "pair-attach",
+        attachmentId: `00000000-0000-4000-8000-${String(attachments).padStart(12, "0")}`,
+        sessionId: "11111111-2222-4333-8444-555555555555",
+        viewId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      });
+      await jest.advanceTimersByTimeAsync(0);
+    };
+    /** The newest peer comes up ready, and then cannot give anyone a channel. */
+    const upAndFull = async () => {
+      const peer = worker.bringUp(connects().at(-1)?.rtcSessionId ?? "", { hello: true });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("ready");
+      peer.cannotCreate = true;
+    };
+    const at = (index: number) => asked[index]?.at ?? Number.NaN;
+    try {
+      const opened = transport.open().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await flush();
+      signal.emit(HOST_RTC_CONFIG);
+      await flush();
+      jest.useFakeTimers();
+      await upAndFull();
+      expect(await opened).toBeNull();
+
+      await attach();
+      expect(asked).toHaveLength(1);
+      expect(connects()).toHaveLength(2);
+      // The next peer fails the same way inside the row's wait: nothing asked.
+      await upAndFull();
+      await jest.advanceTimersByTimeAsync(1_000);
+      await attach();
+      expect(asked).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(at(0) + 30_000 - Date.now());
+      await attach();
+      expect(asked).toHaveLength(2);
+      expect(at(1) - at(0)).toBe(30_000);
+
+      // And the one after it waits twice as long.
+      await upAndFull();
+      await jest.advanceTimersByTimeAsync(at(1) + 60_000 - Date.now() - 1);
+      await attach();
+      expect(asked).toHaveLength(2);
+      await jest.advanceTimersByTimeAsync(1);
+      await attach();
+      expect(asked.map(({ rebuilds }) => rebuilds)).toEqual([1, 2, 3]);
+      expect(at(2) - at(1)).toBe(60_000);
+      // Native acted on each, at once: native adds no pacing of its own.
+      expect(connects()).toHaveLength(4);
+      for (const replacement of connects().slice(1))
+        expect(replacement).toMatchObject({ forceRebuild: true, closePrevious: true });
+      expect(worker.peers()).toHaveLength(4);
     } finally {
       jest.useRealTimers();
       warn.mockRestore();

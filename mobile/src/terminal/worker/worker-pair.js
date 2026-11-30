@@ -119,7 +119,7 @@
         dc.onmessage = ({ data }) => {
           if (!item.heard) {
             item.heard = true;
-            api.channelWatch?.answered(dc.label);
+            api.channelWatch?.answered(dc.label, true);
           }
           const pendingBytes =
             typeof data === "string" ? sizeOf(data) : (data.byteLength ?? data.size);

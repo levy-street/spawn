@@ -328,6 +328,9 @@ export interface HostTransportOptions {
   probeTrustResult?: (hostId: string) => Promise<DeviceHostTrustResult>;
   /** Defaults to {@link CONNECT_TIMEOUT_MS}; lower values support deterministic tests. */
   connectTimeoutMs?: number;
+  /** Whether the app is in the foreground; defaults to React Native's
+   *  `AppState`. A host whose quick attempts are spent tries again only then. */
+  isForeground?: () => boolean;
 }
 
 export interface HostTransport {
@@ -338,6 +341,9 @@ export interface HostTransport {
   readonly capabilities?: HostCapabilities | null;
   prepare?(): void;
   networkChanged?(): void;
+  /** Whether the server lists this host as online, as its connection's owner
+   *  last heard. Until told otherwise a host counts as online. */
+  setListedOnline?(online: boolean): void;
   open(): Promise<void>;
   close(): void;
   request<T>(operation: string, payload?: unknown, options?: HostRequestOptions): Promise<T>;
@@ -556,8 +562,20 @@ export function iceServersNeedRefresh(
 export const CONNECT_TIMEOUT_MS = 25_000;
 export const CONNECT_TIMEOUT_MESSAGE =
   "The host did not answer in time. It may be offline, or it may not have approved this device.";
+/** Final: said only by a host tool whose own channel could not be restored in
+ *  three minutes while the host's connection was ready. A host's connection
+ *  itself is never given up (`CANNOT_OPEN_MESSAGE`). */
 export const LOST_CONNECTION_MESSAGE =
   "SPAWN D lost the connection to this host and could not restore it.";
+/** A host's connection could not be restored in its three minutes of quick
+ *  attempts. It is not given up: the phone tries again every five minutes
+ *  while it is in the foreground and the server lists the host as online, and
+ *  Retry tries at once (`host-transport.ts`). */
+export const CANNOT_OPEN_CODE = "cannot_open_terminals";
+/** What the host's card and a terminal that has drawn nothing yet say
+ *  meanwhile. The browser says exactly the same. */
+export const CANNOT_OPEN_MESSAGE =
+  "SPAWN D can't open terminals on this host right now. It keeps trying.";
 /** A peer on which no new channel opens is being replaced: its channels went
  *  unanswered while its host answered on the root, or the WebView could not
  *  create one on it while it was ready (`worker/worker-channel-watch.js`). */

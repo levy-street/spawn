@@ -149,6 +149,18 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   channels through the native bridge. `worker/worker-channel-watch.js` is the
   browser's `channel-watch.ts` rule for the host worker's peer; when it finds
   one on which no channel opens, native `host-transport.ts` replaces the peer.
+  Those replacements make one row, kept by the watch for the life of the worker
+  document, so it outlasts every peer and signalling socket: each waits 30
+  seconds doubled for every replacement already in the row, up to ten minutes,
+  and the row ends only once a peer has worked (a channel heard opening, nothing
+  wrong since) for five minutes. Each request tells native how many the row
+  holds; native adds no pacing of its own. A host connection that has been
+  ready is never given up: after three minutes of quick reconnects it says
+  "SPAWN D can't open terminals on this host right now. It keeps trying." and
+  tries once every five minutes while the app is in the foreground and the
+  server lists the host as online; the host card's Retry tries at once. Only a
+  first connection that was never answered, and a host tool's own channel,
+  still fail for good.
   Rebuild `worker.html` and `worker-html.ts` with
   `node src/terminal/worker/build-worker.mjs` after worker source edits.
   Terminal preparation opens session channels while its renderer loads; a bounded

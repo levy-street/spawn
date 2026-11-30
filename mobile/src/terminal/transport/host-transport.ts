@@ -1,3 +1,4 @@
+import { AppState } from "react-native";
 import { openHostSignal } from "@/data/realtime/host-signal";
 import { loadMemoizedCarriedEndorsements } from "@/data/trust/carried-endorsements";
 import {
@@ -78,6 +79,8 @@ import type {
   WorkerDiagnostic,
 } from "@/terminal/transport/types";
 import {
+  CANNOT_OPEN_CODE,
+  CANNOT_OPEN_MESSAGE,
   CHANNELS_UNANSWERED_CODE,
   CHANNELS_UNANSWERED_MESSAGE,
   CONNECT_TIMEOUT_MESSAGE,
@@ -96,6 +99,19 @@ const HOST_HELLO_BRIDGE_ID = "$host.hello";
 const HOST_STREAM_BRIDGE_PREFIX = "$host.stream:";
 const STREAM_COMMAND_PREFIX = "$host.stream.";
 const RECONNECT_BUDGET_MS = 3 * 60_000;
+/** Once a lost connection's quick attempts are spent: one attempt this often,
+ *  while the app is in the foreground and the server lists the host online. */
+const SLOW_RETRY_MS = 5 * 60_000;
+const CONNECTION_LOST: TransportError = {
+  code: "connection_lost",
+  message: "The host connection was lost. Retry the request when it reconnects.",
+  retryable: true,
+};
+const CANNOT_OPEN: TransportError = {
+  code: CANNOT_OPEN_CODE,
+  message: CANNOT_OPEN_MESSAGE,
+  retryable: true,
+};
 const INDETERMINATE_OPERATIONS = new Set([
   "fs.mkdir",
   "fs.rename",
@@ -202,6 +218,10 @@ class WebViewHostTransport implements StreamingHostTransport {
   #reconnectAttempt = 0;
   #connectDeadline: number | null = null;
   #hasEverReady = false;
+  /** The quick attempts' budget is spent: one attempt every five minutes
+   *  until the connection is ready again or the owner retries it. */
+  #slow = false;
+  #listedOnline = true;
   /** True once this host has refused an offer from this device. */
   #refused = false;
   #connectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -296,6 +316,10 @@ class WebViewHostTransport implements StreamingHostTransport {
           : {}),
       });
     });
+  }
+
+  setListedOnline(online: boolean): void {
+    this.#listedOnline = online;
   }
 
   hasCapability(operation: string): boolean {
@@ -420,6 +444,9 @@ class WebViewHostTransport implements StreamingHostTransport {
     this.#clearConnectWatchdog();
     this.#clearReconnectTimer();
     this.#connectDeadline = null;
+    // Reopening (Retry, or coming back to the foreground) starts a fresh
+    // three minutes of quick attempts.
+    this.#slow = false;
     clearTimeout(this.#resumeTimer ?? undefined);
     this.#resumeTimer = null;
     this.#workerStarted = false;
@@ -1236,6 +1263,10 @@ class WebViewHostTransport implements StreamingHostTransport {
 
   #startPeer(config: CachedRtcConfig, forceRebuild = false, closePrevious = false): void {
     if (this.#remainingConnectTime() === 0) {
+      if (this.#keepsTrying()) {
+        this.#scheduleReconnect();
+        return;
+      }
       this.#fail(
         "connect_timeout",
         this.#hasEverReady ? LOST_CONNECTION_MESSAGE : CONNECT_TIMEOUT_MESSAGE,
@@ -1543,6 +1574,7 @@ class WebViewHostTransport implements StreamingHostTransport {
       this.#hasEverReady = true;
       this.#reconnectAttempt = 0;
       this.#connectDeadline = null;
+      this.#slow = false;
       this.#clearConnectWatchdog();
       if (!this.#capabilities) {
         this.#fail("host_hello", "Host became ready without a capability hello.");
@@ -1562,7 +1594,7 @@ class WebViewHostTransport implements StreamingHostTransport {
         if (this.#state === "ready" || this.#state === "closed" || this.#state === "failed") return;
         // An attempt that timed out was not refused; it breaks a row of refusals.
         this.#consumerRefusals = 0;
-        if (this.#hasEverReady && this.#remainingConnectTime() > 0) {
+        if (this.#keepsTrying() || (this.#hasEverReady && this.#remainingConnectTime() > 0)) {
           this.#scheduleReconnect();
           return;
         }
@@ -1577,12 +1609,37 @@ class WebViewHostTransport implements StreamingHostTransport {
 
   #remainingConnectTime(): number {
     // Prompt refusals must not extend the same connection attempt indefinitely.
+    // Once the quick attempts are spent, each slow attempt has one attempt's time.
     this.#connectDeadline ??=
       Date.now() +
-      (this.#hasEverReady
+      (this.#hasEverReady && !this.#slow
         ? RECONNECT_BUDGET_MS
         : (this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS));
     return Math.max(0, this.#connectDeadline - Date.now());
+  }
+
+  /**
+   * Whether a spent budget leaves this connection trying slowly rather than
+   * failed. A host's connection that has worked is never given up: the person
+   * is told SPAWN D can't open terminals on it, and it tries again every five
+   * minutes. A first connection that never got an answer, and a host tool's
+   * own channel, still fail as before.
+   */
+  #keepsTrying(): boolean {
+    return !this.parent && this.#hasEverReady;
+  }
+
+  /** Slow attempts happen only while someone could be waiting for them: the
+   *  app is in the foreground and the server lists the host as online. */
+  #mayTrySlowly(): boolean {
+    const foreground = this.options.isForeground ?? (() => AppState.currentState !== "background");
+    return foreground() && this.#listedOnline;
+  }
+
+  /** What a reconnect says to the person: the plain loss, unless the quick
+   *  attempts are spent. */
+  #notice(fallback: TransportError): TransportError {
+    return this.#slow ? CANNOT_OPEN : fallback;
   }
 
   #clearConnectWatchdog(): void {
@@ -1597,35 +1654,54 @@ class WebViewHostTransport implements StreamingHostTransport {
     }
     this.#clearConnectWatchdog();
     const remaining = this.#remainingConnectTime();
+    if (remaining === 0 && this.#keepsTrying()) this.#slow = true;
     this.#setState("reconnecting");
-    const lost = new HostControlTransportError(
-      "connection_lost",
-      "The host connection was lost. Retry the request when it reconnects.",
+    this.#emitError(this.#notice(CONNECTION_LOST));
+    this.#rejectActive(
+      new HostControlTransportError(CONNECTION_LOST.code, CONNECTION_LOST.message),
     );
-    this.#emitError({ code: lost.code, message: lost.message, retryable: true });
-    this.#rejectActive(lost);
-    const delay = Math.min(remaining, reconnectDelay(this.#reconnectAttempt++));
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      if (this.#state === "closed" || this.#state === "failed") return;
-      if (this.#remainingConnectTime() === 0) {
+    const delay = this.#slow
+      ? SLOW_RETRY_MS
+      : Math.min(remaining, reconnectDelay(this.#reconnectAttempt++));
+    this.#reconnectTimer = setTimeout(() => this.#reconnect(), delay);
+  }
+
+  #reconnect(): void {
+    this.#reconnectTimer = null;
+    if (this.#state === "closed" || this.#state === "failed") return;
+    if (this.#slow) {
+      // Not now (in the background, or the host is listed offline): the next
+      // look is five minutes on. Reopening on return to the foreground and
+      // Retry do not wait for it.
+      if (!this.#mayTrySlowly()) {
+        this.#reconnectTimer = setTimeout(() => this.#reconnect(), SLOW_RETRY_MS);
+        return;
+      }
+      this.#connectDeadline = null;
+    } else if (this.#remainingConnectTime() === 0) {
+      if (!this.#keepsTrying()) {
         this.#fail(
           "connect_timeout",
           this.#hasEverReady ? LOST_CONNECTION_MESSAGE : CONNECT_TIMEOUT_MESSAGE,
         );
         return;
       }
-      this.#capabilities = null;
-      if (this.parent) {
-        this.#detachConsumer();
-        this.#syncConsumer();
-        return;
-      }
-      this.#setState("signalling");
-      this.#loadEndorsements(this.#preflightTrust());
-      this.#armConnectWatchdog();
-      this.#startSignal();
-    }, delay);
+      // The quick attempts are spent: say so, and try again in five minutes.
+      this.#slow = true;
+      this.#emitError(this.#notice(CONNECTION_LOST));
+      this.#reconnectTimer = setTimeout(() => this.#reconnect(), SLOW_RETRY_MS);
+      return;
+    }
+    this.#capabilities = null;
+    if (this.parent) {
+      this.#detachConsumer();
+      this.#syncConsumer();
+      return;
+    }
+    this.#setState("signalling");
+    this.#loadEndorsements(this.#preflightTrust());
+    this.#armConnectWatchdog();
+    this.#startSignal();
   }
 
   #clearReconnectTimer(): void {
