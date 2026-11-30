@@ -488,9 +488,10 @@ PY
       | awk '{$1 = $1; print}'
   )"
   # ws.send( carries signalling only: the offer/answer/candidate frames, the
-  # keepalive pong reply, and rtc.config.request (connection stream 8d2c960).
+  # keepalive pong reply, rtc.config.request (connection stream 8d2c960), and
+  # rtc.abandon, a reason and a stage from fixed lists and nothing else (#182).
   # File bytes go over channel.send( / this.channel.send( — the direct data channel.
-  expected_receivers=$'2 channel.send(\n1 this.channel.send(\n3 ws.send('
+  expected_receivers=$'2 channel.send(\n1 this.channel.send(\n4 ws.send('
   if [[ "$receivers" != "$expected_receivers" ]]; then
     printf 'no-server-agent-upload: web host-control send topology changed; review direct vs signaling channels:\n%s\n' \
       "$receivers" >&2
@@ -862,6 +863,7 @@ self_test() {
     '  ws.send(frame);' \
     '  ws.send(pong);' \
     '  ws.send(configRequest);' \
+    '  ws.send(abandon);' \
     '}' \
     'function directTopology() {' \
     '  channel.send(one);' \

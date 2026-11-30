@@ -94,8 +94,39 @@ SHORT_LIVED_SOCKET_SECONDS = 30.0
 SHORT_LIVED_LOG_INTERVAL_SECONDS = 600.0
 SHORT_LIVED_TRACKED_PAIRS = 4096
 _COUNTED_FRAME_TYPES = frozenset(
-    {"pong", "rtc.config.request", "rtc.resume", "rtc.offer", "rtc.candidate", "rtc.close"}
+    {
+        "pong",
+        "rtc.config.request",
+        "rtc.resume",
+        "rtc.offer",
+        "rtc.candidate",
+        "rtc.close",
+        "rtc.abandon",
+    }
 )
+# Why a browser gave up a peer before its offer went out, and how far that
+# peer had got, as its `rtc.abandon` frame says (#182). The same fixed lists as
+# `RTC_ABANDON_REASONS` and `RTC_ABANDON_STAGES` in web/src/lib/hostControl.ts;
+# a reason off its list counts as "other", and a stage off its list as not
+# given. The frame carries nothing but the two, and the server only remembers
+# the last pair on the socket for its short-lived-socket line.
+RTC_ABANDON_REASONS = frozenset(
+    {
+        "pins_unreadable",
+        "host_refused",
+        "identity_unreadable",
+        "identity_missing",
+        "host_key_missing",
+        "start_failed",
+        "offer_failed",
+        "timed_out_trust",
+        "timed_out_offer",
+        "timed_out_endorsements",
+        "replaced",
+        "other",
+    }
+)
+RTC_ABANDON_STAGES = frozenset({"starting", "trust", "offer", "endorsements"})
 
 
 def _socket_clock() -> float:
@@ -138,6 +169,21 @@ def _count_frame(conn: HostBrowserConn, kind: str) -> None:
     conn.frames_received[kind] = conn.frames_received.get(kind, 0) + 1
 
 
+def _abandon_reason(reason: object) -> str:
+    """An `rtc.abandon` frame's reason as the line may name it: never a client's string."""
+    if isinstance(reason, str) and reason in RTC_ABANDON_REASONS:
+        return reason
+    return "other"
+
+
+def _abandon_stage(stage: object) -> str | None:
+    """An `rtc.abandon` frame's stage as the line may name it, or None when the
+    frame gave none from the list: never a client's string."""
+    if isinstance(stage, str) and stage in RTC_ABANDON_STAGES:
+        return stage
+    return None
+
+
 def _note_status(conn: HostBrowserConn, status_value: object, *, relayed: bool) -> None:
     """`relayed` is True for a status that came through the host's signal
     channel. That is the daemon's, or one the server made on its behalf
@@ -168,9 +214,17 @@ def _log_short_lived_socket(conn: HostBrowserConn, now: float) -> None:
             else "this socket's answer to a frame"
         )
         last_status = f"{conn.last_status} ({origin})"
+    # Only a client that sent `rtc.abandon` adds this; every other line reads
+    # exactly as before. "A peer" and "its offer": one socket can give up one
+    # peer and then offer another.
+    if conn.abandon_reason is None:
+        abandoned = ""
+    else:
+        at = "" if conn.abandon_stage is None else f" (at {conn.abandon_stage})"
+        abandoned = f"client gave up on a peer before its offer: {conn.abandon_reason}{at}; "
     log.warning(
         "short-lived host signaling socket: ended %.1f s after accept; client close code %s; "
-        "rtc.config %s; received %s; last rtc.status sent %s; "
+        "rtc.config %s; received %s; last rtc.status sent %s; %s"
         "this line stands for %d such socket%s of one account and host "
         "since the last line like this",
         lived,
@@ -178,6 +232,7 @@ def _log_short_lived_socket(conn: HostBrowserConn, now: float) -> None:
         "sent" if conn.rtc_config_sent else "not sent",
         received or "nothing",
         last_status,
+        abandoned,
         sockets,
         "" if sockets == 1 else "s",
     )
@@ -698,6 +753,12 @@ async def host_ws(
                     await errors.send("invalid_frame", frame_type)
                 elif config_requests.allow():
                     await conn.send_text(rtc_config_payload())
+                continue
+            if frame_type == "rtc.abandon":
+                # Diagnostic only: remembered for the line in `finally`, and
+                # never answered or acted on, whatever its shape.
+                conn.abandon_reason = _abandon_reason(obj.get("reason"))
+                conn.abandon_stage = _abandon_stage(obj.get("stage"))
                 continue
             if not _metadata_matches(obj, host_id, rtc_version):
                 await errors.send("invalid_frame", frame_type)
