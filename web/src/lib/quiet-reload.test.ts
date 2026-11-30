@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, jest, test } from "bun:test";
 import {
+  askOwnsConnection,
   markReload,
+  ownsConnection,
   QUIET_RELOAD_BEHIND_MS,
   QUIET_RELOAD_HIDDEN_MS,
   QUIET_RELOAD_LATE_MS,
+  QUIET_RELOAD_OWNER_WAIT_MS,
   QUIET_RELOAD_SPREAD_MS,
   QuietReload,
   type QuietReloadDeps,
@@ -316,6 +319,56 @@ describe("QuietReload", () => {
     expect(late.state.reloads).toBe(1);
   });
 
+  test("2: a page that reads as visible is looked at, even when nothing said it was shown", async () => {
+    jest.useFakeTimers();
+    const tab = await wellBehind();
+    // Visible, and the scheduler was not told: it asks the page itself.
+    tab.state.hidden = false;
+    tab.quiet.observe(true);
+    await advance(QUIET_RELOAD_SPREAD_MS);
+    expect(tab.state.checks).toBe(0);
+    // Shown during the spread, again without a word.
+    tab.state.hidden = true;
+    tab.quiet.observe(true);
+    tab.state.hidden = false;
+    await advance(QUIET_RELOAD_SPREAD_MS);
+    expect(tab.state.checks).toBe(0);
+    expect(tab.state.reloads).toBe(0);
+  });
+
+  test("a page that owns a host's connection waits 10 to 15 minutes, so the others reload first", async () => {
+    jest.useFakeTimers();
+    // The owner's luckiest draw against the others' unluckiest.
+    const owner = page({ ownsConnection: () => true, random: () => 0 });
+    const other = page({ random: () => 0.999 });
+    for (const tab of [owner, other]) tab.quiet.observe(true);
+    await advance(QUIET_RELOAD_BEHIND_MS);
+    for (const tab of [owner, other]) tab.quiet.observe(true);
+    await advance(QUIET_RELOAD_SPREAD_MS);
+    expect(other.state.reloads).toBe(1);
+    expect(owner.state.checks).toBe(0);
+    await advance(QUIET_RELOAD_OWNER_WAIT_MS - QUIET_RELOAD_SPREAD_MS - 1);
+    expect(owner.state.checks).toBe(0);
+    await advance(1);
+    expect(owner.state.reloads).toBe(1);
+  });
+
+  test("a page that comes to own a connection during its wait waits an owner's wait from then", async () => {
+    jest.useFakeTimers();
+    let owns = false;
+    const tab = await wellBehind({ ownsConnection: () => owns });
+    tab.quiet.observe(true);
+    await advance(HALF_SPREAD - 1);
+    // The owner before it reloaded, and the connection passed to this page.
+    owns = true;
+    await advance(1);
+    expect(tab.state.checks).toBe(0);
+    await advance(QUIET_RELOAD_OWNER_WAIT_MS + HALF_SPREAD - 1);
+    expect(tab.state.checks).toBe(0);
+    await advance(1);
+    expect(tab.state.reloads).toBe(1);
+  });
+
   test("becoming visible calls off a pending reload, in the spread or during the fresh check", async () => {
     jest.useFakeTimers();
     const tab = await wellBehind();
@@ -469,4 +522,21 @@ test("the latch stops a second quiet reload on the same build, and only on it", 
 
   // On a new build the latch does not match: the reload worked.
   expect(reloadDidNotTake("server-build", Date.now(), storage)).toBe(false);
+});
+
+test("a page owns a connection while any of its connections says so", () => {
+  expect(ownsConnection()).toBe(false);
+  let owner = false;
+  const first = askOwnsConnection(() => false);
+  const second = askOwnsConnection(() => owner);
+  try {
+    expect(ownsConnection()).toBe(false);
+    owner = true;
+    expect(ownsConnection()).toBe(true);
+    second();
+    expect(ownsConnection()).toBe(false);
+  } finally {
+    first();
+    second();
+  }
 });

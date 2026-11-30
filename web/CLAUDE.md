@@ -76,12 +76,18 @@ area and must not be reintroduced through a public demo route.
   behind, has been hidden for five minutes, has nothing in flight, a fresh
   check still says so, it is not itself a reload that did not change the
   build (the latch the forced path shares), and after a random wait of up to
-  five minutes. A snooze does not stop it; being shown does. What a reload
-  would lose is known in one place, `lib/in-flight.ts`: code that runs a
-  transfer or holds input a person has not sent counts there, with
+  five minutes; the reload is called off if the page is shown while the
+  service worker updates. A snooze does not stop it; being shown does. What a
+  reload would lose is known in one place, `lib/in-flight.ts`: code that runs
+  a transfer or holds input a person has not sent counts there, with
   `holdInFlight` in a `try`/`finally` or `askInFlight` where it already keeps
   its own account. A new kind of transfer, or a new place that holds unsent
-  input outside a dialog or text field, adds itself there.
+  input outside a dialog or text field, adds itself there. Other tabs of the
+  browser do notice when the reloading page owns a host's connection: they
+  lose it for one fresh connect. So an owner (`SharedDaemonConnection`, via
+  `askOwnsConnection`) counts as busy while any tab's channel on it has
+  carried data within `RETIRE_QUIET_MS`, and waits 10 to 15 minutes where the
+  others wait 0 to 5, so it reloads after the stale tabs that own nothing.
 - A websocket change: the subprotocol names in `src/lib/ws.ts` and
   `src/lib/alerts.ts` (`spawn.v3`, `spawn.alerts.v1`) are the compatibility
   contract with the server, not a version — a server that requires a different

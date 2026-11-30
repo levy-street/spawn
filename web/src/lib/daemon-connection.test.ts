@@ -15,6 +15,14 @@ import {
   stuckBound,
 } from "./daemon-connection";
 import { HOST_FULL_MESSAGE, type HostControlClient, type HostControlState } from "./hostControl";
+import { inFlight } from "./in-flight";
+import {
+  ownsConnection,
+  QUIET_RELOAD_BEHIND_MS,
+  QUIET_RELOAD_HIDDEN_MS,
+  QUIET_RELOAD_OWNER_WAIT_MS,
+  QuietReload,
+} from "./quiet-reload";
 
 class Bus {
   static instances = new Set<Bus>();
@@ -2018,4 +2026,68 @@ test("a waiting tab that is shown renews its lease at once, not on its next time
   document.dispatchEvent(new Event("visibilitychange"));
   const renewed = saidBy(waiting.id).slice(said);
   expect(renewed.map((message) => message.type)).toEqual(["heartbeat"]);
+});
+
+test("a hidden stale owner relaying another tab's traffic does not reload quietly; after 30 quiet seconds it may", async () => {
+  const { owner, follower, root } = await readyPair();
+  root.daemon = speaks;
+  // Another tab's upload, relayed by the owner.
+  const upload = follower.createChannel(label("ctl"));
+  await within(() => upload.readyState === "open", 1_000);
+  expect(ownsConnection()).toBe(true);
+  const kept = new Map<string, string>([
+    [
+      "spawn.release.behindSince",
+      JSON.stringify({ buildId: "old-build", since: Date.now() - QUIET_RELOAD_BEHIND_MS }),
+    ],
+  ]);
+  let skew = 0;
+  let reloads = 0;
+  const quiet = new QuietReload({
+    buildId: "old-build",
+    reloadDidNotTake: false,
+    hidden: () => true,
+    busy: inFlight,
+    ownsConnection,
+    checkBehind: async () => true,
+    reload: () => {
+      reloads += 1;
+    },
+    storage: {
+      getItem: (key) => kept.get(key) ?? null,
+      setItem: (key, value) => void kept.set(key, value),
+      removeItem: (key) => void kept.delete(key),
+    },
+    random: () => 0,
+    now: () => Date.now() + skew,
+  });
+  // Hidden for five minutes already, and behind for six hours.
+  skew = QUIET_RELOAD_HIDDEN_MS;
+  try {
+    for (let second = 0; second < 20 * 60; second += 5) {
+      upload.send("chunk");
+      if (second % 300 === 0) quiet.observe(true);
+      await advance(5_000, 500);
+      expect(inFlight()).toBe(true);
+    }
+    expect(reloads).toBe(0);
+    // Quiet for thirty seconds: no tab's channel has carried anything.
+    await advance(RETIRE_QUIET_MS, 500);
+    expect(inFlight()).toBe(false);
+    quiet.observe(true);
+    // An owner reloads last: 10 to 15 minutes after the check that starts it.
+    await advance(QUIET_RELOAD_OWNER_WAIT_MS - 1_000, 500);
+    expect(reloads).toBe(0);
+    await advance(2_000, 500);
+    expect(reloads).toBe(1);
+  } finally {
+    quiet.stop();
+  }
+  // Closed, a connection is asked nothing more: the tab that took the lead
+  // owned it next, and once that one closes nothing here owns or relays.
+  owner.close();
+  await within(() => follower.getSnapshot().state === "ready", 1_000);
+  follower.close();
+  expect(ownsConnection()).toBe(false);
+  expect(inFlight()).toBe(false);
 });

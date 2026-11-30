@@ -162,10 +162,18 @@ build is not its own, has been hidden for five minutes and has nothing of its
 own in flight (an upload, a download, a preview, a launch waiting to be typed,
 an unanswered change, an open dialog or typed text) reloads after a random
 wait of up to five minutes and a fresh check (`web/src/lib/quiet-reload.ts`),
-so old page code does not outlive its fixes for days. It happens only where
-nobody is looking, never takes the screen or interrupts anyone, and a page
-that is shown gets the ordinary dialog instead. A protocol bump remains the
-only forced update.
+so old page code does not outlive its fixes for days. The page that reloads
+is never one a person is looking at, and its screen is never taken: shown, it
+gets the ordinary dialog instead. Another tab of the same browser can notice
+it. When the reloading page owns a host's connection for the browser, the
+other tabs lose that connection for one fresh connect, and their terminals
+reattach on their own. Two things bound that: such a page counts as busy
+while any tab's channel on its connection has carried data in the last 30
+seconds, so no tab's transfer is cut, and it waits 10 to 15 minutes where
+the others wait up to five, so the stale tabs that own nothing reload first
+and the connection usually passes to a tab already on the new code or one
+a person is looking at: one drop, not one per stale tab. A protocol bump
+remains the only forced update.
 
 ## Signed daemon releases
 

@@ -14,6 +14,7 @@ import { inFlight, watchUnsentInput } from "@/lib/in-flight";
 import {
   reloadDidNotTake as latchSaysReloadDidNotTake,
   markReload,
+  ownsConnection,
   pageSessionStorage,
   QuietReload,
 } from "@/lib/quiet-reload";
@@ -30,11 +31,8 @@ let checkTimer: number | null = null;
 let checkInFlight: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 // A page well behind the release reloads itself when nobody is looking and
-// nothing can be lost (`lib/quiet-reload.ts`). Whether this page is the result
-// of a reload that did not take is read once, as it starts: the quiet path
-// acts minutes later, long after the latch's window has closed.
+// nothing can be lost (`lib/quiet-reload.ts`).
 let quiet: QuietReload | null = null;
-let startedFromReloadThatDidNotTake: boolean | null = null;
 let stopWatchingInput: (() => void) | null = null;
 
 function publish(next: StalePrompt): void {
@@ -95,18 +93,23 @@ function onClientStale(event: Event): void {
 
 function startScheduler(): void {
   if (typeof window === "undefined" || checkTimer !== null) return;
-  startedFromReloadThatDidNotTake ??= reloadDidNotTake();
   if (prompt !== "hard") {
     quiet = new QuietReload({
       buildId: clientBuildId(),
-      reloadDidNotTake: startedFromReloadThatDidNotTake,
+      // Read as the scheduler starts, which is as the page starts (the
+      // watcher is mounted once, at the root): the quiet path acts minutes
+      // later, long after the latch's window has closed.
+      reloadDidNotTake: reloadDidNotTake(),
       hidden: () => document.visibilityState === "hidden",
       busy: inFlight,
+      ownsConnection,
       checkBehind: () =>
         fetchRelease().then((release) =>
           webIsStale({ clientBuildId: clientBuildId(), serverBuildId: release.web.build_id }),
         ),
-      reload: () => void reloadClient(),
+      // Called off if the page is shown, or something begins, while the
+      // service worker updates.
+      reload: () => void reloadClient(() => document.visibilityState === "hidden" && !inFlight()),
       storage: pageSessionStorage(),
     });
   }
@@ -166,13 +169,18 @@ function reloadDidNotTake(): boolean {
   return latchSaysReloadDidNotTake(clientBuildId(), Date.now(), pageSessionStorage());
 }
 
-async function reloadClient(): Promise<void> {
-  markReload(clientBuildId(), Date.now(), pageSessionStorage());
+/** `stillWanted` is asked once the service worker has updated, an await with
+ *  no time limit: the quiet path's reload is called off there if the page has
+ *  been shown meanwhile. The forced path and the Reload button always go on.
+ *  The latch is recorded only for a reload that goes ahead. */
+async function reloadClient(stillWanted: () => boolean = () => true): Promise<void> {
   try {
     await navigator.serviceWorker?.getRegistration().then((registration) => registration?.update());
   } catch {
     // Best effort: a normal reload still moves the tab to the deployed build.
   }
+  if (!stillWanted()) return;
+  markReload(clientBuildId(), Date.now(), pageSessionStorage());
   window.location.reload();
 }
 

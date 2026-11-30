@@ -23,6 +23,15 @@
  * 6. it first waited a random part of `QUIET_RELOAD_SPREAD_MS`, and checks
  *    1 to 5 again after it, so the stale tabs of one browser, or everyone's
  *    after a release, do not reload in the same second.
+ *
+ * A page that owns a host's connection for its browser (`askOwnsConnection`)
+ * relays every tab's channels on it, and its reload drops them all while
+ * another tab takes the connection over. It counts as busy while any of them
+ * has carried data lately (`SharedDaemonConnection`), and it waits
+ * `QUIET_RELOAD_OWNER_WAIT_MS` more than the others, so the stale tabs that
+ * own nothing usually reload first and the connection passes to a tab a
+ * person is looking at or one already on the new code: one drop for the
+ * others, not one per stale tab.
  */
 
 /** How long a page must have known it is behind the server's web build. */
@@ -31,6 +40,9 @@ export const QUIET_RELOAD_BEHIND_MS = 6 * 60 * 60_000;
 export const QUIET_RELOAD_HIDDEN_MS = 5 * 60_000;
 /** The most a page waits, at random, before it acts. */
 export const QUIET_RELOAD_SPREAD_MS = 5 * 60_000;
+/** What a page that owns a host's connection waits before its random part:
+ *  10 to 15 minutes in all, where the others wait 0 to 5. */
+export const QUIET_RELOAD_OWNER_WAIT_MS = 10 * 60_000;
 /** A wait that ends this much later than it was due ran across a page frozen
  *  in the background or a machine asleep (Chrome runs a hidden page's timers
  *  at most a minute late): it is waited again from now, rather than acted on
@@ -46,6 +58,24 @@ const RELOAD_LATCH_KEY = "spawn.release.forcedReload";
 const BEHIND_SINCE_KEY = "spawn.release.behindSince";
 
 export type SessionStore = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+const ownership = new Map<object, () => boolean>();
+
+/** A host connection says, while asked, whether this page owns it for its
+ *  browser; until the returned function is called. */
+export function askOwnsConnection(question: () => boolean): () => void {
+  const token = {};
+  ownership.set(token, question);
+  return () => {
+    ownership.delete(token);
+  };
+}
+
+/** Whether this page owns any host's connection for its browser. */
+export function ownsConnection(): boolean {
+  for (const question of ownership.values()) if (question()) return true;
+  return false;
+}
 
 /** This page's session storage, or null where it cannot be used. */
 export function pageSessionStorage(): SessionStore | null {
@@ -169,6 +199,9 @@ export interface QuietReloadDeps {
   hidden(): boolean;
   /** Whether anything of the page's own is under way (`inFlight`). */
   busy(): boolean;
+  /** Whether the page owns a host's connection (`ownsConnection`): it then
+   *  waits `QUIET_RELOAD_OWNER_WAIT_MS` more. */
+  ownsConnection?: () => boolean;
   /** A release check made for this decision: whether the server's web build
    *  is not this page's. Rejects when it cannot tell. */
   checkBehind(): Promise<boolean>;
@@ -192,6 +225,7 @@ export class QuietReload {
   private storageFailed = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private dueAt = 0;
+  private drawnAsOwner = false;
   private deciding = false;
   private done = false;
 
@@ -236,6 +270,10 @@ export class QuietReload {
     return (this.deps.now ?? Date.now)();
   }
 
+  private ownsConnection(): boolean {
+    return this.deps.ownsConnection?.() ?? false;
+  }
+
   private blocker(now: number): QuietReloadBlocker | null {
     return quietReloadBlocker({
       now,
@@ -252,7 +290,10 @@ export class QuietReload {
   private consider(): void {
     if (this.done || this.deciding || this.timer !== null) return;
     if (this.blocker(this.now()) !== null) return;
-    const delay = Math.floor((this.deps.random ?? Math.random)() * QUIET_RELOAD_SPREAD_MS);
+    this.drawnAsOwner = this.ownsConnection();
+    const delay =
+      (this.drawnAsOwner ? QUIET_RELOAD_OWNER_WAIT_MS : 0) +
+      Math.floor((this.deps.random ?? Math.random)() * QUIET_RELOAD_SPREAD_MS);
     this.dueAt = this.now() + delay;
     this.timer = setTimeout(() => {
       this.timer = null;
@@ -263,7 +304,9 @@ export class QuietReload {
   private async decide(): Promise<void> {
     if (this.done) return;
     const now = this.now();
-    if (now - this.dueAt > QUIET_RELOAD_LATE_MS) {
+    // Late, or the page has come to own a connection since its wait was
+    // drawn (the owner before it reloaded): wait again, as it now must.
+    if (now - this.dueAt > QUIET_RELOAD_LATE_MS || (!this.drawnAsOwner && this.ownsConnection())) {
       this.consider();
       return;
     }

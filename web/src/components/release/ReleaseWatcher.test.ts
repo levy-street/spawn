@@ -7,7 +7,11 @@
  */
 import { afterEach, beforeEach, expect, jest, type Mock, spyOn, test } from "bun:test";
 import { inFlight } from "@/lib/in-flight";
-import { QUIET_RELOAD_BEHIND_MS, QUIET_RELOAD_SPREAD_MS } from "@/lib/quiet-reload";
+import {
+  QUIET_RELOAD_BEHIND_MS,
+  QUIET_RELOAD_OWNER_WAIT_MS,
+  QUIET_RELOAD_SPREAD_MS,
+} from "@/lib/quiet-reload";
 import { releasePromptStore } from "./ReleaseWatcher";
 
 const MINUTE = 60_000;
@@ -170,4 +174,44 @@ test("a hidden page with something in flight is left alone", async () => {
   await watch();
   await pass(QUIET_RELOAD_BEHIND_MS + 2 * QUIET_RELOAD_SPREAD_MS);
   expect(page.reloads).toBe(0);
+});
+
+test("a page back from a reload that did not change its build does not reload itself again", async () => {
+  // The latch as the reload left it, moments ago, from this same build.
+  page.storage.set(
+    "spawn.release.forcedReload",
+    JSON.stringify({ buildId: "client-build", at: Date.now() }),
+  );
+  Object.assign(document, { visibilityState: "hidden" });
+  await watch();
+  await pass(QUIET_RELOAD_BEHIND_MS + QUIET_RELOAD_OWNER_WAIT_MS + 2 * QUIET_RELOAD_SPREAD_MS);
+  expect(page.reloads).toBe(0);
+});
+
+test("a page shown while the service worker updates is not reloaded, and records no reload", async () => {
+  let updated: () => void = () => {};
+  let updates = 0;
+  replace("navigator", {
+    serviceWorker: {
+      getRegistration: async () => ({
+        update: () => {
+          updates += 1;
+          return new Promise<void>((resolve) => {
+            updated = resolve;
+          });
+        },
+      }),
+    },
+  });
+  Object.assign(document, { visibilityState: "hidden" });
+  await watch();
+  await pass(QUIET_RELOAD_BEHIND_MS + QUIET_RELOAD_SPREAD_MS);
+  // The reload has begun: it waits on the update, with no time limit.
+  expect(updates).toBe(1);
+  setVisibility("visible");
+  updated();
+  await flush();
+  expect(page.reloads).toBe(0);
+  expect(page.storage.has("spawn.release.forcedReload")).toBe(false);
+  expect(releasePromptStore.getSnapshot()).toBe("soft");
 });
