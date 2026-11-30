@@ -10,6 +10,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { inFlight, watchUnsentInput } from "@/lib/in-flight";
+import {
+  reloadDidNotTake as latchSaysReloadDidNotTake,
+  markReload,
+  pageSessionStorage,
+  QuietReload,
+} from "@/lib/quiet-reload";
 import { clientBuildId, fetchRelease, webIsStale } from "@/lib/release";
 
 type StalePrompt = "none" | "soft" | "hard";
@@ -17,13 +24,18 @@ type StalePrompt = "none" | "soft" | "hard";
 const CHECK_INTERVAL_MS = 5 * 60_000;
 const SNOOZE_MS = 30 * 60_000;
 const SNOOZE_KEY = "spawn.release.snoozedUntil";
-const FORCED_RELOAD_KEY = "spawn.release.forcedReload";
-const FORCED_RELOAD_WINDOW_MS = 2 * 60_000;
 
 let prompt: StalePrompt = "none";
 let checkTimer: number | null = null;
 let checkInFlight: Promise<void> | null = null;
 const listeners = new Set<() => void>();
+// A page well behind the release reloads itself when nobody is looking and
+// nothing can be lost (`lib/quiet-reload.ts`). Whether this page is the result
+// of a reload that did not take is read once, as it starts: the quiet path
+// acts minutes later, long after the latch's window has closed.
+let quiet: QuietReload | null = null;
+let startedFromReloadThatDidNotTake: boolean | null = null;
+let stopWatchingInput: (() => void) | null = null;
 
 function publish(next: StalePrompt): void {
   if (prompt === "hard" || prompt === next) return;
@@ -49,6 +61,9 @@ function checkRelease(): Promise<void> {
         clientBuildId: clientBuildId(),
         serverBuildId: release.web.build_id,
       });
+      // A snooze is a person saying "later" to an interruption; a quiet
+      // reload is not one, so it hears every check.
+      quiet?.observe(stale);
       if (stale && !snoozed()) publish("soft");
       else if (!stale && prompt === "soft") publish("none");
     })
@@ -63,12 +78,15 @@ function checkRelease(): Promise<void> {
 }
 
 function onVisibilityChange(): void {
+  quiet?.visibilityChanged();
   if (document.visibilityState === "visible") void checkRelease();
 }
 
 function onClientStale(event: Event): void {
   const hard = event instanceof CustomEvent && event.detail?.hard === true;
   if (hard) {
+    // The forced path owns the reload from here.
+    quiet?.stop();
     publish("hard");
     return;
   }
@@ -77,6 +95,22 @@ function onClientStale(event: Event): void {
 
 function startScheduler(): void {
   if (typeof window === "undefined" || checkTimer !== null) return;
+  startedFromReloadThatDidNotTake ??= reloadDidNotTake();
+  if (prompt !== "hard") {
+    quiet = new QuietReload({
+      buildId: clientBuildId(),
+      reloadDidNotTake: startedFromReloadThatDidNotTake,
+      hidden: () => document.visibilityState === "hidden",
+      busy: inFlight,
+      checkBehind: () =>
+        fetchRelease().then((release) =>
+          webIsStale({ clientBuildId: clientBuildId(), serverBuildId: release.web.build_id }),
+        ),
+      reload: () => void reloadClient(),
+      storage: pageSessionStorage(),
+    });
+  }
+  stopWatchingInput = watchUnsentInput(document);
   void checkRelease();
   checkTimer = window.setInterval(() => void checkRelease(), CHECK_INTERVAL_MS);
   document.addEventListener("visibilitychange", onVisibilityChange);
@@ -88,6 +122,10 @@ function stopScheduler(): void {
   if (typeof window === "undefined" || checkTimer === null) return;
   window.clearInterval(checkTimer);
   checkTimer = null;
+  quiet?.stop();
+  quiet = null;
+  stopWatchingInput?.();
+  stopWatchingInput = null;
   document.removeEventListener("visibilitychange", onVisibilityChange);
   window.removeEventListener("online", checkRelease);
   window.removeEventListener("spawn:client-stale", onClientStale);
@@ -117,55 +155,19 @@ function snooze(): void {
   for (const listener of listeners) listener();
 }
 
-/**
- * Whether this tab has already reloaded for a required update and come back
- * running the same build.
- *
- * The forced path is a countdown to `location.reload()`, and the refusal that
- * triggers it repeats on the next page's very first socket. So when the reload
- * does not actually change the build — a service worker still serving the old
- * bundle, a cache that will not budge, a deploy that has not finished — the tab
- * reloads every ten seconds forever, and takes anything in flight with it each
- * time.
- *
- * The build id is what makes this precise rather than a guess: it is the
- * identity of the bundle currently executing. If the reload worked it has
- * changed, the latch does not match, and a later refusal is free to reload
- * again. If it is the same id within the window, the reload demonstrably did
- * not take, and doing it faster will not help — so stop, and ask the person.
- */
-function forcedReloadDidNotTake(): boolean {
-  try {
-    const raw = window.sessionStorage.getItem(FORCED_RELOAD_KEY);
-    if (!raw) return false;
-    const record: unknown = JSON.parse(raw);
-    if (typeof record !== "object" || record === null) return false;
-    const { buildId, at } = record as { buildId?: unknown; at?: unknown };
-    return (
-      buildId === clientBuildId() &&
-      typeof at === "number" &&
-      Number.isFinite(at) &&
-      Date.now() - at < FORCED_RELOAD_WINDOW_MS
-    );
-  } catch {
-    return false;
-  }
-}
+/** The tab-wide prompt as the component reads it, for the watcher's tests:
+ *  subscribing starts the scheduler, the last unsubscribe stops it. */
+export const releasePromptStore = { subscribe, getSnapshot: getPrompt, snooze };
 
-function markForcedReload(): void {
-  try {
-    window.sessionStorage.setItem(
-      FORCED_RELOAD_KEY,
-      JSON.stringify({ buildId: clientBuildId(), at: Date.now() }),
-    );
-  } catch {
-    // A privacy mode may deny storage. Without the latch this behaves as it
-    // did before: the reload still happens, it just cannot be counted.
-  }
+/** Whether this tab has already reloaded and come back running the same
+ *  build: the reload latch (`lib/quiet-reload.ts`), which every reload below
+ *  records and both the forced path and the quiet one honour. */
+function reloadDidNotTake(): boolean {
+  return latchSaysReloadDidNotTake(clientBuildId(), Date.now(), pageSessionStorage());
 }
 
 async function reloadClient(): Promise<void> {
-  markForcedReload();
+  markReload(clientBuildId(), Date.now(), pageSessionStorage());
   try {
     await navigator.serviceWorker?.getRegistration().then((registration) => registration?.update());
   } catch {
@@ -183,7 +185,7 @@ export function ReleaseWatcher() {
 
   useEffect(() => {
     if (stalePrompt !== "hard") return;
-    if (forcedReloadDidNotTake()) {
+    if (reloadDidNotTake()) {
       // Already tried, still the same build. Reloading again would only start
       // the loop; hand it to the person instead.
       setReloadStalled(true);
@@ -215,6 +217,9 @@ export function ReleaseWatcher() {
   return (
     <Dialog open>
       <DialogContent
+        // Not input a reload would lose (`watchUnsentInput`): this is the
+        // prompt to reload.
+        data-release-prompt=""
         size="sm"
         hideClose
         onEscapeKeyDown={(event) => event.preventDefault()}

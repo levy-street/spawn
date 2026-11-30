@@ -16,6 +16,8 @@
  * of whatever had been started by hand in the meantime.
  */
 
+import { askInFlight } from "@/lib/in-flight";
+
 /** How long a queued command waits to be typed: the phone's wait too
  *  (mobile `PENDING_LAUNCH_TTL_MS`). */
 export const PENDING_LAUNCH_TTL_MS = 15 * 60 * 1_000;
@@ -27,6 +29,15 @@ export type PendingLaunchCommand = { command: string; codexNoDaemon: string | nu
 type QueuedLaunch = PendingLaunchCommand & { hostId: string; expiresAt: number };
 
 const queued = new Map<string, QueuedLaunch>();
+
+// A command still waiting to be typed lives only in this page: a reload would
+// lose the launch, so it counts as in flight (`lib/in-flight.ts`) until it is
+// typed, dropped or lapses.
+askInFlight(() => {
+  const now = Date.now();
+  for (const launch of queued.values()) if (launch.expiresAt > now) return true;
+  return false;
+});
 
 /** The command waiting for the window as it runs on `hostId`, if one has not
  *  lapsed. One that lapsed is forgotten on the way. */

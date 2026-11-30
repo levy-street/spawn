@@ -156,6 +156,17 @@ so if the manifest still holds a build speaking the old name, every daemon in
 the field spends its retry loop downloading a build that is refused just the
 same.
 
+A browser tab left open across releases also reloads itself, and that is not
+a forced update. A page that has known for six hours that the server's web
+build is not its own, has been hidden for five minutes and has nothing of its
+own in flight (an upload, a download, a preview, a launch waiting to be typed,
+an unanswered change, an open dialog or typed text) reloads after a random
+wait of up to five minutes and a fresh check (`web/src/lib/quiet-reload.ts`),
+so old page code does not outlive its fixes for days. It happens only where
+nobody is looking, never takes the screen or interrupts anyone, and a page
+that is shown gets the ordinary dialog instead. A protocol bump remains the
+only forced update.
+
 ## Signed daemon releases
 
 Every daemon release has two public metadata files:

@@ -60,6 +60,7 @@ import {
 import { type Host, hosts, type Session, sessions } from "@/lib/api";
 import { cachedListItem } from "@/lib/cached-list-item";
 import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
+import { holdInFlight } from "@/lib/in-flight";
 import { appleArrowBytes, detectAppleModifiers } from "@/lib/keyboard-chords";
 import { DirectSessionUploadError } from "@/lib/session-ctl";
 import { paneSizing } from "@/lib/terminal-grid";
@@ -621,6 +622,10 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
   const [uploadReconciliationFault, setUploadReconciliationFault] = useState<string | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  // Attachments waiting to go with the next prompt are input a reload of the
+  // page would lose: they count as in flight (`lib/in-flight.ts`).
+  const holdingAttachments = pendingAttachments.length > 0;
+  useEffect(() => (holdingAttachments ? holdInFlight() : undefined), [holdingAttachments]);
   // Byte progress of every upload in flight, keyed by upload id. Drives the
   // hairline across the top of the terminal; see UploadProgressBar.
   const [uploadTracks, setUploadTracks] = useState<Record<string, UploadTrack>>({});
