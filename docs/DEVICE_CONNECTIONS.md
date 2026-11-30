@@ -49,7 +49,7 @@ silence. The owner closes the channels of a tab it has not heard from for
 twelve seconds; a waiting tab renews that lease whenever it hears the owner
 announce, at most every four seconds, and again when it is shown, so a
 background tab whose own timers run once a minute keeps its terminals open
-rather than reopening them, two channels each, every minute; a tab that is
+rather than reopening them, two channels each, over and over; a tab that is
 really gone still loses them twelve seconds after its last word. A connection
 that retires itself is rebuilt by the provider rather than left closed until
 a reload.
