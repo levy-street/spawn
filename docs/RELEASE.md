@@ -169,7 +169,8 @@ it. When the reloading page owns a host's connection for the browser, the
 other tabs lose that connection for one fresh connect, and their terminals
 reattach on their own. Two things bound that: such a page counts as busy
 while any tab's channel on its connection has carried data in the last 30
-seconds, so no tab's transfer is cut, and it waits 10 to 15 minutes where
+seconds, so a transfer that keeps moving is not cut (one that sits silent
+for longer than that still can be), and it waits 10 to 15 minutes where
 the others wait up to five, so the stale tabs that own nothing reload first
 and the connection usually passes to a tab already on the new code or one
 a person is looking at: one drop, not one per stale tab. A protocol bump
