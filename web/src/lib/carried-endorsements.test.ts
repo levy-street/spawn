@@ -1,7 +1,7 @@
 // @ts-nocheck -- focused browser API fakes; production code remains fully type-checked.
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { onlineManager, QueryClient } from "@tanstack/react-query";
-import { fetchCarriedEndorsements } from "./carried-endorsements";
+import { CARRIED_ENDORSEMENTS_TIMEOUT_MS, fetchCarriedEndorsements } from "./carried-endorsements";
 
 const accountId = "00000000-0000-4000-8000-0000000000aa";
 const edge = {
@@ -117,16 +117,20 @@ describe("the account endorsements an offer carries (#182)", () => {
     expect(state.requests).toBe(0);
   });
 
+  // These watch the fetch rather than await it: the fake clock stands still,
+  // so a fetch that waits would hang the file instead of failing the test.
   test("now: a failure ends the fetch at once, and the next attempt asks again", async () => {
     document.visibilityState = "hidden";
     const { state, listEdges } = network();
-    await expect(fetchCarriedEndorsements(queryClient, accountId, listEdges)).rejects.toThrow(
-      "Failed to fetch",
-    );
+    const first = watch(fetchCarriedEndorsements(queryClient, accountId, listEdges));
+    await settle();
+    expect(first.settled).toBe(true);
+    expect(first.value).toBeInstanceOf(TypeError);
     state.up = true;
-    expect(await fetchCarriedEndorsements(queryClient, accountId, listEdges)).toEqual([
-      { account_id: accountId, ...edge },
-    ]);
+    const next = watch(fetchCarriedEndorsements(queryClient, accountId, listEdges));
+    await settle();
+    expect(next.settled).toBe(true);
+    expect(next.value).toEqual([{ account_id: accountId, ...edge }]);
     expect(state.requests).toBe(2);
   });
 
@@ -134,25 +138,82 @@ describe("the account endorsements an offer carries (#182)", () => {
     onlineManager.setOnline(false);
     const { state, listEdges } = network();
     state.up = true;
-    expect(await fetchCarriedEndorsements(queryClient, accountId, listEdges)).toEqual([
-      { account_id: accountId, ...edge },
-    ]);
+    const seen = watch(fetchCarriedEndorsements(queryClient, accountId, listEdges));
+    await settle();
+    expect(seen.settled).toBe(true);
+    expect(seen.value).toEqual([{ account_id: accountId, ...edge }]);
     expect(state.requests).toBe(1);
   });
 
   test("attempts that ask together still share one request, and each asks afresh", async () => {
     const { state, listEdges } = network();
     state.up = true;
-    const together = await Promise.all([
-      fetchCarriedEndorsements(queryClient, accountId, listEdges),
-      fetchCarriedEndorsements(queryClient, accountId, listEdges),
-    ]);
-    expect(together).toEqual([
+    const together = [1, 2].map(() =>
+      watch(fetchCarriedEndorsements(queryClient, accountId, listEdges)),
+    );
+    await settle();
+    expect(together.map((seen) => seen.value)).toEqual([
       [{ account_id: accountId, ...edge }],
       [{ account_id: accountId, ...edge }],
     ]);
     expect(state.requests).toBe(1);
-    await fetchCarriedEndorsements(queryClient, accountId, listEdges);
+    const again = watch(fetchCarriedEndorsements(queryClient, accountId, listEdges));
+    await settle();
+    expect(again.settled).toBe(true);
     expect(state.requests).toBe(2);
+  });
+
+  test("now: a request that never settles holds no attempt past the limit", async () => {
+    // The network is back, but the browser's pooled connection is dead and
+    // the one request every host's attempt shares never answers.
+    document.visibilityState = "hidden";
+    let requests = 0;
+    const listEdges = () => {
+      requests += 1;
+      return requests === 1 ? new Promise<never>(() => {}) : Promise.resolve([edge]);
+    };
+    const waiting = [1, 2, 3].map(() =>
+      watch(fetchCarriedEndorsements(queryClient, accountId, listEdges)),
+    );
+    await settle();
+    expect(requests).toBe(1);
+    jest.advanceTimersByTime(CARRIED_ENDORSEMENTS_TIMEOUT_MS - 1);
+    await settle();
+    expect(waiting.map((seen) => seen.settled)).toEqual([false, false, false]);
+    // At the limit all three fail, as any failure does: each offer goes
+    // without the edges.
+    jest.advanceTimersByTime(1);
+    await settle();
+    expect(waiting.map((seen) => seen.settled)).toEqual([true, true, true]);
+    for (const seen of waiting) expect(seen.value).toBeInstanceOf(Error);
+    // The next attempt makes a request of its own, which answers.
+    const next = watch(fetchCarriedEndorsements(queryClient, accountId, listEdges));
+    await settle();
+    expect(requests).toBe(2);
+    expect(next.value).toEqual([{ account_id: accountId, ...edge }]);
+  });
+
+  test.each([
+    ["answers", (finish) => finish.resolve([edge])],
+    ["fails", (finish) => finish.reject(new TypeError("Failed to fetch"))],
+  ])("a request that %s in time is unaffected and leaves no timer behind", async (_, end) => {
+    const finish = {};
+    const listEdges = () =>
+      new Promise((resolve, reject) => Object.assign(finish, { resolve, reject }));
+    const seen = watch(fetchCarriedEndorsements(queryClient, accountId, listEdges));
+    await settle();
+    jest.advanceTimersByTime(CARRIED_ENDORSEMENTS_TIMEOUT_MS - 1);
+    end(finish);
+    await settle();
+    expect(seen.settled).toBe(true);
+    const settledAs = seen.value;
+    if (settledAs instanceof Error) expect(settledAs.message).toBe("Failed to fetch");
+    else expect(settledAs).toEqual([{ account_id: accountId, ...edge }]);
+    // React Query's own timers go with its cache; nothing of ours is left.
+    queryClient.clear();
+    expect(jest.getTimerCount()).toBe(0);
+    jest.advanceTimersByTime(CARRIED_ENDORSEMENTS_TIMEOUT_MS);
+    await settle();
+    expect(seen.value).toBe(settledAs);
   });
 });

@@ -139,12 +139,16 @@ the id names, which are located and read only over the device's host channel
 kinds, commands, environment prefixes, and install commands; skill names, descriptions, bodies, defaults, and session
 grants; public trust material; connection/signaling timing; and IP addresses.
 A browser's device connection that gives up a peer before its offer says why
-in one word from a fixed list (`rtc.abandon`, #182): its saved host approvals
-or device key could not be read or is missing, the host's key is not the one
-it approved, the server named no usable host key, the peer or the offer could
-not be made, a step ran out of time, or its socket was replaced. The frame
-carries nothing else, and the server keeps only the last word on the socket,
-for its log line about a socket that ended soon after it opened.
+in one word from a fixed list, and how far that peer had got in a word from
+another (`rtc.abandon`, #182). Why: its saved host approvals could not be read;
+its device key could not be read or is missing; the server sent a key this
+browser had approved and then revoked, or, for a host it approved, a different
+key or none; for a host it has not approved, the server named no usable key;
+the peer or the offer could not be made; a step ran out of time; its socket
+was replaced; or another reason. How far: creating the peer, the trust
+decision, making the offer, or fetching the account's endorsements. The frame
+carries nothing else, and the server keeps only the last reason and stage on
+the socket, for its log line about a socket that ended soon after it opened.
 Host-agent availability flows expose the definition target, installed
 path/version data, and errors. Historical install output/errors, policy, and
 update timestamps can remain stored. Server-driven installation and agent

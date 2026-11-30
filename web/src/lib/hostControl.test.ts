@@ -1,5 +1,6 @@
 // @ts-nocheck -- focused browser API fakes; production code remains fully type-checked.
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { QueryClient } from "@tanstack/react-query";
 
 /** Poll until `cond` holds (deadline-bounded) — fixed sleeps flake on loaded
@@ -16,6 +17,8 @@ import {
   CONSUMER_REFUSED_MESSAGE,
   HOST_CONTROL_PROTOCOL,
   HostControlClient,
+  RTC_ABANDON_REASONS,
+  RTC_ABANDON_STAGES,
 } from "./hostControl";
 import {
   decodeEd25519PublicKeyWire,
@@ -3296,8 +3299,8 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
     client.connect();
     const ws = accept();
     await until(() => types(ws).includes("rtc.close"), "the attempt ends");
-    // The frame is the reason and nothing else.
-    expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason }]);
+    // The frame is the reason and the stage reached, and nothing else.
+    expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason, stage: "trust" }]);
     expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
     // Nothing else about the attempt changed: a refusal stays terminal, the
     // rest retry on the schedule.
@@ -3354,7 +3357,7 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
     const ws = accept();
     // Before, nothing reached the server; now only the reason does.
     expect(ws.sent.map((frame) => JSON.parse(frame))).toEqual([
-      { type: "rtc.abandon", reason: "start_failed" },
+      { type: "rtc.abandon", reason: "start_failed", stage: "starting" },
     ]);
     client.close();
   });
@@ -3375,7 +3378,7 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
     client.connect();
     const ws = accept();
     await until(() => types(ws).includes("rtc.close"), "the attempt ends");
-    expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason: "offer_failed" }]);
+    expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason: "offer_failed", stage: "offer" }]);
     expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
     client.close();
   });
@@ -3406,7 +3409,7 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
       jest.advanceTimersByTime(14_999);
       expect(ws.sent).toEqual([]);
       jest.advanceTimersByTime(1);
-      expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason }]);
+      expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason, stage: stuckAt }]);
       expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
       client.close();
     } finally {
@@ -3424,13 +3427,44 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
     window.dispatchEvent(new Event("online"));
     expect(socketsOf(hostId)).toHaveLength(2);
     expect(first.sent.map((frame) => JSON.parse(frame))).toEqual([
-      { type: "rtc.abandon", reason: "replaced" },
+      { type: "rtc.abandon", reason: "replaced", stage: "trust" },
     ]);
     // The new socket throws the half-made peer away and starts again. Its
     // rtc.close is for a peer already accounted for: no second reason.
     const second = accept();
     expect(types(second)).toEqual(["rtc.close"]);
     client.close();
+  });
+
+  test("a waiting tab that is shown starts its peer over and says other, at the stage reached", async () => {
+    const client = deviceClient({ resolveSignedRtcTrust: never });
+    client.connect();
+    const ws = accept();
+    FakePeerConnection.instances.at(-1).connectionState = "new";
+    // Shown while the trust decision is still pending, on a socket the server
+    // spoke on just now: the peer is started over on the same socket.
+    document.visibilityState = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason: "other", stage: "trust" }]);
+    expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
+    expect(socketsOf(hostId)).toHaveLength(1);
+    client.close();
+  });
+
+  test("its reasons and stages are the server's, so the lists cannot drift apart", () => {
+    // ws/host.py reads a reason off its list as "other" and a stage off its
+    // list as not given, so a word added on one side alone never reaches the log.
+    const source = readFileSync(
+      new URL("../../../server/spawn_server/ws/host.py", import.meta.url),
+      "utf8",
+    );
+    const serverList = (name: string) => {
+      const match = new RegExp(`^${name} = frozenset\\(\\s*\\{([^}]*)\\}\\s*\\)`, "m").exec(source);
+      if (!match?.[1]) throw new Error(`${name} not found in ws/host.py`);
+      return [...match[1].matchAll(/"([^"]+)"/g)].map((word) => word[1]).sort();
+    };
+    expect([...RTC_ABANDON_REASONS].sort()).toEqual(serverList("RTC_ABANDON_REASONS"));
+    expect([...RTC_ABANDON_STAGES].sort()).toEqual(serverList("RTC_ABANDON_STAGES"));
   });
 
   test("an offer that went out is never followed by a reason, whatever happens next", async () => {
@@ -3564,7 +3598,9 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
       expect(sockets.flatMap((ws) => framesOf(ws, "rtc.offer"))).toEqual([]);
       for (const ws of sockets.slice(0, -1)) {
         expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
-        expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason: "timed_out_endorsements" }]);
+        expect(abandons(ws)).toEqual([
+          { type: "rtc.abandon", reason: "timed_out_endorsements", stage: "endorsements" },
+        ]);
       }
     }
     // And no request for the endorsements since the one that failed.

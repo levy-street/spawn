@@ -1352,7 +1352,8 @@ async def test_a_failure_in_the_short_lived_bookkeeping_changes_nothing(
 
 
 # A browser that gives up a peer before its offer says why (#182): one
-# `rtc.abandon` frame carrying a reason from a fixed list, and nothing else.
+# `rtc.abandon` frame carrying a reason and the stage that peer had reached,
+# each from a fixed list, and nothing else.
 
 
 async def test_a_browser_that_gave_up_before_an_offer_says_why_in_the_line(
@@ -1362,7 +1363,7 @@ async def test_a_browser_that_gave_up_before_an_offer_says_why_in_the_line(
     host_id = await _create_host(user_id, "abandon")
     session_id = str(uuid.uuid4())
     ws = _TimedWebSocket(short_lived_clock, lifetime=0.6, authorization=f"Bearer {token}")
-    ws.queue_text({"type": "rtc.abandon", "reason": "identity_missing"})
+    ws.queue_text({"type": "rtc.abandon", "reason": "identity_missing", "stage": "trust"})
     ws.queue_text({"type": "rtc.close", "session_id": session_id, **_metadata(host_id)})
     ws.queue_disconnect()
     with caplog.at_level("WARNING", logger="spawn.ws.host"):
@@ -1374,24 +1375,24 @@ async def test_a_browser_that_gave_up_before_an_offer_says_why_in_the_line(
     assert _short_lived_lines(caplog) == [
         "short-lived host signaling socket: ended 0.6 s after accept; client close code none; "
         "rtc.config sent; received rtc.abandon=1, rtc.close=1; last rtc.status sent none; "
-        "client gave up before an offer: identity_missing; "
+        "client gave up on a peer before its offer: identity_missing (at trust); "
         "this line stands for 1 such socket of one account and host since the last line like this"
     ]
     _assert_names_no_one(_short_lived_lines(caplog), host_id, user_id, token, session_id)
 
 
-async def test_an_abandon_reason_off_the_list_is_other_and_the_last_one_counts(
+async def test_an_abandon_reason_or_stage_off_the_list_is_not_named_and_the_last_one_counts(
     client, short_lived_clock, caplog
 ):
     user_id, token = await _signup(client, "host-ws-abandon-other@example.com")
     host_id = await _create_host(user_id, "abandon-other")
 
-    async def attach(*reasons: object) -> str:
+    async def attach(*frames: dict[str, object]) -> str:
         caplog.clear()
         short_lived_clock.now += 601
         ws = _TimedWebSocket(short_lived_clock, lifetime=1.0, authorization=f"Bearer {token}")
-        for reason in reasons:
-            ws.queue_text({"type": "rtc.abandon", "reason": reason})
+        for frame in frames:
+            ws.queue_text({"type": "rtc.abandon", **frame})
         ws.queue_disconnect()
         with caplog.at_level("WARNING", logger="spawn.ws.host"):
             await asyncio.wait_for(host_ws(ws, host_id=host_id), timeout=5)  # type: ignore[arg-type]
@@ -1399,12 +1400,29 @@ async def test_an_abandon_reason_off_the_list_is_other_and_the_last_one_counts(
         _assert_names_no_one([line], host_id, user_id, token)
         return line
 
-    assert "client gave up before an offer: other;" in await attach(f"leaked-{host_id}")
-    assert "client gave up before an offer: other;" in await attach("Timed_Out_Trust")
-    last = await attach("start_failed", "timed_out_endorsements")
+    gave_up = "client gave up on a peer before its offer:"
+    assert f"{gave_up} other;" in await attach({"reason": f"leaked-{host_id}"})
+    assert f"{gave_up} other (at offer);" in await attach(
+        {"reason": "Timed_Out_Trust", "stage": "offer"}
+    )
+    # A stage off the list is not given: the line has no bracket, never the word.
+    for stage in (f"leaked-{host_id}", "Trust", "trust ", 3, None, ["trust"], {"at": "trust"}):
+        line = await attach({"reason": "timed_out_trust", "stage": stage})
+        assert f"{gave_up} timed_out_trust;" in line
+        assert "(at" not in line
+        assert "Trust" not in line
+    for stage in ("starting", "trust", "offer", "endorsements"):
+        line = await attach({"reason": "replaced", "stage": stage})
+        assert f"{gave_up} replaced (at {stage});" in line
+    # The last frame's reason and stage go together: an earlier stage is not
+    # carried over to a frame that gave none.
+    last = await attach(
+        {"reason": "start_failed", "stage": "starting"}, {"reason": "timed_out_endorsements"}
+    )
     assert "received rtc.abandon=2;" in last
-    assert "client gave up before an offer: timed_out_endorsements;" in last
+    assert f"{gave_up} timed_out_endorsements;" in last
     assert "start_failed" not in last
+    assert "(at" not in last
 
 
 async def test_a_malformed_abandon_frame_changes_nothing_else(client, short_lived_clock, caplog):
@@ -1441,7 +1459,9 @@ async def test_a_malformed_abandon_frame_changes_nothing_else(client, short_live
             "stack": f"Error at {host_id}",
             **_metadata(host_id),
         },
-        {"type": "rtc.abandon", "reason": {"nested": True}},
+        {"type": "rtc.abandon", "reason": "identity_missing", "stage": f"at {host_id}"},
+        {"type": "rtc.abandon", "reason": "identity_missing", "stage": {"nested": True}},
+        {"type": "rtc.abandon", "reason": {"nested": True}, "stage": "trust"},
     )
 
     def answers(ws: _TimedWebSocket) -> list[tuple[object, object, object]]:
@@ -1459,7 +1479,7 @@ async def test_a_malformed_abandon_frame_changes_nothing_else(client, short_live
     assert malformed.closed == plain.closed
     lines = _short_lived_lines(caplog)
     assert len(lines) == 2
-    assert "client gave up before an offer" not in lines[0]
-    assert "received pong=2, rtc.abandon=6, rtc.offer=1;" in lines[1]
-    assert "client gave up before an offer: other;" in lines[1]
+    assert "client gave up" not in lines[0]
+    assert "received pong=2, rtc.abandon=8, rtc.offer=1;" in lines[1]
+    assert "client gave up on a peer before its offer: other (at trust);" in lines[1]
     _assert_names_no_one(lines, host_id, user_id, token, session_id)

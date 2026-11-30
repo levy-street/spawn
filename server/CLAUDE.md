@@ -89,12 +89,14 @@ authorization and durable-state requirements for their replacement.
   behalf; the dispatch does not say which), and how many such sockets of that
   account and host have ended since the last line like this, however long ago
   that was. When the browser said why it gave up a peer before its offer, the
-  line also names the last reason: an `rtc.abandon` frame (#182) carries only
-  that, from `RTC_ABANDON_REASONS` (the same list as in
-  `web/src/lib/hostControl.ts`; anything else reads as "other"), and is never
-  answered or acted on. A line without one reads exactly as before. It names
-  no account, host, device key, address or token; frame, status and reason
-  names come from fixed lists. The bookkeeping is plain values on
+  line also names the last reason and, when given, the stage that peer had
+  reached: an `rtc.abandon` frame (#182) carries only those, from
+  `RTC_ABANDON_REASONS` and `RTC_ABANDON_STAGES` (the same lists as in
+  `web/src/lib/hostControl.ts`; a reason off its list reads as "other", a
+  stage off its list as not given), and is never answered or acted on. A line
+  without one reads exactly as before. It names no account, host, device key,
+  address or token; frame, status, reason and stage names come from fixed
+  lists. The bookkeeping is plain values on
   `HostBrowserConn`, read once in the handler's `finally` inside a guard, so
   it never changes how a socket is handled or closed.
 

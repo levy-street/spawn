@@ -104,11 +104,12 @@ _COUNTED_FRAME_TYPES = frozenset(
         "rtc.abandon",
     }
 )
-# Why a browser gave up a peer before its offer went out, as its `rtc.abandon`
-# frame says (#182). The same fixed list as `RTC_ABANDON_REASONS` in
-# web/src/lib/hostControl.ts; anything else counts as "other". The frame
-# carries nothing but the reason, and the server only remembers the last one
-# on the socket for its short-lived-socket line.
+# Why a browser gave up a peer before its offer went out, and how far that
+# peer had got, as its `rtc.abandon` frame says (#182). The same fixed lists as
+# `RTC_ABANDON_REASONS` and `RTC_ABANDON_STAGES` in web/src/lib/hostControl.ts;
+# a reason off its list counts as "other", and a stage off its list as not
+# given. The frame carries nothing but the two, and the server only remembers
+# the last pair on the socket for its short-lived-socket line.
 RTC_ABANDON_REASONS = frozenset(
     {
         "pins_unreadable",
@@ -125,6 +126,7 @@ RTC_ABANDON_REASONS = frozenset(
         "other",
     }
 )
+RTC_ABANDON_STAGES = frozenset({"starting", "trust", "offer", "endorsements"})
 
 
 def _socket_clock() -> float:
@@ -174,6 +176,14 @@ def _abandon_reason(reason: object) -> str:
     return "other"
 
 
+def _abandon_stage(stage: object) -> str | None:
+    """An `rtc.abandon` frame's stage as the line may name it, or None when the
+    frame gave none from the list: never a client's string."""
+    if isinstance(stage, str) and stage in RTC_ABANDON_STAGES:
+        return stage
+    return None
+
+
 def _note_status(conn: HostBrowserConn, status_value: object, *, relayed: bool) -> None:
     """`relayed` is True for a status that came through the host's signal
     channel. That is the daemon's, or one the server made on its behalf
@@ -205,12 +215,13 @@ def _log_short_lived_socket(conn: HostBrowserConn, now: float) -> None:
         )
         last_status = f"{conn.last_status} ({origin})"
     # Only a client that sent `rtc.abandon` adds this; every other line reads
-    # exactly as before.
-    abandoned = (
-        ""
-        if conn.abandon_reason is None
-        else f"client gave up before an offer: {conn.abandon_reason}; "
-    )
+    # exactly as before. "A peer" and "its offer": one socket can give up one
+    # peer and then offer another.
+    if conn.abandon_reason is None:
+        abandoned = ""
+    else:
+        at = "" if conn.abandon_stage is None else f" (at {conn.abandon_stage})"
+        abandoned = f"client gave up on a peer before its offer: {conn.abandon_reason}{at}; "
     log.warning(
         "short-lived host signaling socket: ended %.1f s after accept; client close code %s; "
         "rtc.config %s; received %s; last rtc.status sent %s; %s"
@@ -747,6 +758,7 @@ async def host_ws(
                 # Diagnostic only: remembered for the line in `finally`, and
                 # never answered or acted on, whatever its shape.
                 conn.abandon_reason = _abandon_reason(obj.get("reason"))
+                conn.abandon_stage = _abandon_stage(obj.get("stage"))
                 continue
             if not _metadata_matches(obj, host_id, rtc_version):
                 await errors.send("invalid_frame", frame_type)

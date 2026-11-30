@@ -66,7 +66,7 @@ its tiles before deleting the workspace.
 | --- | --- | --- | --- |
 | Browser session signaling | `/ws/browser?session_id=<session UUID>` | WS subprotocol `spawn.v3` | RTC signaling and disclosed `session.status` / `session.exit`; no terminal-content fallback |
 | Daemon control | `/ws/daemon` | WS subprotocol `spawn.control.v3` | registration, lifecycle, disclosed activity, agent availability, and RTC signaling |
-| Browser host signaling | `/ws/host?host_id=<host UUID>` | WS subprotocol `spawn.host.v1` | RTC signaling for the host control channel; a device connection that gives up a peer before its offer sends `{"type": "rtc.abandon", "reason": …}`, the reason from a fixed list and nothing else, which the server only logs (#182) |
+| Browser host signaling | `/ws/host?host_id=<host UUID>` | WS subprotocol `spawn.host.v1` | RTC signaling for the host control channel; a device connection that gives up a peer before its offer sends `{"type": "rtc.abandon", "reason": …, "stage": …}`, the reason and the stage that peer had reached each from a fixed list and nothing else, which the server only logs (#182) |
 | Session PTY | DataChannel `spawn.pty` | protocol version 2 | raw PTY bytes on an admitted channel |
 | Session control | DataChannel `spawn.ctl` | locked protocol version 1 | replay, viewport/display ownership, and session uploads |
 | Host control | DataChannel `spawn.host.ctl` | protocol version 1 | host filesystem and host-scoped protected operations |

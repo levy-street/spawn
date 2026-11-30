@@ -33,11 +33,13 @@ export const HOST_CONTROL_VERSION = 1;
 
 /**
  * Why the owner of a device connection gave up a peer before its offer went
- * out (#182). It sends `{"type": "rtc.abandon", "reason": <one of these>}` on
- * the signalling socket, once per peer, and nothing else: no host, session,
- * key or message. The server keeps the last one and names it in its line about
- * a short-lived socket; it reads anything off this list as "other", so the two
- * lists must match (`RTC_ABANDON_REASONS` in server/spawn_server/ws/host.py).
+ * out (#182). It sends `{"type": "rtc.abandon", "reason": <one of these>,
+ * "stage": <one of RTC_ABANDON_STAGES>}` on the signalling socket, once per
+ * peer, and nothing else: no host, session, key or message. The server keeps
+ * the last reason and stage and names them in its line about a short-lived
+ * socket; it reads a reason off this list as "other" and a stage off its list
+ * as not given, so the lists must match (`RTC_ABANDON_REASONS` and
+ * `RTC_ABANDON_STAGES` in server/spawn_server/ws/host.py).
  */
 export const RTC_ABANDON_REASONS = [
   // The trust decision (signed-rtc-trust.ts) said no.
@@ -59,8 +61,13 @@ export const RTC_ABANDON_REASONS = [
 ] as const;
 export type RtcAbandonReason = (typeof RTC_ABANDON_REASONS)[number];
 
-/** What a peer whose offer has not gone out yet is waiting on. */
-type PreparingStage = "starting" | "trust" | "offer" | "endorsements";
+/**
+ * What a peer whose offer has not gone out yet is waiting on: being created,
+ * the trust decision, creating and signing the offer, or the account's
+ * endorsements. An `rtc.abandon` frame names the one it had reached.
+ */
+export const RTC_ABANDON_STAGES = ["starting", "trust", "offer", "endorsements"] as const;
+type PreparingStage = (typeof RTC_ABANDON_STAGES)[number];
 interface PreparingPeer {
   stage: PreparingStage;
 }
@@ -2199,10 +2206,10 @@ export class HostControlClient {
   }
 
   /**
-   * The peer being prepared will not make its offer: tell the server why, in
-   * one `rtc.abandon` frame on `ws` (#182). Only a device connection says so,
-   * only once per peer, only for `expected` (when given) and only while the
-   * socket is open; a deliberate close says nothing.
+   * The peer being prepared will not make its offer: tell the server why, and
+   * the stage it had reached, in one `rtc.abandon` frame on `ws` (#182). Only
+   * a device connection says so, only once per peer, only for `expected` (when
+   * given) and only while the socket is open; a deliberate close says nothing.
    */
   private abandonPreparing(
     reason: RtcAbandonReason,
@@ -2215,7 +2222,7 @@ export class HostControlClient {
     if (!this.options.deviceConnection || this.stopped) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try {
-      ws.send(JSON.stringify({ type: "rtc.abandon", reason }));
+      ws.send(JSON.stringify({ type: "rtc.abandon", reason, stage: preparing.stage }));
     } catch {
       // A socket that cannot take it is being replaced; the attempt is over either way.
     }
