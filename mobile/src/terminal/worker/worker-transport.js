@@ -162,6 +162,11 @@
 
   async function startPeer(message) {
     if (state.mode !== "host") throw new Error("Terminal views attach to the daemon connection.");
+    // The session native asked for last, kept or not: a connected peer stays
+    // through a `connect` that does not force a rebuild, under its own older
+    // session, and native compares what this worker asks of it with this one
+    // (worker-channel-watch.js).
+    state.connectRtcSessionId = message.rtcSessionId;
     if (state.pc?.connectionState === "connected" && message.forceRebuild !== true) return;
     if (state.pc && state.rtcSessionId === message.rtcSessionId) return;
     // A peer replaced because no channel opened on it tells the server and

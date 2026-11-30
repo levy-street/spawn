@@ -209,6 +209,10 @@
           message: "Host tool channel could not open.",
           retryable: false,
         });
+        // Ready, yet the WebView would not create the channel (#184): the
+        // watch replaces the peer, within its limits, once the tool has its
+        // answer.
+        api.channelWatch?.creationFailed();
       }
       return true;
     }

@@ -3661,3 +3661,186 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
     document.visibilityState = "visible";
   });
 });
+
+describe("HostControlClient gives every peer the first one's deadline", () => {
+  const v2 = { ...metadata, protocol_version: 2 };
+  const DEADLINE = 15_000;
+  const binding = { binding_nonce: "a".repeat(32), binding_generation: 3 };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  /** Wait on the client's own work (signing an offer), never on the clock. */
+  async function until(condition: () => boolean, what: string): Promise<void> {
+    for (let turn = 0; turn < 20_000 && !condition(); turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    if (!condition()) throw new Error(`never happened: ${what}`);
+  }
+
+  function types(ws) {
+    return ws.sent.map((frame) => JSON.parse(frame).type);
+  }
+
+  function accept() {
+    const ws = FakeWebSocket.instances.at(-1);
+    ws.onopen?.();
+    ws.receive({
+      type: "rtc.config",
+      enabled: true,
+      ice_servers: [{ urls: ["turn:relay.example"] }],
+      ice_transport_policy: "relay",
+      ...v2,
+    });
+    return ws;
+  }
+
+  function hello(pc) {
+    pc.channel.onopen?.();
+    pc.channel.receive(
+      JSON.stringify({
+        version: 1,
+        type: "hello",
+        protocol: HOST_CONTROL_PROTOCOL,
+        capabilities: ["session.transport.v1"],
+      }),
+    );
+  }
+
+  /** A device connection whose first peer is ready and bound. */
+  async function readyDevice(options = {}) {
+    const signed = await signedRtcTrust();
+    const client = new HostControlClient(hostId, {
+      deviceConnection: true,
+      reconnectRandom: () => 0.5,
+      resolveSignedRtcTrust: async () => ({ mode: "signed", capability: signed.trust }),
+      loadCarriedEndorsements: async () => [],
+      ...options,
+    });
+    client.connect();
+    const ws = accept();
+    await until(() => types(ws).includes("rtc.offer"), "the first offer goes out");
+    const first = FakePeerConnection.instances.at(-1);
+    hello(first);
+    ws.receive({
+      type: "rtc.status",
+      session_id: framesOf(ws, "rtc.offer")[0].session_id,
+      status: "connected",
+      ...binding,
+      ...v2,
+    });
+    expect(client.getState()).toBe("ready");
+    return { client, ws, first };
+  }
+
+  /** The ways a later peer starts on a signalling socket that is already
+   *  open; each resolves with that socket once the later peer exists. */
+  const laterPeer = {
+    "a rebuild": async ({ client, ws }) => {
+      expect(client.rebuildPeer()).toBe(true);
+      return ws;
+    },
+    "an ICE restart that gave up": async ({ ws, first }) => {
+      first.connectionState = "failed";
+      first.onconnectionstatechange?.();
+      await until(
+        () => framesOf(ws, "rtc.offer").some((offer) => offer.ice_restart),
+        "the ICE restart is offered",
+      );
+      jest.advanceTimersByTime(10_000);
+      return ws;
+    },
+    "a resume the server did not confirm": async ({ ws }) => {
+      ws.onclose?.({ code: 1012 });
+      jest.advanceTimersByTime(500);
+      const resumed = accept();
+      await until(() => types(resumed).includes("rtc.resume"), "the resume is asked for");
+      jest.advanceTimersByTime(3_000);
+      return resumed;
+    },
+  };
+  /** Failed attempts before the later peer's, so its retry's place in the schedule. */
+  const failuresBefore = {
+    "a rebuild": 0,
+    "an ICE restart that gave up": 0,
+    "a resume the server did not confirm": 1,
+  };
+
+  test.each(
+    Object.keys(laterPeer),
+  )("after %s, an offer never answered is given up at the deadline and retried on the schedule", async (how) => {
+    const endpoint = await readyDevice();
+    const ws = await laterPeer[how](endpoint);
+    await until(() => FakePeerConnection.instances.length === 2, "a later peer starts");
+    const later = FakePeerConnection.instances[1];
+    later.connectionState = "new";
+    later.channel.readyState = "connecting";
+    await until(
+      () =>
+        framesOf(ws, "rtc.offer").some(
+          (offer) =>
+            !offer.ice_restart &&
+            offer.session_id !== framesOf(endpoint.ws, "rtc.offer")[0].session_id,
+        ),
+      "its offer goes out",
+    );
+    const offer = framesOf(ws, "rtc.offer").at(-1);
+    const sockets = FakeWebSocket.instances.length;
+    const closes = framesOf(ws, "rtc.close").length;
+
+    // The host never answers it.
+    jest.advanceTimersByTime(DEADLINE - 1);
+    expect(framesOf(ws, "rtc.close")).toHaveLength(closes);
+    jest.advanceTimersByTime(1);
+    // Given up as a first peer is: its binding closed ...
+    expect(framesOf(ws, "rtc.close").at(-1)).toMatchObject({ session_id: offer.session_id });
+    expect(framesOf(ws, "rtc.abandon")).toEqual([]);
+    // ... and tried again when the reconnect backoff says, not at once.
+    expect(FakeWebSocket.instances).toHaveLength(sockets);
+    const wait = backoffDelay(failuresBefore[how], { base: 500, cap: 30_000 }, () => 0.5);
+    jest.advanceTimersByTime(wait - 1);
+    expect(FakeWebSocket.instances).toHaveLength(sockets);
+    jest.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances).toHaveLength(sockets + 1);
+    endpoint.client.close();
+  });
+
+  test("a later peer whose offer never went out says why at the deadline, as a first one does", async () => {
+    let endorsements = 0;
+    const endpoint = await readyDevice({
+      loadCarriedEndorsements: () =>
+        ++endorsements === 1 ? Promise.resolve([]) : new Promise(() => {}),
+    });
+    expect(endpoint.client.rebuildPeer()).toBe(true);
+    await until(() => endorsements === 2, "the later peer waits on the endorsements");
+    const sent = types(endpoint.ws).length;
+    jest.advanceTimersByTime(DEADLINE - 1);
+    expect(types(endpoint.ws)).toHaveLength(sent);
+    jest.advanceTimersByTime(1);
+    expect(types(endpoint.ws).slice(sent)).toEqual(["rtc.abandon", "rtc.close"]);
+    expect(framesOf(endpoint.ws, "rtc.abandon")).toEqual([
+      { type: "rtc.abandon", reason: "timed_out_endorsements", stage: "endorsements" },
+    ]);
+    endpoint.client.close();
+  });
+
+  test("a later peer that connects in time is left alone", async () => {
+    const endpoint = await readyDevice();
+    expect(endpoint.client.rebuildPeer()).toBe(true);
+    await until(() => framesOf(endpoint.ws, "rtc.offer").length === 2, "its offer goes out");
+    jest.advanceTimersByTime(DEADLINE - 1_000);
+    hello(FakePeerConnection.instances[1]);
+    expect(endpoint.client.getState()).toBe("ready");
+    const sent = types(endpoint.ws).length;
+    jest.advanceTimersByTime(10 * DEADLINE);
+    expect(types(endpoint.ws)).toHaveLength(sent);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(endpoint.client.getState()).toBe("ready");
+    endpoint.client.close();
+  });
+});

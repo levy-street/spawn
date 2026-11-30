@@ -45,8 +45,14 @@ stops announcing without releasing its lock (a hung tab, or one frozen without
 its freeze event) loses it: a visible tab that hears nothing for ten seconds
 steals the lock, and the silent owner stands down and follows when it resumes.
 A tab whose own timers were suspended does not count that gap as the owner's
-silence. A connection that retires itself is rebuilt by the provider rather
-than left closed until a reload.
+silence. The owner closes the channels of a tab it has not heard from for
+twelve seconds; a waiting tab renews that lease whenever it hears the owner
+announce, at most every four seconds, and again when it is shown, so a
+background tab whose own timers run once a minute keeps its terminals open
+rather than reopening them, two channels each, every minute; a tab that is
+really gone still loses them twelve seconds after its last word. A connection
+that retires itself is rebuilt by the provider rather than left closed until
+a reload.
 
 An owner can also keep announcing while it holds nothing usable — page code
 from before a fix, or a client that lost track of its own peer — and every
@@ -112,19 +118,20 @@ an answer stands the watch down: a refusal is one — the daemon closes a
 channel it refuses at once. A host briefly unreachable loses ICE consent and
 leaves readiness, which resets the watch. A real wedge is replaced about
 thirty seconds after the first unanswered open (ten to suspect, twenty for the
-two probes), or about sixty when the root has gone silent too. In the browser,
-a channel the owner tab cannot create while its peer is ready is a reason too
-(#184): on a connected peer Chrome's `createDataChannel` throws, for the
-channels the app opens, when no stream id is free or when the labels and
-protocols of the channels it still holds, closing ones included, would pass
-1 MiB with the new one's, so the owner replaces the peer at once (within the
-backoff below), without a probe, whose shorter label could still fit; a
-creation refused because the peer is not ready says nothing, and the phone's
-host worker does not do this yet. One proof at a time; rebuilds for this
-reason are at least thirty seconds apart, each one in a run doubling that to
-at most five minutes, and a run ends only when the replacement has gone five
-minutes without a suspicion: views reattaching and being answered after a
-rebuild say nothing about whether the fault returns. Each rebuild logs one
+two probes), or about sixty when the root has gone silent too. A channel the
+holder cannot create while its peer is ready is a reason too (#184): on a
+connected peer `createDataChannel` throws, for the channels the app opens, when
+it has nothing left to give a new one (in Chrome, when no stream id is free or
+when the labels and protocols of the channels it still holds, closing ones
+included, would pass 1 MiB with the new one's), so the holder replaces the
+peer at once (within the backoff below), without a probe, whose shorter label
+could still fit. That goes for a terminal's channels, a tool's and a probe's
+alike, in the browser's owner tab and in the phone's host worker; a creation
+refused because the peer is not ready says nothing. One proof at a time;
+rebuilds for these reasons are at least thirty seconds apart, each one in a
+run doubling that to at most five minutes, and a run ends only when the
+replacement has gone five minutes without a suspicion: views reattaching and
+being answered after a rebuild say nothing about whether the fault returns. Each rebuild logs one
 line naming the host and what each step found (how long it waited, or that a
 channel could not be created), and nothing a terminal carries: the browser
 console, the phone's device log. The phone's terminal Diagnostics sheet shows

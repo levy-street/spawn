@@ -1739,18 +1739,7 @@ export class HostControlClient {
     }
     if (!preserveHealthyRtc) this.setState("connecting");
     this.clearConnectDeadline();
-    if (!preserveHealthyRtc) {
-      this.connectTimer = setTimeout(
-        () => {
-          if (attempt !== this.connectionAttempt || this.stopped) return;
-          this.connectTimer = null;
-          if (this.preparing)
-            this.abandonPreparing(ABANDON_REASON_FOR_TIMEOUT[this.preparing.stage]);
-          this.failRtc();
-        },
-        Math.max(1, this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS),
-      );
-    }
+    if (!preserveHealthyRtc) this.armConnectDeadline(attempt);
     let ws: WebSocket;
     try {
       ws = new WebSocket(
@@ -1995,6 +1984,11 @@ export class HostControlClient {
     if (!this.isCurrentWebSocket(ws, attempt)) return;
     this.cleanupRtc(true);
     if (!this.isCurrentWebSocket(ws, attempt) || ws.readyState !== WebSocket.OPEN) return;
+    // A peer started on a socket that is already open (a rebuild, an ICE
+    // restart or a resume that gave up) gets the deadline a socket's first
+    // peer has; one that starts while that deadline runs keeps what is left.
+    // Without it an offer never answered waited for ever.
+    if (!this.connectTimer) this.armConnectDeadline(attempt);
     const sessionId = crypto.randomUUID();
     const preparing: PreparingPeer = { stage: "starting" };
     this.preparing = preparing;
@@ -2974,6 +2968,24 @@ export class HostControlClient {
     if (this.sessionId === null && this.reconnectTimer) return;
     this.cleanupRtc(true);
     this.scheduleReconnect();
+  }
+
+  /**
+   * Give up the attempt on socket `attempt` if nothing has said hello within
+   * the connect timeout: a peer whose offer never went out says why, and the
+   * attempt fails onto the reconnect backoff.
+   */
+  private armConnectDeadline(attempt: number): void {
+    this.clearConnectDeadline();
+    this.connectTimer = setTimeout(
+      () => {
+        if (attempt !== this.connectionAttempt || this.stopped) return;
+        this.connectTimer = null;
+        if (this.preparing) this.abandonPreparing(ABANDON_REASON_FOR_TIMEOUT[this.preparing.stage]);
+        this.failRtc();
+      },
+      Math.max(1, this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS),
+    );
   }
 
   private clearConnectDeadline(): void {

@@ -178,19 +178,29 @@ export type WorkerToNativeMessage =
   | (WorkerMessage & { type: "clipboard-write"; requestId: string; text: string })
   | (WorkerMessage & { type: "diagnostic"; diagnostic: WorkerDiagnostic })
   | (WorkerMessage & {
-      /** The host worker found that no new channel opens on its peer while the
-       *  root still answers (`worker-channel-watch.js`); native replaces it. */
+      /** The host worker found that no new channel opens on its peer
+       *  (`worker-channel-watch.js`); native replaces it. */
       type: "rebuild";
-      reason: "channels_unanswered";
-      /** The peer it is about: native acts only while that peer is still the active one. */
+      /** The session of the `connect` native sent this worker last, whether
+       *  or not the worker replaced its peer for it: native acts only while
+       *  that is still its newest. */
       rtcSessionId: string;
-      waitedMs: number;
-      probeMs: number;
-      /** Whether the root answered the ping, and after how long (or how long it was silent). */
-      rootAnswered: boolean;
-      rootMs: number;
       rebuilds: number;
-    })
+    } & (
+        | {
+            /** Channels went unanswered while the root still answered. */
+            reason: "channels_unanswered";
+            waitedMs: number;
+            probeMs: number;
+            /** Whether the root answered the ping, and after how long (or how long it was silent). */
+            rootAnswered: boolean;
+            rootMs: number;
+          }
+        | {
+            /** The WebView could not create a channel on the ready peer (#184). */
+            reason: "channel_not_created";
+          }
+      ))
   | (WorkerMessage & { type: "connection-info"; info: ConnectionInfo })
   | (WorkerMessage & {
       type: "upload-progress";

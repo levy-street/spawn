@@ -29,8 +29,18 @@
   // answers a probe inside those windows; one briefly unreachable loses ICE
   // consent and leaves `connected`, which resets the watch.
   //
+  // A channel the WebView cannot create on a ready peer (#184) is proof by
+  // itself, with no probe: `createDataChannel` threw, for a terminal's attach,
+  // a host tool or a probe of the watch's own, which on a connected peer means
+  // it has nothing left to give a new channel (a free stream id, or room for
+  // the labels of the channels it still holds). A probe's label is shorter than
+  // a terminal's, so it can still fit where a terminal's no longer does, and its
+  // hello would stand the watch down while every terminal kept failing. The
+  // asker gets the answer it always got first. A creation refused because the
+  // peer is not connected says nothing.
+  //
   // A refusal is an answer: the daemon closes a channel it refuses at once.
-  // One proof at a time. Rebuilds for this reason are at least thirty seconds
+  // One proof at a time. Rebuilds for these reasons are at least thirty seconds
   // apart and each one in a run doubles that, up to five minutes; a run ends
   // only when the peer has gone five minutes without a suspicion, since views
   // reattaching and being answered after a rebuild say nothing about whether
@@ -90,6 +100,9 @@
         ordered: true,
       });
     } catch {
+      // A ready peer that cannot create a channel opens nothing new: proof,
+      // not a peer the watch could not test.
+      if (peerReady()) replace(current, { reason: "channel_not_created" });
       return false;
     }
     current.probes.push(channel);
@@ -155,23 +168,32 @@
     if (proof !== current || !current.probesSilent) return;
     const rootAnswered = current.rootAnsweredMs !== null;
     if (!rootAnswered && current.rootSilentPings < 2) return;
+    replace(current, {
+      reason: "channels_unanswered",
+      waitedMs: current.waitedMs,
+      probeMs: now() - current.since,
+      rootAnswered,
+      rootMs: rootAnswered ? current.rootAnsweredMs : current.rootSilentMs,
+    });
+  }
+
+  /** End any proof and ask native for a new peer, no sooner than the run allows. */
+  function replace(current, why) {
     const at = now();
-    const probeMs = at - current.since;
-    endProof(current);
+    if (current) endProof(current);
     if (at < notBefore || !peerReady()) return;
     rebuilds += 1;
     troubleAt = at;
     notBefore = at + Math.min(REBUILD_BACKOFF_CAP_MS, REBUILD_BACKOFF_MS * 2 ** (rebuilds - 1));
     // Native replaces this peer, and only this one, and says why; nothing a
-    // terminal carries is in it.
+    // terminal carries is in it. It acts only while the session it last asked
+    // this worker for is still its newest: a worker that kept a connected peer
+    // through a `connect` that did not force a rebuild still holds the older
+    // session, which native has stopped naming.
     api.post({
       type: "rebuild",
-      reason: "channels_unanswered",
-      rtcSessionId: state.rtcSessionId,
-      waitedMs: current.waitedMs,
-      probeMs,
-      rootAnswered,
-      rootMs: rootAnswered ? current.rootAnsweredMs : current.rootSilentMs,
+      ...why,
+      rtcSessionId: state.connectRtcSessionId ?? state.rtcSessionId,
       rebuilds,
     });
   }
@@ -232,6 +254,15 @@
     /** The channel went for a reason that says nothing about the daemon. */
     forget(label) {
       take(label);
+    },
+    /** The worker could not create a channel on the peer, once its asker has
+     * been answered: proof by itself while the peer is ready. */
+    creationFailed() {
+      if (!peerReady()) return;
+      const at = now();
+      if (rebuilds > 0 && at - troubleAt >= RUN_QUIET_MS) rebuilds = 0;
+      troubleAt = at;
+      replace(proof, { reason: "channel_not_created" });
     },
     /** The peer left `connected` or was torn down. The run of rebuilds and
      * its backoff carry over to the next peer. */

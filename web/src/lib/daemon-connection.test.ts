@@ -1407,3 +1407,80 @@ test("a link whose offers the host keeps refusing is not taken over; one gone qu
   await within(() => roots.length === 2, 60_000);
   expect(performance.now() - quiet).toBeGreaterThanOrEqual(STUCK_LEAD_MS);
 });
+
+// Chrome runs the timers of a tab hidden for more than five minutes about once
+// a minute, unless the page holds an open data channel; a waiting tab holds
+// none (https://developer.chrome.com/blog/timer-throttling-in-chrome-88).
+// Messages still reach it at once.
+const THROTTLED_MS = 60_000;
+const LEASE_MS = 12_000;
+/** A waiting tab whose own timers run as Chrome runs a long-hidden tab's. */
+function throttledTab() {
+  const running = globalThis.setInterval;
+  const throttled = ((handler: () => void, _ms?: number) =>
+    running(handler, THROTTLED_MS)) as unknown as typeof setInterval;
+  globalThis.setInterval = throttled;
+  const before = Bus.messages.length;
+  try {
+    const connection = connect();
+    const bus = [...Bus.instances].at(-1)!;
+    const id = (Bus.messages[before] as Said).from;
+    return { connection, bus, id };
+  } finally {
+    globalThis.setInterval = running;
+  }
+}
+function saidBy(id: string) {
+  return (Bus.messages as Said[]).filter((message) => message.from === id);
+}
+
+test("a background tab whose timers run once a minute keeps its channels; one that stops answering loses them at the lease", async () => {
+  jest.useFakeTimers();
+  connect();
+  const waiting = throttledTab();
+  await within(() => waiting.connection.getSnapshot().state === "ready", 1_000);
+  const root = roots[0];
+  Object.assign(globalThis.document, { visibilityState: "hidden" });
+  // A quiet shell: nothing arrives on its channels to acknowledge.
+  const view = waiting.connection.createChannel(label("pty"));
+  await within(() => view.readyState === "open", 1_000);
+  // When the owner last heard this tab.
+  let lastWord = performance.now();
+  const post = waiting.bus.postMessage.bind(waiting.bus);
+  waiting.bus.postMessage = (data: unknown) => {
+    if (!Bus.hung.has(waiting.bus)) lastWord = performance.now();
+    post(data);
+  };
+  const said = saidBy(waiting.id).length;
+
+  await advance(10 * 60_000, 500);
+  expect(view.readyState).toBe("open");
+  expect(root.channels[0].readyState).toBe("open");
+  // It renewed the lease on the owner's word, at most every few seconds.
+  expect(saidBy(waiting.id).length - said).toBeLessThanOrEqual(
+    (10 * 60_000) / 4_000 + 2 * ((10 * 60_000) / THROTTLED_MS) + 2,
+  );
+
+  // A tab that stops answering altogether, hung or gone without a word,
+  // loses them when the lease since its last word runs out, at the owner's
+  // next heartbeat.
+  Bus.hung.add(waiting.bus);
+  await advance(lastWord + LEASE_MS - 100 - performance.now(), 50);
+  expect(root.channels[0].readyState).toBe("open");
+  await advance(2_000 + 200, 50);
+  expect(root.channels[0].readyState).toBe("closed");
+});
+
+test("a waiting tab that is shown renews its lease at once, not on its next timer", async () => {
+  jest.useFakeTimers();
+  connect();
+  const waiting = throttledTab();
+  await within(() => waiting.connection.getSnapshot().state === "ready", 1_000);
+  Object.assign(globalThis.document, { visibilityState: "hidden" });
+  await advance(1_000);
+  const said = saidBy(waiting.id).length;
+  Object.assign(globalThis.document, { visibilityState: "visible" });
+  document.dispatchEvent(new Event("visibilitychange"));
+  const renewed = saidBy(waiting.id).slice(said);
+  expect(renewed.map((message) => message.type)).toEqual(["heartbeat"]);
+});
