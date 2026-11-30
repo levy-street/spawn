@@ -75,6 +75,19 @@ export const HOST_IDENTITY_BLOCKED_REASON =
   "Connections to this host are blocked until it is removed and possessed again.";
 
 /**
+ * What stood in the way of a signed session, where the decision alone does
+ * not say: no WebCrypto, no usable host key from the server, or this
+ * browser's device key unreadable or absent. Diagnostic only: a device
+ * connection that gives up names it to the server in its `rtc.abandon` frame
+ * (#182); nothing decides on it.
+ */
+export type SignedRtcTrustCause =
+  | "no_webcrypto"
+  | "host_key_missing"
+  | "identity_unreadable"
+  | "identity_missing";
+
+/**
  * The trust decision for one live RTC connection generation.
  * - `signed`   — offers are signed with this browser's identity. Either a
  *   local pin matched (host fully verified), or the host is unpinned and the
@@ -100,8 +113,12 @@ export type SignedRtcTrustDecision =
        */
       readonly hostVerified: boolean;
     }
-  | { readonly mode: "unpinned" }
-  | { readonly mode: "refuse"; readonly reason: SignedRtcRefusalReason };
+  | { readonly mode: "unpinned"; readonly cause?: SignedRtcTrustCause }
+  | {
+      readonly mode: "refuse";
+      readonly reason: SignedRtcRefusalReason;
+      readonly cause?: SignedRtcTrustCause;
+    };
 
 export interface ResolveSignedRtcTrustInput {
   readonly accountId: string;
@@ -142,7 +159,7 @@ export async function resolveSignedRtcTrust(
   // every connection — refusing here would break all traffic on such an origin
   // without protecting anything.
   if (typeof globalThis.crypto?.subtle === "undefined") {
-    return { mode: "unpinned" };
+    return { mode: "unpinned", cause: "no_webcrypto" };
   }
 
   const origin = input.origin ?? browserHostPinServerOrigin();
@@ -168,12 +185,12 @@ export async function resolveSignedRtcTrust(
   try {
     identity = await loadBrowserDeviceIdentity(input.accountId, input.deviceIdentityStorage ?? {});
   } catch {
-    return { mode: "refuse", reason: "browser_identity_unavailable" };
+    return { mode: "refuse", reason: "browser_identity_unavailable", cause: "identity_unreadable" };
   }
   if (identity === null) {
     // A pinned host must never be reached over a raw path, so a missing signing
     // identity is a hard refusal rather than a silent downgrade.
-    return { mode: "refuse", reason: "browser_identity_unavailable" };
+    return { mode: "refuse", reason: "browser_identity_unavailable", cause: "identity_missing" };
   }
 
   const signer = identity;
@@ -242,19 +259,19 @@ async function signedTofuOrUnpinned(
   input: ResolveSignedRtcTrustInput,
 ): Promise<SignedRtcTrustDecision> {
   const claimed = input.claimedHostPublicKey;
-  if (claimed === null) return { mode: "unpinned" };
+  if (claimed === null) return { mode: "unpinned", cause: "host_key_missing" };
   try {
     decodeEd25519PublicKeyWire(claimed);
   } catch {
-    return { mode: "unpinned" };
+    return { mode: "unpinned", cause: "host_key_missing" };
   }
   let identity: BrowserDeviceIdentity | null;
   try {
     identity = await loadBrowserDeviceIdentity(input.accountId, input.deviceIdentityStorage ?? {});
   } catch {
-    return { mode: "unpinned" };
+    return { mode: "unpinned", cause: "identity_unreadable" };
   }
-  if (identity === null) return { mode: "unpinned" };
+  if (identity === null) return { mode: "unpinned", cause: "identity_missing" };
 
   const signer = identity;
   const capability: SignedRtcTrustCapability = {

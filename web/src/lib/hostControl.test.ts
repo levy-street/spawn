@@ -1,5 +1,7 @@
 // @ts-nocheck -- focused browser API fakes; production code remains fully type-checked.
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { QueryClient } from "@tanstack/react-query";
 
 /** Poll until `cond` holds (deadline-bounded) — fixed sleeps flake on loaded
  * CI runners when a 5ms client timeout races an 8ms wall-clock nap. */
@@ -8,12 +10,15 @@ async function waitFor(cond: () => boolean, deadlineMs = 500): Promise<void> {
   while (!cond() && Date.now() < deadline) await Bun.sleep(2);
 }
 
+import { fetchCarriedEndorsements } from "./carried-endorsements";
 import {
   CHANNEL_REQUEST_BUDGET,
   CHANNEL_ROTATE_AFTER_REQUESTS,
   CONSUMER_REFUSED_MESSAGE,
   HOST_CONTROL_PROTOCOL,
   HostControlClient,
+  RTC_ABANDON_REASONS,
+  RTC_ABANDON_STAGES,
 } from "./hostControl";
 import {
   decodeEd25519PublicKeyWire,
@@ -3206,5 +3211,453 @@ describe("HostControlClient conversation inspection", () => {
     );
     await expect(pending).rejects.toThrow(/invalid conversation report/i);
     client.close();
+  });
+});
+
+describe("HostControlClient gives up before an offer and says why (#182)", () => {
+  const v2 = { ...metadata, protocol_version: 2 };
+  const accountId = "00000000-0000-4000-8000-0000000000aa";
+  // The app's QueryClient defaults (lib/query.tsx).
+  const appQueryDefaults = {
+    queries: { staleTime: 10_000, refetchOnWindowFocus: false, retry: 1 },
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  /** Wait on the client's own work (signing an offer), never on the clock:
+   *  the fake clock stands still while the event loop turns. */
+  async function until(condition: () => boolean, what: string): Promise<void> {
+    for (let turn = 0; turn < 20_000 && !condition(); turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    if (!condition()) throw new Error(`never happened: ${what}`);
+  }
+
+  function abandons(ws) {
+    return framesOf(ws, "rtc.abandon");
+  }
+
+  function types(ws) {
+    return ws.sent.map((frame) => JSON.parse(frame).type);
+  }
+
+  function socketsOf(id: string) {
+    return FakeWebSocket.instances.filter((ws) => ws.url.includes(id));
+  }
+
+  /** The newest socket of the client for `id` is accepted and greeted. */
+  function accept(id = hostId) {
+    const ws = socketsOf(id).at(-1);
+    ws.onopen?.();
+    ws.receive({
+      type: "rtc.config",
+      enabled: true,
+      ice_servers: [{ urls: ["turn:relay.example"] }],
+      ice_transport_policy: "relay",
+      ...v2,
+      scope_id: id,
+    });
+    return ws;
+  }
+
+  function deviceClient(options = {}, id = hostId) {
+    return new HostControlClient(id, {
+      deviceConnection: true,
+      reconnectRandom: () => 0.5,
+      ...options,
+    });
+  }
+
+  const never = () => new Promise(() => {});
+
+  test.each([
+    [{ mode: "refuse", reason: "pin_storage_error" }, "pins_unreadable"],
+    [{ mode: "refuse", reason: "host_key_substituted" }, "host_refused"],
+    [{ mode: "refuse", reason: "host_key_revoked" }, "host_refused"],
+    [{ mode: "refuse", reason: "host_key_withheld" }, "host_refused"],
+    [
+      { mode: "refuse", reason: "browser_identity_unavailable", cause: "identity_unreadable" },
+      "identity_unreadable",
+    ],
+    [
+      { mode: "refuse", reason: "browser_identity_unavailable", cause: "identity_missing" },
+      "identity_missing",
+    ],
+    [{ mode: "unpinned", cause: "identity_unreadable" }, "identity_unreadable"],
+    [{ mode: "unpinned", cause: "identity_missing" }, "identity_missing"],
+    [{ mode: "unpinned", cause: "host_key_missing" }, "host_key_missing"],
+    [{ mode: "unpinned", cause: "no_webcrypto" }, "other"],
+    [{ mode: "unpinned" }, "other"],
+  ])("a trust decision %o gives up with %s, once, before rtc.close", async (decision, reason) => {
+    const client = deviceClient({ resolveSignedRtcTrust: async () => decision });
+    client.connect();
+    const ws = accept();
+    await until(() => types(ws).includes("rtc.close"), "the attempt ends");
+    // The frame is the reason and the stage reached, and nothing else.
+    expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason, stage: "trust" }]);
+    expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
+    // Nothing else about the attempt changed: a refusal stays terminal, the
+    // rest retry on the schedule.
+    expect(client.getState()).toBe("error");
+    if (decision.mode === "refuse") expect(client.getSignedRtcRefusal()).toBe(decision.reason);
+    else expect(client.getConnectionError()).toContain("device key");
+    client.close();
+  });
+
+  test("an older server's error reply to the frame changes nothing", async () => {
+    // A server from before #182 counts the frame as "other" and, its scope
+    // fields missing, answers one `error` frame (invalid_frame).
+    for (const decision of [
+      { mode: "refuse", reason: "pin_storage_error" },
+      { mode: "unpinned", cause: "identity_missing" },
+    ]) {
+      FakeWebSocket.instances = [];
+      const client = deviceClient({ resolveSignedRtcTrust: async () => decision });
+      client.connect();
+      const ws = accept();
+      await until(() => types(ws).includes("rtc.close"), "the attempt ends");
+      const before = {
+        state: client.getState(),
+        refusal: client.getSignedRtcRefusal(),
+        error: client.getConnectionError(),
+      };
+      ws.receive({ type: "error", code: "invalid_frame", frame_type: "rtc.abandon" });
+      expect({
+        state: client.getState(),
+        refusal: client.getSignedRtcRefusal(),
+        error: client.getConnectionError(),
+      }).toEqual(before);
+      expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
+      // A refusal still waits for the person; anything else retries on the
+      // schedule it had, half a second for a first failure.
+      jest.advanceTimersByTime(499);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(FakeWebSocket.instances).toHaveLength(decision.mode === "refuse" ? 1 : 2);
+      client.close();
+    }
+  });
+
+  test("a browser that will not create the peer gives up with start_failed", () => {
+    const working = globalThis.RTCPeerConnection;
+    globalThis.RTCPeerConnection = class {
+      constructor() {
+        throw new Error("Cannot create so many PeerConnections");
+      }
+    };
+    try {
+      const client = deviceClient({
+        resolveSignedRtcTrust: async () => ({ mode: "unpinned", cause: "identity_missing" }),
+      });
+      client.connect();
+      const ws = accept();
+      // Before, nothing reached the server; now only the reason does.
+      expect(ws.sent.map((frame) => JSON.parse(frame))).toEqual([
+        { type: "rtc.abandon", reason: "start_failed", stage: "starting" },
+      ]);
+      client.close();
+    } finally {
+      globalThis.RTCPeerConnection = working;
+    }
+  });
+
+  test("an offer that cannot be made gives up with offer_failed", async () => {
+    const signed = await signedRtcTrust();
+    const client = deviceClient({
+      resolveSignedRtcTrust: async () => ({
+        mode: "signed",
+        capability: {
+          ...signed.trust,
+          signOffer: async () => {
+            throw new Error("signing failed");
+          },
+        },
+      }),
+    });
+    client.connect();
+    const ws = accept();
+    await until(() => types(ws).includes("rtc.close"), "the attempt ends");
+    expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason: "offer_failed", stage: "offer" }]);
+    expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
+    client.close();
+  });
+
+  test.each([
+    ["timed_out_trust", "trust"],
+    ["timed_out_offer", "offer"],
+    ["timed_out_endorsements", "endorsements"],
+  ])("a deadline that passes while it waits gives up with %s", async (reason, stuckAt) => {
+    const signed = await signedRtcTrust();
+    let waiting = false;
+    const hang = () => {
+      waiting = true;
+      return never();
+    };
+    const client = deviceClient({
+      connectTimeoutMs: 15_000,
+      resolveSignedRtcTrust:
+        stuckAt === "trust" ? hang : async () => ({ mode: "signed", capability: signed.trust }),
+      loadCarriedEndorsements: stuckAt === "endorsements" ? hang : async () => [],
+    });
+    const createOffer = FakePeerConnection.prototype.createOffer;
+    if (stuckAt === "offer") FakePeerConnection.prototype.createOffer = hang;
+    try {
+      client.connect();
+      const ws = accept();
+      await until(() => waiting, `the attempt waits on ${stuckAt}`);
+      jest.advanceTimersByTime(14_999);
+      expect(ws.sent).toEqual([]);
+      jest.advanceTimersByTime(1);
+      expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason, stage: stuckAt }]);
+      expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
+      client.close();
+    } finally {
+      FakePeerConnection.prototype.createOffer = createOffer;
+    }
+  });
+
+  test("a socket replaced while its offer is still being made says replaced, once", () => {
+    const client = deviceClient({ resolveSignedRtcTrust: never, silenceSuspectMs: 1_000 });
+    client.connect();
+    const first = accept();
+    FakePeerConnection.instances.at(-1).connectionState = "new";
+    // The page wakes after a long silence and redials.
+    jest.advanceTimersByTime(1_001);
+    window.dispatchEvent(new Event("online"));
+    expect(socketsOf(hostId)).toHaveLength(2);
+    expect(first.sent.map((frame) => JSON.parse(frame))).toEqual([
+      { type: "rtc.abandon", reason: "replaced", stage: "trust" },
+    ]);
+    // The new socket throws the half-made peer away and starts again. Its
+    // rtc.close is for a peer already accounted for: no second reason.
+    const second = accept();
+    expect(types(second)).toEqual(["rtc.close"]);
+    client.close();
+  });
+
+  test("a waiting tab that is shown starts its peer over and says other, at the stage reached", async () => {
+    const client = deviceClient({ resolveSignedRtcTrust: never });
+    client.connect();
+    const ws = accept();
+    FakePeerConnection.instances.at(-1).connectionState = "new";
+    // Shown while the trust decision is still pending, on a socket the server
+    // spoke on just now: the peer is started over on the same socket.
+    document.visibilityState = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(abandons(ws)).toEqual([{ type: "rtc.abandon", reason: "other", stage: "trust" }]);
+    expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
+    expect(socketsOf(hostId)).toHaveLength(1);
+    client.close();
+  });
+
+  test("its reasons and stages are the server's, so the lists cannot drift apart", () => {
+    // ws/host.py reads a reason off its list as "other" and a stage off its
+    // list as not given, so a word added on one side alone never reaches the log.
+    const source = readFileSync(
+      new URL("../../../server/spawn_server/ws/host.py", import.meta.url),
+      "utf8",
+    );
+    const serverList = (name: string) => {
+      const match = new RegExp(`^${name} = frozenset\\(\\s*\\{([^}]*)\\}\\s*\\)`, "m").exec(source);
+      if (!match?.[1]) throw new Error(`${name} not found in ws/host.py`);
+      return [...match[1].matchAll(/"([^"]+)"/g)].map((word) => word[1]).sort();
+    };
+    expect([...RTC_ABANDON_REASONS].sort()).toEqual(serverList("RTC_ABANDON_REASONS"));
+    expect([...RTC_ABANDON_STAGES].sort()).toEqual(serverList("RTC_ABANDON_STAGES"));
+  });
+
+  test("an offer that went out is never followed by a reason, whatever happens next", async () => {
+    const signed = await signedRtcTrust();
+    const client = deviceClient({
+      connectTimeoutMs: 15_000,
+      resolveSignedRtcTrust: async () => ({ mode: "signed", capability: signed.trust }),
+      loadCarriedEndorsements: async () => [],
+    });
+    client.connect();
+    const ws = accept();
+    await until(() => types(ws).includes("rtc.offer"), "the offer goes out");
+    // No answer, no hello: the deadline passes and the attempt is retried.
+    jest.advanceTimersByTime(15_000);
+    expect(types(ws)).toEqual(["rtc.offer", "rtc.close"]);
+    client.close();
+  });
+
+  test("a deliberate close, and a connection that is not a device's own, say nothing", async () => {
+    const closing = deviceClient({ resolveSignedRtcTrust: never });
+    closing.connect();
+    const closed = accept();
+    closing.close();
+    expect(abandons(closed)).toEqual([]);
+
+    const plain = new HostControlClient(hostId, {
+      reconnectRandom: () => 0.5,
+      resolveSignedRtcTrust: async () => ({ mode: "refuse", reason: "pin_storage_error" }),
+    });
+    plain.connect();
+    const ws = FakeWebSocket.instances.at(-1);
+    ws.onopen?.();
+    ws.receive({ type: "rtc.config", enabled: true, ice_servers: [], ...metadata });
+    await until(() => types(ws).includes("rtc.close"), "the attempt ends");
+    expect(types(ws)).toEqual(["rtc.close"]);
+    plain.close();
+  });
+
+  /** The account-endorsement fetch exactly as the host connection provider
+   *  made it before #182. */
+  function previousEndorsementFetch(queryClient, listEdges) {
+    return () =>
+      queryClient
+        .fetchQuery({
+          queryKey: ["account-endorsements", accountId],
+          queryFn: listEdges,
+          staleTime: 0,
+        })
+        .then((edges) => edges.map((edge) => ({ account_id: accountId, ...edge })));
+  }
+
+  /**
+   * A tab in the background with two hosts. The network drops, both hosts'
+   * peers are rebuilt, and the one endorsement request they share fails; a
+   * second later the network is back for good.
+   */
+  async function networkDropInAHiddenTab(load: "previous" | "current") {
+    const signed = await signedRtcTrust();
+    document.visibilityState = "hidden";
+    const queryClient = new QueryClient({ defaultOptions: appQueryDefaults });
+    queryClient.mount();
+    const network = { up: false, requests: 0 };
+    const listEdges = async () => {
+      network.requests += 1;
+      if (!network.up) throw new TypeError("Failed to fetch");
+      return [];
+    };
+    const fetchEdges =
+      load === "previous"
+        ? previousEndorsementFetch(queryClient, listEdges)
+        : () => fetchCarriedEndorsements(queryClient, accountId, listEdges);
+    const asked = new Map<string, number>();
+    const ids = [hostId, destinationHostId];
+    const clients = ids.map((id) =>
+      deviceClient(
+        {
+          connectTimeoutMs: 15_000,
+          resolveSignedRtcTrust: async () => ({ mode: "signed", capability: signed.trust }),
+          loadCarriedEndorsements: () => {
+            asked.set(id, (asked.get(id) ?? 0) + 1);
+            return fetchEdges();
+          },
+        },
+        id,
+      ),
+    );
+    /** Greet each host's newest socket and wait until its attempt has asked
+     *  for the endorsements. */
+    const attempt = async () => {
+      for (const id of ids) {
+        const before = asked.get(id) ?? 0;
+        accept(id);
+        await until(() => (asked.get(id) ?? 0) > before, "the attempt asks for endorsements");
+      }
+      // Whatever the answer, let it reach the offer.
+      for (let turn = 0; turn < 50; turn += 1) await new Promise((r) => setImmediate(r));
+    };
+    for (const client of clients) client.connect();
+    await attempt();
+    network.up = true;
+    jest.advanceTimersByTime(1_000);
+    return { ids, clients, queryClient, network, signed, attempt };
+  }
+
+  /** Run the fake clock until every host has opened its next socket. */
+  function untilNextSockets(ids: string[]): void {
+    const counts = ids.map((id) => socketsOf(id).length);
+    for (
+      let step = 0;
+      step < 100 && ids.some((id, index) => socketsOf(id).length === counts[index]);
+      step += 1
+    ) {
+      jest.advanceTimersToNextTimer();
+    }
+    expect(ids.map((id) => socketsOf(id).length)).toEqual(counts.map((count) => count + 1));
+  }
+
+  test("REPRODUCTION: one failed endorsement fetch in a hidden tab stopped every host's offer until a reload", async () => {
+    const { ids, clients, queryClient, network, signed, attempt } =
+      await networkDropInAHiddenTab("previous");
+    // Three more attempts per host, each on a fresh socket, the network fine.
+    for (let round = 0; round < 3; round += 1) {
+      untilNextSockets(ids);
+      await attempt();
+    }
+    for (const id of ids) {
+      const sockets = socketsOf(id);
+      expect(sockets).toHaveLength(4);
+      // Never an offer: every attempt was signed and then waited on that one
+      // fetch, and its deadline ended it with rtc.close.
+      expect(sockets.flatMap((ws) => framesOf(ws, "rtc.offer"))).toEqual([]);
+      for (const ws of sockets.slice(0, -1)) {
+        expect(types(ws)).toEqual(["rtc.abandon", "rtc.close"]);
+        expect(abandons(ws)).toEqual([
+          { type: "rtc.abandon", reason: "timed_out_endorsements", stage: "endorsements" },
+        ]);
+      }
+    }
+    // And no request for the endorsements since the one that failed.
+    expect(network.requests).toBe(1);
+    for (const client of clients) client.close();
+    queryClient.unmount();
+
+    // A reload: a new page, a new QueryClient. Its first attempt offers.
+    document.visibilityState = "visible";
+    const reloaded = new QueryClient({ defaultOptions: appQueryDefaults });
+    reloaded.mount();
+    const fresh = deviceClient({
+      resolveSignedRtcTrust: async () => ({ mode: "signed", capability: signed.trust }),
+      loadCarriedEndorsements: previousEndorsementFetch(reloaded, async () => []),
+    });
+    fresh.connect();
+    const ws = accept();
+    await until(() => types(ws).includes("rtc.offer"), "the reloaded page offers");
+    expect(abandons(ws)).toEqual([]);
+    fresh.close();
+    reloaded.unmount();
+  });
+
+  test("RECOVERY: a failed endorsement fetch no longer holds the next attempt", async () => {
+    const { ids, clients, queryClient, network, attempt } =
+      await networkDropInAHiddenTab("current");
+    // The failed fetch did not wait for the tab to be shown: each first
+    // attempt offered without the edges, as an offer always could.
+    for (const id of ids) {
+      expect(types(socketsOf(id)[0])).toEqual(["rtc.offer"]);
+    }
+    // Say the hosts turn those offers down; each next attempt asks again,
+    // and offers with what it got.
+    for (const id of ids) {
+      const ws = socketsOf(id)[0];
+      ws.receive({
+        type: "rtc.status",
+        session_id: framesOf(ws, "rtc.offer")[0].session_id,
+        status: "failed",
+        ...v2,
+        scope_id: id,
+      });
+    }
+    const before = network.requests;
+    untilNextSockets(ids);
+    await attempt();
+    for (const id of ids) {
+      expect(types(socketsOf(id)[1])).toEqual(["rtc.offer"]);
+    }
+    expect(network.requests).toBeGreaterThan(before);
+    for (const client of clients) client.close();
+    queryClient.unmount();
+    document.visibilityState = "visible";
   });
 });

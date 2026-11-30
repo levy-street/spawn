@@ -149,6 +149,18 @@ from the catalogue. Every claim about spawnd survives a diff against
   does a ping or an error frame (#176). Retry, a pin change and a wake still
   try at once, without starting the wait over. A 4010 close reopens at once,
   but not twice in a row without a working connection in between.
+  An owner that gives up a peer before its offer goes out says why on that
+  socket, once per peer: `{"type": "rtc.abandon", "reason": …, "stage": …}`,
+  the reason from `RTC_ABANDON_REASONS`, the stage that peer had reached from
+  `RTC_ABANDON_STAGES`, and nothing else (#182). The server's lists in
+  `ws/host.py` must match them; `lib/hostControl.test.ts` compares the two.
+  The account's endorsements an offer carries come from
+  `lib/carried-endorsements.ts`, whose fetch React Query never pauses or
+  retries, and which fails a request still unanswered after 10 seconds: with
+  the app's `retry: 1`, a failure in a hidden tab waited for the tab to be
+  shown, and every host's next attempt waited on it; a request that never
+  answered held them the same way (#182). Any `fetchQuery` a connection waits
+  on needs the same care.
   Read `docs/DEVICE_CONNECTIONS.md` before changing attachment or control rules.
 
 ## Account settings
