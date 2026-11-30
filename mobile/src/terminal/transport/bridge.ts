@@ -201,6 +201,13 @@ export type WorkerToNativeMessage =
             reason: "channel_not_created";
           }
       ))
+  | (WorkerMessage & {
+      /** The daemon spoke first on a channel of the worker's peer: the
+       *  connection works (`worker-channel-watch.js`). Once per peer. */
+      type: "connection-works";
+      /** As in `rebuild`: the session of the `connect` native sent last. */
+      rtcSessionId: string;
+    })
   | (WorkerMessage & { type: "connection-info"; info: ConnectionInfo })
   | (WorkerMessage & {
       type: "upload-progress";
@@ -347,6 +354,7 @@ const WORKER_MESSAGE_TYPES = new Set([
   "clipboard-write",
   "diagnostic",
   "rebuild",
+  "connection-works",
   "connection-info",
   "upload-progress",
   "host-response",

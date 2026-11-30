@@ -78,6 +78,9 @@ function DaemonSurface({
         setHostProblem(hostId, error.message);
         if (error.code === DEVICE_NOT_TRUSTED_CODE) setAwaitingApproval(true);
       }}
+      // Told SPAWN D cannot open terminals here, the card says so past ready,
+      // until a channel opens on the connection.
+      onWorking={() => setHostProblem(hostId, null)}
     />
   );
 }

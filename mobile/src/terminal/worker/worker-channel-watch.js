@@ -69,6 +69,10 @@
   // Since when the current peer has worked: null until a channel is heard
   // opening on it, and again after any trouble or once the peer is gone.
   let workingSince = null;
+  // Whether native has heard that the current peer works. Once per peer: a
+  // person told SPAWN D cannot open terminals on the host is told otherwise
+  // the moment one opens.
+  let told = false;
 
   function peerReady() {
     return (
@@ -88,7 +92,14 @@
 
   /** The daemon spoke first on a channel of the ready peer: it works. */
   function worked() {
-    if (peerReady()) workingSince ??= now();
+    if (!peerReady()) return;
+    workingSince ??= now();
+    if (told) return;
+    told = true;
+    api.post({
+      type: "connection-works",
+      rtcSessionId: state.connectRtcSessionId ?? state.rtcSessionId,
+    });
   }
 
   /** Trouble, or the peer gone: whatever stretch of working it had is over,
@@ -291,6 +302,7 @@
      * for five minutes. */
     reset() {
       stopWorking(now());
+      told = false;
       for (const entry of pending.values()) clearTimeout(entry.timer);
       pending.clear();
       for (const settle of [...pings.values()]) settle(new Error("The peer was replaced."));

@@ -371,6 +371,32 @@ test("a row ends only when a peer has worked for five minutes, not when five min
   }
 });
 
+test("native hears once per peer that a channel opened on it: when the daemon first speaks, not when it refuses", async () => {
+  const worker = hostWorker();
+  const told = () =>
+    worker.harness.post.mock.calls
+      .map(([message]) => message as Record<string, unknown>)
+      .filter((message) => message["type"] === "connection-works");
+  try {
+    worker.peer.daemon = refuses;
+    worker.attach(1);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(told()).toHaveLength(0);
+    worker.peer.daemon = speaks;
+    worker.attach(2);
+    worker.openTool(3);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(told()).toEqual([{ type: "connection-works", rtcSessionId: "rtc-1" }]);
+    // The next peer is news again.
+    worker.harness.channelWatch?.reset();
+    worker.attach(4);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(told()).toHaveLength(2);
+  } finally {
+    worker.close();
+  }
+});
+
 test("a refused channel is an answer: refusals never probe or rebuild", async () => {
   const worker = hostWorker();
   worker.peer.daemon = refuses;

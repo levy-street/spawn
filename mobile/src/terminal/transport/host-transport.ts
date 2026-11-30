@@ -102,6 +102,9 @@ const RECONNECT_BUDGET_MS = 3 * 60_000;
 /** Once a lost connection's quick attempts are spent: one attempt this often,
  *  while the app is in the foreground and the server lists the host online. */
 const SLOW_RETRY_MS = 5 * 60_000;
+/** Replacements in a row, without a working connection, at which the person
+ *  is told that SPAWN D cannot open terminals on the host. */
+const STALLED_AFTER_REBUILDS = 3;
 const CONNECTION_LOST: TransportError = {
   code: "connection_lost",
   message: "The host connection was lost. Retry the request when it reconnects.",
@@ -222,6 +225,11 @@ class WebViewHostTransport implements StreamingHostTransport {
    *  until the connection is ready again or the owner retries it. */
   #slow = false;
   #listedOnline = true;
+  /** The person has been told SPAWN D cannot open terminals on this host.
+   *  Ready does not end that (a peer whose channels do not open is ready
+   *  too); a channel opening does, as the worker reports it. Kept across
+   *  Retry and the background: nothing has worked since. */
+  #stalled = false;
   /** True once this host has refused an offer from this device. */
   #refused = false;
   #connectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -232,6 +240,7 @@ class WebViewHostTransport implements StreamingHostTransport {
   readonly #stateListeners = new Set<(state: TransportState) => void>();
   readonly #errorListeners = new Set<(error: TransportError) => void>();
   readonly #diagnosticListeners = new Set<(diagnostic: WorkerDiagnostic) => void>();
+  readonly #workingListeners = new Set<() => void>();
   #consumerId: string | null = null;
   #parentUnsubscribe: (() => void) | null = null;
   // Tool channel accounting against the daemon's per-channel id budget
@@ -966,13 +975,20 @@ class WebViewHostTransport implements StreamingHostTransport {
   on(ev: "state", fn: (state: TransportState) => void): () => void;
   on(ev: "error", fn: (error: TransportError) => void): () => void;
   on(ev: "diagnostic", fn: (diagnostic: WorkerDiagnostic) => void): () => void;
+  on(ev: "working", fn: () => void): () => void;
   on(
-    ev: "state" | "error" | "diagnostic",
+    ev: "state" | "error" | "diagnostic" | "working",
     fn:
       | ((state: TransportState) => void)
       | ((error: TransportError) => void)
-      | ((diagnostic: WorkerDiagnostic) => void),
+      | ((diagnostic: WorkerDiagnostic) => void)
+      | (() => void),
   ): () => void {
+    if (ev === "working") {
+      const listener = fn as () => void;
+      this.#workingListeners.add(listener);
+      return () => this.#workingListeners.delete(listener);
+    }
     if (ev === "state") {
       const listener = fn as (state: TransportState) => void;
       this.#stateListeners.add(listener);
@@ -1323,12 +1339,26 @@ class WebViewHostTransport implements StreamingHostTransport {
       `SPAWN D: host ${this.hostId}: no new channel opens on its connection (${why}); ` +
         `making a new connection (${message.rebuilds} in a row).`,
     );
-    this.#emitError({
-      code: CHANNELS_UNANSWERED_CODE,
-      message: CHANNELS_UNANSWERED_MESSAGE,
-      retryable: true,
-    });
+    // From the third replacement in a row, replacing is not working, and the
+    // person is told so until a channel opens.
+    if (message.rebuilds >= STALLED_AFTER_REBUILDS) {
+      this.#stalled = true;
+      this.#emitError(CANNOT_OPEN);
+    } else {
+      this.#emitError({
+        code: CHANNELS_UNANSWERED_CODE,
+        message: CHANNELS_UNANSWERED_MESSAGE,
+        retryable: true,
+      });
+    }
     this.#startPeer(this.#cachedConfig, true, true);
+  }
+
+  /** The worker heard the daemon speak first on a channel of its peer. */
+  #connectionWorks(message: Extract<WorkerToNativeMessage, { type: "connection-works" }>): void {
+    if (this.parent || message.rtcSessionId !== this.#activeRtcSessionId || !this.#stalled) return;
+    this.#stalled = false;
+    for (const listener of this.#workingListeners) listener();
   }
 
   #handleSignalState(state: string): void {
@@ -1453,6 +1483,9 @@ class WebViewHostTransport implements StreamingHostTransport {
         break;
       case "rebuild":
         this.#rebuildPeer(message);
+        break;
+      case "connection-works":
+        this.#connectionWorks(message);
         break;
       case "diagnostic":
         for (const listener of this.#diagnosticListeners) listener(message.diagnostic);
@@ -1582,6 +1615,10 @@ class WebViewHostTransport implements StreamingHostTransport {
       }
       this.#resolveOpen?.();
       this.#settleOpening();
+      // Ready is not working: told SPAWN D cannot open terminals here, the
+      // person goes on being told so, over whatever cleared it on ready,
+      // until a channel opens.
+      if (this.#stalled) this.#emitError(CANNOT_OPEN);
     }
   }
 
@@ -1636,10 +1673,18 @@ class WebViewHostTransport implements StreamingHostTransport {
     return foreground() && this.#listedOnline;
   }
 
-  /** What a reconnect says to the person: the plain loss, unless the quick
-   *  attempts are spent. */
+  /** The quick attempts are spent: slow attempts from now on, and the person
+   *  is told SPAWN D cannot open terminals here until a channel opens. */
+  #budgetSpent(): void {
+    this.#slow = true;
+    this.#stalled = true;
+  }
+
+  /** What a reconnect says to the person: the plain loss, unless they have
+   *  been told SPAWN D cannot open terminals on this host and nothing has
+   *  opened since. */
   #notice(fallback: TransportError): TransportError {
-    return this.#slow ? CANNOT_OPEN : fallback;
+    return this.#stalled ? CANNOT_OPEN : fallback;
   }
 
   #clearConnectWatchdog(): void {
@@ -1654,7 +1699,7 @@ class WebViewHostTransport implements StreamingHostTransport {
     }
     this.#clearConnectWatchdog();
     const remaining = this.#remainingConnectTime();
-    if (remaining === 0 && this.#keepsTrying()) this.#slow = true;
+    if (remaining === 0 && this.#keepsTrying()) this.#budgetSpent();
     this.#setState("reconnecting");
     this.#emitError(this.#notice(CONNECTION_LOST));
     this.#rejectActive(
@@ -1687,7 +1732,7 @@ class WebViewHostTransport implements StreamingHostTransport {
         return;
       }
       // The quick attempts are spent: say so, and try again in five minutes.
-      this.#slow = true;
+      this.#budgetSpent();
       this.#emitError(this.#notice(CONNECTION_LOST));
       this.#reconnectTimer = setTimeout(() => this.#reconnect(), SLOW_RETRY_MS);
       return;

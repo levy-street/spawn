@@ -400,6 +400,10 @@ export interface HostTransport {
   on(ev: "state", fn: (state: TransportState) => void): () => void;
   on(ev: "error", fn: (error: TransportError) => void): () => void;
   on(ev: "diagnostic", fn: (diagnostic: WorkerDiagnostic) => void): () => void;
+  /** A channel opened on the connection after the person was told SPAWN D
+   *  cannot open terminals on the host ({@link CANNOT_OPEN_MESSAGE}): that is
+   *  over, and whatever said so says so no longer. */
+  on(ev: "working", fn: () => void): () => void;
 }
 
 /** Production host-control surface. HostTransport keeps stream members optional for test doubles. */
@@ -567,13 +571,16 @@ export const CONNECT_TIMEOUT_MESSAGE =
  *  itself is never given up (`CANNOT_OPEN_MESSAGE`). */
 export const LOST_CONNECTION_MESSAGE =
   "SPAWN D lost the connection to this host and could not restore it.";
-/** A host's connection could not be restored in its three minutes of quick
- *  attempts. It is not given up: the phone tries again every five minutes
- *  while it is in the foreground and the server lists the host as online, and
- *  Retry tries at once (`host-transport.ts`). */
+/** A host's connection does not work and replacing it has not helped: three
+ *  replacements in a row have not produced a working connection, or it could
+ *  not be restored in its three minutes of quick attempts. It is not given up:
+ *  replacements go on within their row, slow attempts come every five minutes
+ *  while the app is in the foreground and the server lists the host as
+ *  online, and Retry tries at once (`host-transport.ts`). */
 export const CANNOT_OPEN_CODE = "cannot_open_terminals";
 /** What the host's card and a terminal that has drawn nothing yet say
- *  meanwhile. The browser says exactly the same. */
+ *  meanwhile, until a channel opens on the connection. The browser says
+ *  exactly the same. */
 export const CANNOT_OPEN_MESSAGE =
   "SPAWN D can't open terminals on this host right now. It keeps trying.";
 /** A peer on which no new channel opens is being replaced: its channels went

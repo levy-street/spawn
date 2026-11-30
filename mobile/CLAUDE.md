@@ -155,12 +155,16 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   and the row ends only once a peer has worked (a channel heard opening, nothing
   wrong since) for five minutes. Each request tells native how many the row
   holds; native adds no pacing of its own. A host connection that has been
-  ready is never given up: after three minutes of quick reconnects it says
-  "SPAWN D can't open terminals on this host right now. It keeps trying." and
-  tries once every five minutes while the app is in the foreground and the
-  server lists the host as online; the host card's Retry tries at once. Only a
-  first connection that was never answered, and a host tool's own channel,
-  still fail for good.
+  ready is never given up: after three minutes of quick reconnects it tries
+  once every five minutes while the app is in the foreground and the server
+  lists the host as online; the host card's Retry tries at once. Only a first
+  connection that was never answered, and a host tool's own channel, still
+  fail for good. At the third replacement in a row, and when the three minutes
+  are spent, the host card (with Retry) and a terminal that has drawn nothing
+  yet say "SPAWN D can't open terminals on this host right now. It keeps
+  trying." (`CANNOT_OPEN_MESSAGE`, the browser's words). Ready does not end
+  it: the worker's `connection-works`, sent once per peer when the daemon
+  first speaks on one of its channels, does (`on("working")`).
   Rebuild `worker.html` and `worker-html.ts` with
   `node src/terminal/worker/build-worker.mjs` after worker source edits.
   Terminal preparation opens session channels while its renderer loads; a bounded
