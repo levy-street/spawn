@@ -15,7 +15,7 @@ from ..db import get_sessionmaker
 from ..models import Session, User
 from ..redis import get_backend, session_event_channel
 from ..turn import ice_servers_for_session, ice_transport_policy
-from .broker import BrowserConn, RtcSessionBinding, get_broker
+from .broker import RTC_BINDING_REFUSED_CAPACITY, BrowserConn, RtcSessionBinding, get_broker
 from .close_codes import (
     WS_CLOSE_CONTENT_FORBIDDEN,
     WS_CLOSE_PROTOCOL_REQUIRED,
@@ -24,6 +24,8 @@ from .close_codes import (
 )
 from .host_signal import (
     HOST_RTC_SESSION_TTL_SECONDS,
+    RTC_STATUS_CODE_CAPACITY,
+    RTC_STATUS_CODE_HOST_OFFLINE,
     RTC_TERMINAL_STATUSES,
     HostPresenceOwner,
     HostSignalEnvelope,
@@ -689,6 +691,7 @@ async def browser_ws(
                             "session_id": session_id,
                             "status": "unavailable",
                             "message": "No daemon is connected.",
+                            "code": RTC_STATUS_CODE_HOST_OFFLINE,
                         }
                         if valid_rtc_binding_nonce(proposed_nonce):
                             unavailable["binding_nonce"] = proposed_nonce
@@ -701,6 +704,7 @@ async def browser_ws(
                             "session_id": session_id,
                             "status": "unavailable",
                             "message": "No accepted daemon generation is connected.",
+                            "code": RTC_STATUS_CODE_HOST_OFFLINE,
                         }
                         if valid_rtc_binding_nonce(proposed_nonce):
                             unavailable["binding_nonce"] = proposed_nonce
@@ -801,10 +805,11 @@ async def browser_ws(
                                 "binding_generation": generation,
                                 "status": "failed",
                                 "message": "RTC session limit reached.",
+                                "code": RTC_STATUS_CODE_CAPACITY,
                             }
                         )
                         continue
-                    registered = await broker.register_rtc_session(
+                    refusal = await broker.try_register_rtc_session(
                         session_id,
                         route,
                         daemon=daemon,
@@ -816,17 +821,19 @@ async def browser_ws(
                         signed_signal=signed_signal,
                         ttl_seconds=HOST_RTC_SESSION_TTL_SECONDS,
                     )
-                    if not registered:
-                        await conn.send_text(
-                            {
-                                "type": "rtc.status",
-                                "session_id": session_id,
-                                "binding_nonce": binding_nonce,
-                                "binding_generation": generation,
-                                "status": "failed",
-                                "message": "RTC session id is already in use.",
-                            }
-                        )
+                    if refusal is not None:
+                        refused: dict[str, object] = {
+                            "type": "rtc.status",
+                            "session_id": session_id,
+                            "binding_nonce": binding_nonce,
+                            "binding_generation": generation,
+                            "status": "failed",
+                            "message": "RTC session id is already in use.",
+                        }
+                        # A cap reached since the check above.
+                        if refusal == RTC_BINDING_REFUSED_CAPACITY:
+                            refused["code"] = RTC_STATUS_CODE_CAPACITY
+                        await conn.send_text(refused)
                         continue
                     rtc_routes[session_id] = route
                     binding = await broker.rtc_session_for(session_id, browser=route)

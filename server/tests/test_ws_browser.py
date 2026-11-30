@@ -973,12 +973,57 @@ async def test_session_binding_user_cap_returns_failed_status(client, monkeypatc
             frame.get("session_id") == "over-user-cap"
             and frame.get("status") == "failed"
             and frame.get("message") == "RTC session limit reached."
+            and frame.get("code") == "capacity"
             for frame in _messages_of_type(ws, "rtc.status")
         )
     )
     ws.queue_disconnect()
     await asyncio.wait_for(task, timeout=1)
     await broker.unregister_daemon(daemon)
+
+
+async def test_session_offer_with_no_daemon_connected_is_answered_host_offline(client, monkeypatch):
+    """No daemon holds the session's host: the server answers the offer
+    itself, with `unavailable` and the message as before, and `host_offline`."""
+    monkeypatch.setenv("SPAWN_WEBRTC_ENABLED", "1")
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    user_id, token = await _signup(client, "ws-browser-offline@example.com")
+    _host_id, pty_id = await _create_host_and_session(user_id)
+    ws = FakeBrowserWebSocket(authorization=f"Bearer {token}")
+    task = asyncio.create_task(
+        browser_ws(ws, pty_session_id=pty_id, token=None)  # type: ignore[arg-type]
+    )
+    ws.queue_text(
+        _session_rtc_frame(
+            pty_id,
+            type="rtc.offer",
+            session_id="nobody-home",
+            binding_nonce="e" * 32,
+            sdp="v=0\r\n",
+        )
+    )
+    await _wait_until(
+        lambda: any(
+            frame.get("session_id") == "nobody-home"
+            for frame in _messages_of_type(ws, "rtc.status")
+        )
+    )
+    status = next(
+        frame
+        for frame in _messages_of_type(ws, "rtc.status")
+        if frame.get("session_id") == "nobody-home"
+    )
+    assert status == {
+        "type": "rtc.status",
+        "session_id": "nobody-home",
+        "status": "unavailable",
+        "message": "No daemon is connected.",
+        "code": "host_offline",
+        "binding_nonce": "e" * 32,
+    }
+    ws.queue_disconnect()
+    await asyncio.wait_for(task, timeout=1)
+    get_settings.cache_clear()  # type: ignore[attr-defined]
 
 
 async def test_session_signed_offer_and_answer_are_opaque_symmetric_and_no_downgrade(

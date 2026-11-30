@@ -149,6 +149,16 @@ was replaced; or another reason. How far: creating the peer, the trust
 decision, making the offer, or fetching the account's endorsements. The frame
 carries nothing else, and the server keeps only the last reason and stage on
 the socket, for its log line about a socket that ended soon after it opened.
+In the other direction, a host's `failed` or `unavailable` for a device's
+connection carries one word from a fixed list saying why: refused on trust, no
+room, the offer unusable, never connected, its path lost or failed, its
+channels or association ended, superseded by the same device's newer
+connection, its session gone, and the like (`RTC_STATUS_CODES` in
+`daemon/src/rtc.rs`). The server relays that word only from its own copy of the
+list and keeps nothing of it; a word from a fixed list says less than the
+free-text message the host already sends on many of these statuses. The
+server's own answers to an offer carry `host_offline` or `capacity` the same
+way.
 Host-agent availability flows expose the definition target, installed
 path/version data, and errors. Historical install output/errors, policy, and
 update timestamps can remain stored. Server-driven installation and agent
