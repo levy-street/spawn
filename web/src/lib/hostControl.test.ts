@@ -3345,21 +3345,26 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
   });
 
   test("a browser that will not create the peer gives up with start_failed", () => {
+    const working = globalThis.RTCPeerConnection;
     globalThis.RTCPeerConnection = class {
       constructor() {
         throw new Error("Cannot create so many PeerConnections");
       }
     };
-    const client = deviceClient({
-      resolveSignedRtcTrust: async () => ({ mode: "unpinned", cause: "identity_missing" }),
-    });
-    client.connect();
-    const ws = accept();
-    // Before, nothing reached the server; now only the reason does.
-    expect(ws.sent.map((frame) => JSON.parse(frame))).toEqual([
-      { type: "rtc.abandon", reason: "start_failed", stage: "starting" },
-    ]);
-    client.close();
+    try {
+      const client = deviceClient({
+        resolveSignedRtcTrust: async () => ({ mode: "unpinned", cause: "identity_missing" }),
+      });
+      client.connect();
+      const ws = accept();
+      // Before, nothing reached the server; now only the reason does.
+      expect(ws.sent.map((frame) => JSON.parse(frame))).toEqual([
+        { type: "rtc.abandon", reason: "start_failed", stage: "starting" },
+      ]);
+      client.close();
+    } finally {
+      globalThis.RTCPeerConnection = working;
+    }
   });
 
   test("an offer that cannot be made gives up with offer_failed", async () => {

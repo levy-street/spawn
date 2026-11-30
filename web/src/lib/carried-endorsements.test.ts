@@ -26,8 +26,21 @@ function previousFetch(queryClient: QueryClient, listEdges: () => Promise<unknow
 }
 
 let queryClient: QueryClient;
+// What each test replaces, put back exactly as it was: later files in the same
+// run share these globals (#182: a bare stand-in `window` left here broke
+// ws.test.ts, which reads `window.location`).
+let before: {
+  window: PropertyDescriptor | undefined;
+  document: PropertyDescriptor | undefined;
+  online: boolean;
+};
 
 beforeEach(() => {
+  before = {
+    window: Object.getOwnPropertyDescriptor(globalThis, "window"),
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    online: onlineManager.isOnline(),
+  };
   jest.useFakeTimers();
   globalThis.window = new EventTarget();
   globalThis.document = new EventTarget();
@@ -37,10 +50,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Unmounting first takes React Query's focus and online listeners off the
+  // stand-in window: its managers remove them from whatever `window` is then.
   queryClient.unmount();
   queryClient.clear();
-  onlineManager.setOnline(true);
+  onlineManager.setOnline(before.online);
   jest.useRealTimers();
+  for (const name of ["window", "document"] as const) {
+    const descriptor = before[name];
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else delete globalThis[name];
+  }
 });
 
 /** Whether a fetch has settled yet; a rejection is noted, never thrown. */
