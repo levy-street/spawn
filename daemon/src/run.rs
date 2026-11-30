@@ -1804,6 +1804,28 @@ fn refuse_rtc_offer(
     }
 }
 
+/// The code for a signed offer no pin and no chain admitted. Only a verdict
+/// on the offering device is `not_approved`. A host that cannot read its own
+/// identity refuses every signed offer for its own fault (`other`), and an
+/// envelope whose claimed sender cannot be read names no device to judge
+/// (`bad_offer`). The verifier says only that it refused, not why, so an
+/// envelope whose sender reads but that is otherwise malformed, too large, or
+/// of an algorithm or version this daemon does not accept is still
+/// `not_approved`.
+fn unadmitted_offer_code(record: &StoredCreds, claimed_sender: Option<&str>) -> RtcCode {
+    let host_key = creds::host_identity(record)
+        .ok()
+        .flatten()
+        .and_then(|identity| public_key_from_wire(&identity.public_key).ok());
+    if host_key.is_none() {
+        RtcCode::Other
+    } else if claimed_sender.is_none() {
+        RtcCode::BadOffer
+    } else {
+        RtcCode::NotApproved
+    }
+}
+
 const RTC_REFUSED_UNPINNED_BROWSER: &str =
     "This host has not approved this device. Approve it from a device this host already trusts, or pair the host again.";
 
@@ -2487,7 +2509,8 @@ async fn dispatch_loop(
                                     continue;
                                 }
                                 None => {
-                                    match claimed_offer_fingerprint(envelope) {
+                                    let claimed = claimed_offer_fingerprint(envelope);
+                                    match &claimed {
                                         Some(fingerprint) => tracing::warn!(
                                             claimed_browser_fingerprint = %fingerprint,
                                             "refusing an RTC offer from a browser this host has \
@@ -2499,6 +2522,10 @@ async fn dispatch_loop(
                                             "rejecting signed RTC offer that no local pin verified"
                                         ),
                                     }
+                                    let code = unadmitted_offer_code(
+                                        &live_credentials.record,
+                                        claimed.as_deref(),
+                                    );
                                     refuse_rtc_offer(
                                         out_tx,
                                         rtc_sessions,
@@ -2509,7 +2536,7 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         RTC_REFUSED_UNPINNED_BROWSER,
-                                        RtcCode::NotApproved,
+                                        code,
                                     );
                                     continue;
                                 }
@@ -9223,6 +9250,48 @@ mod tests {
         );
         assert!(cmd_shim_command_line(&["update", "&whoami"]).is_none());
         assert!(cmd_shim_command_line(&["--version", "user supplied"]).is_none());
+    }
+
+    /// A signed offer no pin or chain admitted is `not_approved` only when
+    /// the refusal is a verdict on the device: a host that cannot read its own
+    /// identity is at fault itself, and an envelope whose sender cannot be read
+    /// names no device.
+    #[test]
+    fn an_unadmitted_offer_is_not_approved_only_as_a_verdict_on_the_device() {
+        let with_identity = credential_record(
+            1,
+            1,
+            "unadmitted-offer-token",
+            Uuid::new_v4(),
+            "https://spawn.example",
+            9,
+            &[],
+        );
+        assert!(creds::host_identity(&with_identity)
+            .ok()
+            .flatten()
+            .is_some());
+        assert_eq!(
+            unadmitted_offer_code(&with_identity, Some("SHA256:claimed")),
+            RtcCode::NotApproved
+        );
+        assert_eq!(
+            unadmitted_offer_code(&with_identity, None),
+            RtcCode::BadOffer
+        );
+        let without_identity = StoredCreds::default();
+        assert!(creds::host_identity(&without_identity)
+            .ok()
+            .flatten()
+            .is_none());
+        assert_eq!(
+            unadmitted_offer_code(&without_identity, Some("SHA256:claimed")),
+            RtcCode::Other
+        );
+        assert_eq!(
+            unadmitted_offer_code(&without_identity, None),
+            RtcCode::Other
+        );
     }
 
     /// Each refusal at the door says why in a code from the fixed list,

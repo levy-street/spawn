@@ -2930,7 +2930,9 @@ def test_the_server_keeps_the_daemons_list_of_status_codes():
     """The daemon's list of `rtc.status` codes, read from its source, is the
     server's: a code added on one side and not the other would be dropped
     without a word, or relayed unvetted."""
-    source = (Path(__file__).resolve().parents[2] / "daemon" / "src" / "rtc.rs").read_text()
+    source = (Path(__file__).resolve().parents[2] / "daemon" / "src" / "rtc.rs").read_text(
+        encoding="utf-8"
+    )
     declared = re.search(r"const RTC_STATUS_CODES: \[&str; (\d+)\] = \[(.*?)\];", source, re.S)
     assert declared is not None, "RTC_STATUS_CODES is no longer declared in daemon/src/rtc.rs"
     codes = re.findall(r'"([^"]*)"', declared.group(2))

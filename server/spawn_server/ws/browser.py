@@ -15,7 +15,7 @@ from ..db import get_sessionmaker
 from ..models import Session, User
 from ..redis import get_backend, session_event_channel
 from ..turn import ice_servers_for_session, ice_transport_policy
-from .broker import RTC_BINDING_REFUSED_CAPACITY, BrowserConn, RtcSessionBinding, get_broker
+from .broker import BrowserConn, RtcSessionBinding, get_broker
 from .close_codes import (
     WS_CLOSE_CONTENT_FORBIDDEN,
     WS_CLOSE_PROTOCOL_REQUIRED,
@@ -809,7 +809,7 @@ async def browser_ws(
                             }
                         )
                         continue
-                    refusal = await broker.try_register_rtc_session(
+                    registered = await broker.register_rtc_session(
                         session_id,
                         route,
                         daemon=daemon,
@@ -821,19 +821,19 @@ async def browser_ws(
                         signed_signal=signed_signal,
                         ttl_seconds=HOST_RTC_SESSION_TTL_SECONDS,
                     )
-                    if refusal is not None:
-                        refused: dict[str, object] = {
-                            "type": "rtc.status",
-                            "session_id": session_id,
-                            "binding_nonce": binding_nonce,
-                            "binding_generation": generation,
-                            "status": "failed",
-                            "message": "RTC session id is already in use.",
-                        }
-                        # A cap reached since the check above.
-                        if refusal == RTC_BINDING_REFUSED_CAPACITY:
-                            refused["code"] = RTC_STATUS_CODE_CAPACITY
-                        await conn.send_text(refused)
+                    if not registered:
+                        # Not `capacity`: what it says is an id in use, and the
+                        # caps were answered above.
+                        await conn.send_text(
+                            {
+                                "type": "rtc.status",
+                                "session_id": session_id,
+                                "binding_nonce": binding_nonce,
+                                "binding_generation": generation,
+                                "status": "failed",
+                                "message": "RTC session id is already in use.",
+                            }
+                        )
                         continue
                     rtc_routes[session_id] = route
                     binding = await broker.rtc_session_for(session_id, browser=route)
