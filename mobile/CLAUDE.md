@@ -150,16 +150,24 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   browser's `channel-watch.ts` rule for the host worker's peer; when it finds
   one on which no channel opens, native `host-transport.ts` replaces the peer.
   Those replacements make one row, kept by the watch for the life of the worker
-  document, so it outlasts every peer and signalling socket: each waits 30
-  seconds doubled for every replacement already in the row, up to ten minutes,
-  and the row ends only once a peer has worked (a channel heard opening, nothing
-  wrong since) for five minutes. Each request tells native how many the row
-  holds; native adds no pacing of its own. A host connection that has been
-  ready is never given up: after three minutes of quick reconnects it tries
-  once every five minutes while the app is in the foreground and the server
-  lists the host as online; the host card's Retry tries at once. Only a first
-  connection that was never answered, and a host tool's own channel, still
-  fail for good. At the third replacement in a row, and when the three minutes
+  document, so it outlasts every peer and signalling socket: the first goes at
+  once, the second waits 30 seconds after it and each further one twice the
+  wait before, up to ten minutes, and the row ends only once a peer has worked
+  (a channel heard opening, nothing wrong since) for five minutes. Each request
+  tells native how many the row holds; native adds no pacing of its own.
+  Running out of quick reconnects no longer fails a host connection that has
+  been ready: after three minutes of them it tries once every five minutes
+  while the app is in the foreground and the server lists the host as online.
+  Retry (the host card's, or an empty terminal's) tries at once; so, in place
+  of the waiting attempt and only in the foreground for a host listed online,
+  do the host being listed online again, a network change and a reconfirmed
+  approval. A first connection that was never answered still fails after 25
+  seconds, a host tool's own channel that cannot be restored still fails, and
+  what always failed at once still does: the signalling socket failing or the
+  server signing this device out, a configuration, answer or hello that fails
+  verification, a device the host has not approved, a host or server that must
+  be updated, and any error the worker reports as not retryable. At the third
+  replacement in a row, and when the three minutes
   are spent, the host card (with Retry) and a terminal that has drawn nothing
   yet say "SPAWN D can't open terminals on this host right now. It keeps
   trying." (`CANNOT_OPEN_MESSAGE`, the browser's words). Ready does not end
@@ -167,11 +175,14 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   first speaks on one of its channels, does (`on("working")`). The
   `rtc.status` codes the phone acts on are `RTC_STATUS_CODES` in
   `transport/types.ts`: `capacity` (with `failed` or `unavailable`) is no
-  room, never a refusal and never a replacement; the phone keeps its reconnect
-  backoff and three minutes as after `unavailable` and says "This host has no
-  room for another connection right now. SPAWN D keeps trying." A first
-  connection answered that way keeps trying too. `host_offline` is
-  `unavailable`; any other code, or none, means what it always did.
+  room, never a refusal and never a replacement; the phone retries on its
+  reconnect backoff with the patience it has after `unavailable` (three
+  minutes for a connection that has been ready, then an attempt every five
+  minutes) and says "This host has no room for another connection right now.
+  SPAWN D keeps trying." A first connection answered that way gets its 25
+  seconds, then an attempt every five minutes, instead of failing.
+  `host_offline` is `unavailable`; any other code, or none, means what it
+  always did.
   Rebuild `worker.html` and `worker-html.ts` with
   `node src/terminal/worker/build-worker.mjs` after worker source edits.
   Terminal preparation opens session channels while its renderer loads; a bounded

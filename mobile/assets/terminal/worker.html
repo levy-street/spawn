@@ -2614,15 +2614,16 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
   //
   // A refusal is an answer: the daemon closes a channel it refuses at once.
   // One proof at a time. Replacements for these reasons make one row for the
-  // host: each waits thirty seconds after the one before, doubled for every
-  // replacement already in the row, up to ten minutes (the browser's
-  // take-over row has the same numbers). A row ends only once a peer has
-  // worked for five minutes — a channel heard opening on it, and no suspicion
-  // and no channel it could not create since — because views reattaching and
-  // being answered after a rebuild say nothing about whether the fault comes
-  // back, and a host that is merely out of reach has not worked at all. The
-  // row belongs to this document, so it outlasts every peer and signalling
-  // socket; each request tells native how many replacements the row holds.
+  // host: the first goes at once, the second waits thirty seconds after it,
+  // and each further one twice the wait before, up to ten minutes (the
+  // browser's take-over row has the same numbers). A row ends only once a
+  // peer has worked for five minutes — a channel heard opening on it, and no
+  // suspicion and no channel it could not create since — because views
+  // reattaching and being answered after a rebuild say nothing about whether
+  // the fault comes back, and a host that is merely out of reach has not
+  // worked at all. The row belongs to this document, so it outlasts every
+  // peer and signalling socket; each request tells native how many
+  // replacements the row holds.
   const api = globalThis.spawnWorker;
   const state = api.state;
   const UNANSWERED_MS = 10_000;

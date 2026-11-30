@@ -306,7 +306,10 @@ class WebViewHostTransport implements StreamingHostTransport {
     this.#lastError = null;
     const epoch = ++this.#prepareEpoch;
     this.#pinUnsubscribe ??= subscribeHostPinChanges((changed) => {
-      if (!changed && this.#state !== "failed") return;
+      // A reconfirmed approval reopens a failed connection, and one whose
+      // quick attempts are spent, at once: in the foreground, for a host
+      // listed online, as any slow attempt.
+      if (!changed && this.#state !== "failed" && !(this.#slow && this.#mayTrySlowly())) return;
       this.close();
       void this.open().catch(() => {});
     });
@@ -323,6 +326,10 @@ class WebViewHostTransport implements StreamingHostTransport {
 
   networkChanged(): void {
     if (this.parent) return;
+    // Waiting for its next slow attempt the worker holds no peer to restart
+    // (asked to, it would only report one closed): a new network is a reason
+    // to try now instead.
+    if (this.#tryNowIfWaiting()) return;
     if (!this.#workerStarted || this.#state === "closed" || this.#state === "failed") return;
     this.#refreshConfigBefore(() => {
       if (!this.#workerStarted || this.#state === "closed" || this.#state === "failed") return;
@@ -340,7 +347,9 @@ class WebViewHostTransport implements StreamingHostTransport {
   }
 
   setListedOnline(online: boolean): void {
+    const cameOnline = online && !this.#listedOnline;
     this.#listedOnline = online;
+    if (cameOnline) this.#tryNowIfWaiting();
   }
 
   hasCapability(operation: string): boolean {
@@ -1707,6 +1716,22 @@ class WebViewHostTransport implements StreamingHostTransport {
   #mayTrySlowly(): boolean {
     const foreground = this.options.isForeground ?? (() => AppState.currentState !== "background");
     return foreground() && this.#listedOnline;
+  }
+
+  /**
+   * Something changed that could let a slow attempt through (the network, the
+   * host's listing). If the connection is waiting for its next one, make it
+   * now, in place of the waiting one, so there is never a second timer; but
+   * only where a slow attempt may be made at all. True when it was waiting,
+   * whether or not it tried.
+   */
+  #tryNowIfWaiting(): boolean {
+    if (!this.#slow || this.#reconnectTimer === null) return false;
+    if (this.#mayTrySlowly()) {
+      this.#clearReconnectTimer();
+      this.#reconnect();
+    }
+    return true;
   }
 
   /** Say what a reconnect means: that the host has no room, if that was its
