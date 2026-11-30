@@ -90,6 +90,13 @@ export const CHANNEL_WATCH_TIMING: Readonly<ChannelWatchTiming> = Object.freeze(
 export const REBUILDING_MESSAGE =
   "The connection stopped opening new terminals and tools. SPAWN D is making a new one.";
 
+/** What a terminal and the host's row show, with Retry, once three
+ *  replacements of the host's connection in a row have not given it a working
+ *  one (`DaemonSnapshot.cannotOpen`), in place of the text above and of
+ *  "taking longer than usual". The phone says the same, word for word. */
+export const CANNOT_OPEN_MESSAGE =
+  "SPAWN D can't open terminals on this host right now. It keeps trying.";
+
 /** What the watch needs from the peer it watches. */
 export interface WatchedPeer {
   /** Open a channel of the watch's own on the peer. Throws when it cannot. */

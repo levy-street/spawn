@@ -23,6 +23,11 @@ export interface DaemonSnapshot {
   /** The owner is replacing a peer on which no new channel opened
    *  (`channel-watch.ts`); set until a fresh peer is ready. */
   rebuilding?: boolean;
+  /** Three or more replacements in a row (`CANNOT_OPEN_AFTER_REPLACEMENTS`)
+   *  and no channel the daemon speaks on first answered since the last: the
+   *  person is told (`CANNOT_OPEN_MESSAGE`), with Retry. Gone the moment one
+   *  is answered. Tabs on older page code neither send nor read it. */
+  cannotOpen?: boolean;
   /** When the server or daemon last answered the owner's offer with a
    *  refusal (`HostControlClient.getOfferFailedAt`). */
   offerFailedAt?: number;
@@ -69,6 +74,10 @@ const TAKEOVER_ROW_MS = 2 * STUCK_LEAD_CAP_MS;
 // action, and no suspicion or replacement since. Becoming ready is not enough:
 // a peer can be ready while no new channel opens on it (#120, #184).
 export const ROW_ENDS_AFTER_WORKING_MS = 5 * 60_000;
+// After this many replacements in a row with nothing answered since the last,
+// the person is told, with Retry (`DaemonSnapshot.cannotOpen`). The slow
+// attempts carry on at the bound for as long as the rules above allow them.
+export const CANNOT_OPEN_AFTER_REPLACEMENTS = 3;
 // How recent the server's word that the host is online must be to count.
 const HOST_CONFIRMED_MS = 75_000;
 // An offer refused this recently (a device the host has not approved, say) is
@@ -418,8 +427,14 @@ export class SharedDaemonConnection implements DaemonConnection {
           return inRow;
         },
         saw: (evidence) => {
-          if (evidence === "suspected") this.troubleAt = Date.now();
-          else this.answeredAt = Date.now();
+          if (evidence === "suspected") {
+            this.troubleAt = Date.now();
+            return;
+          }
+          const told = this.snapshot.cannotOpen === true;
+          this.answeredAt = Date.now();
+          // It works again: the person hears so now, not at the next heartbeat.
+          if (told) this.announce();
         },
       },
       root.hostId,
@@ -601,6 +616,8 @@ export class SharedDaemonConnection implements DaemonConnection {
       this.rebuilding = false;
     if (root.getState() !== "ready") this.readySince = 0;
     else if (!this.readySince) this.readySince = Date.now();
+    const row = this.readTakeovers(Date.now());
+    const cannotOpen = row.count >= CANNOT_OPEN_AFTER_REPLACEMENTS && this.answeredAt <= row.at;
     const offerFailedAt = root.getOfferFailedAt();
     this.post({
       type: "snapshot",
@@ -615,6 +632,7 @@ export class SharedDaemonConnection implements DaemonConnection {
         info: root.getConnectionInfo(),
         error: root.getConnectionError(),
         ...(this.rebuilding ? { rebuilding: true } : {}),
+        ...(cannotOpen ? { cannotOpen: true } : {}),
         ...(offerFailedAt ? { offerFailedAt } : {}),
       },
     });

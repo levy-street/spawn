@@ -1397,6 +1397,11 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     () => daemonConnection?.getSnapshot().rebuilding === true,
     () => false,
   );
+  const daemonCannotOpen = useSyncExternalStore(
+    subscribeDaemon,
+    () => daemonConnection?.getSnapshot().cannotOpen === true,
+    () => false,
+  );
   const socket = useSessionSocket({
     connection: daemonConnection,
     sessionId,
@@ -3795,6 +3800,8 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       <ConnectingOverlay
         sharedConnectionReady={daemonReady}
         rebuilding={daemonRebuilding}
+        cannotOpen={daemonCannotOpen}
+        onRetry={daemonConnection ? () => daemonConnection.retry() : undefined}
         socketState={socket.state}
         v3={socket.v3}
         dcOpen={socket.dcOpen}

@@ -2257,6 +2257,26 @@ describe("HostControlClient reconnect backoff", () => {
     client.close();
   });
 
+  test("Retry replaces a connection that reads as ready, at once", async () => {
+    // The person is told the connection is not working while it may still
+    // read as ready (a peer on which no channel opens): Retry must not wait
+    // for it to fail first.
+    const client = unsignedClient();
+    client.connect();
+    const { ws, pc } = await acceptAndOffer();
+    hello(pc);
+    expect(client.getState()).toBe("ready");
+    const sockets = FakeWebSocket.instances.length;
+    client.retryConnection();
+    expect(FakeWebSocket.instances).toHaveLength(sockets + 1);
+    expect(ws.closeCalls).toHaveLength(1);
+    expect(pc.channel.closed).toBe(true);
+    const fresh = await acceptAndOffer();
+    expect(fresh.pc).not.toBe(pc);
+    expect(fresh.offer.session_id).not.toBeUndefined();
+    client.close();
+  });
+
   test("one 4010 reopens at once; a second in a row waits its turn", async () => {
     const client = unsignedClient();
     client.connect();

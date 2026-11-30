@@ -1576,6 +1576,62 @@ test("a person's Retry is never held back by the bound, and counts in the row", 
   expect(storedRow()?.count).toBe(4);
 });
 
+test("three replacements in a row that did not work are told, in every tab, until a channel opens", async () => {
+  const { owner, follower, root } = await readyPair();
+  root.daemon = speaks;
+  // Every peer, the replacements too, cannot create a terminal's channel.
+  const rebuildPeer = root.rebuildPeer.bind(root);
+  root.rebuildPeer = () => {
+    const rebuilt = rebuildPeer();
+    root.cannotCreate = "terminals";
+    return rebuilt;
+  };
+  root.cannotCreate = "terminals";
+  const told: number[] = [];
+  follower.subscribe(() => {
+    if (follower.getSnapshot().cannotOpen && told.length === 0) told.push(root.rebuilds);
+  });
+  await keepOpening(follower, 10 * 60_000, () => root.rebuilds === 2);
+  // Two in a row: not yet.
+  await advance(5_000, 500);
+  expect(root.rebuilds).toBe(2);
+  expect(follower.getSnapshot().cannotOpen).toBeUndefined();
+  expect(owner.getSnapshot().cannotOpen).toBeUndefined();
+  // The third: in the owner and in the waiting tab, from the owner's snapshot.
+  await keepOpening(follower, 10 * 60_000, () => root.rebuilds === 3);
+  await within(() => follower.getSnapshot().state === "ready", 1_000);
+  expect(told).toEqual([3]);
+  expect(follower.getSnapshot().cannotOpen).toBe(true);
+  expect(owner.getSnapshot().cannotOpen).toBe(true);
+  // It stays while nothing is answered, and the slow attempts carry on.
+  await advance(60_000, 500);
+  expect(follower.getSnapshot().cannotOpen).toBe(true);
+
+  // The fault clears and a channel opens: the text goes at once, not at the
+  // next heartbeat or after five minutes; the row itself waits its five.
+  root.cannotCreate = false;
+  const heard = heardOn(follower.createChannel(label("ctl")));
+  await within(() => heard.length === 1, 1_000);
+  await advance(20, 1);
+  expect(follower.getSnapshot().cannotOpen).toBeUndefined();
+  expect(owner.getSnapshot().cannotOpen).toBeUndefined();
+  expect(storedRow()?.count).toBe(3);
+});
+
+test("Retry replaces a connection that reads as ready, at once, and the text stays until one works", async () => {
+  const { follower, root } = await readyPair();
+  localStorage.setItem(ROW, `3:${Date.now()}`);
+  // The owner announces the row as it stands at its next heartbeat.
+  await advance(2_500, 500);
+  expect(follower.getSnapshot().cannotOpen).toBe(true);
+  expect(follower.getSnapshot().state).toBe("ready");
+  follower.retry();
+  await advance(10, 1);
+  expect(root.retryCalls).toBe(1);
+  expect(storedRow()?.count).toBe(4);
+  expect(follower.getSnapshot().cannotOpen).toBe(true);
+});
+
 // Chrome runs the timers of a tab hidden for more than five minutes about once
 // a minute, unless the page holds an open data channel; a waiting tab holds
 // none (https://developer.chrome.com/blog/timer-throttling-in-chrome-88).

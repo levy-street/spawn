@@ -1,4 +1,4 @@
-import { REBUILDING_MESSAGE } from "./channel-watch";
+import { CANNOT_OPEN_MESSAGE, REBUILDING_MESSAGE } from "./channel-watch";
 import type { DaemonSnapshot } from "./daemon-connection";
 
 export type HostLiveTone = "active" | "warning" | "offline";
@@ -21,7 +21,7 @@ export type HostLiveStatus = {
  */
 export function hostLiveStatus(
   host: { name: string; status: string },
-  snapshot: Pick<DaemonSnapshot, "state" | "error" | "rebuilding"> | null,
+  snapshot: Pick<DaemonSnapshot, "state" | "error" | "rebuilding" | "cannotOpen"> | null,
 ): HostLiveStatus {
   if (host.status !== "online") {
     return {
@@ -29,6 +29,17 @@ export function hostLiveStatus(
       label: `${host.name} is offline`,
       problem: null,
       reconnecting: false,
+    };
+  }
+  // Three replacements in a row have not given this host a connection that
+  // works: say so, with Retry, even while it reads as ready, since a ready
+  // peer can still open nothing. A verdict to show still comes first.
+  if (snapshot?.cannotOpen && !snapshot.error && snapshot.state !== "unauthorized") {
+    return {
+      tone: "warning",
+      label: CANNOT_OPEN_MESSAGE,
+      problem: CANNOT_OPEN_MESSAGE,
+      reconnecting: true,
     };
   }
   if (!snapshot || snapshot.state === "ready") {

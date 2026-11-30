@@ -163,6 +163,16 @@ first answered since the row's last action, and no suspicion or replacement
 since. Becoming ready is not enough, since a peer can be ready while no
 channel opens on it, though a tab still open on older page code ends the row
 whenever the link becomes ready. A row twenty minutes old counts as none.
+Once three replacements in a row have not given the host a connection that
+works (the row's count is three or more and no channel the daemon speaks on
+first has been answered since its last action), the owner's snapshot says so
+(`cannotOpen`), and a terminal that has drawn nothing yet and the host's
+Hosts row and card say "SPAWN D can't open terminals on this host right now.
+It keeps trying." with Retry, in place of "making a new one" and "taking
+longer than usual", in every tab; a tab on older page code ignores it. Retry
+replaces the connection at once, even one that reads as ready. The slow
+attempts go on at the bound for as long as the rules above allow them, and
+the text goes the moment a channel is answered.
 
 `signalling_lost` and `rebound` describe the daemon's control socket to the
 server, not the peer, which survives both by design; clients do not act on

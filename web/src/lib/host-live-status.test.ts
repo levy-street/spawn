@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { REBUILDING_MESSAGE } from "./channel-watch";
+import { CANNOT_OPEN_MESSAGE, REBUILDING_MESSAGE } from "./channel-watch";
 import { hostLiveStatus } from "./host-live-status";
 
 const dream = { name: "dream", status: "online" };
@@ -44,4 +44,33 @@ test("a host whose connection is being replaced says why, as the phone's card do
     hostLiveStatus(dream, { state: "error", error: "Key mismatch", rebuilding: true }).problem,
   ).toBe("Key mismatch");
   expect(hostLiveStatus(dream, { state: "ready", rebuilding: true }).tone).toBe("active");
+});
+
+test("three replacements that did not work: the host's row says so, with Retry, even while it reads ready", () => {
+  for (const state of ["ready", "open", "connecting"] as const) {
+    expect(hostLiveStatus(dream, { state, cannotOpen: true, rebuilding: true })).toEqual({
+      tone: "warning",
+      label: CANNOT_OPEN_MESSAGE,
+      problem: CANNOT_OPEN_MESSAGE,
+      reconnecting: true,
+    });
+  }
+  // The host's own word still comes first: offline, or an error to show.
+  expect(
+    hostLiveStatus(
+      { name: "pallete", status: "offline" },
+      { state: "connecting", cannotOpen: true },
+    ).tone,
+  ).toBe("offline");
+  expect(
+    hostLiveStatus(dream, { state: "error", error: "Key mismatch", cannotOpen: true }).problem,
+  ).toBe("Key mismatch");
+  // And without it, nothing changes.
+  expect(hostLiveStatus(dream, { state: "ready" }).tone).toBe("active");
+});
+
+test("the sentence is the phone's, word for word", () => {
+  expect(CANNOT_OPEN_MESSAGE).toBe(
+    "SPAWN D can't open terminals on this host right now. It keeps trying.",
+  );
 });

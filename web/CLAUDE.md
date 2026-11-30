@@ -148,7 +148,10 @@ from the catalogue. Every claim about spawnd survives a diff against
   action: 30 s doubling to 10 minutes; Retry never waits. A new owner, root or
   watch inherits it. The row ends only after five minutes of a ready
   connection on which a daemon-first channel was answered since its last
-  action, with no suspicion since; becoming ready does not end it.
+  action, with no suspicion since; becoming ready does not end it. At three
+  in a row with nothing answered since the last, the snapshot carries
+  `cannotOpen` and the terminal overlay and host status show
+  `CANNOT_OPEN_MESSAGE` with Retry until a channel is answered.
   The owner's signalling socket (`/ws/host`, in `lib/hostControl.ts`) waits
   longer after each failed attempt, up to 30 seconds, and starts the wait
   over only once the connection has worked: the daemon's hello, a resume the
