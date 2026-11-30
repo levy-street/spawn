@@ -116,6 +116,25 @@ describe("a terminal blocked on this device's approval", () => {
     expect(screen.queryByText("Connection failed")).toBeNull();
   });
 
+  test("a host with no room is not a host that has not approved this device", async () => {
+    const noRoom = "This host has no room for another connection right now. SPAWN D keeps trying.";
+    await render(
+      <ThemeProvider>
+        <ConnectionStateOverlay
+          error={{ code: "host_no_room", message: noRoom, retryable: true }}
+          hasEverBeenReady={false}
+          onDeviceTrust={jest.fn()}
+          onRetry={jest.fn()}
+          state="reconnecting"
+        />
+      </ThemeProvider>,
+    );
+
+    expect(screen.getByText(noRoom)).toBeOnTheScreen();
+    expect(screen.queryByText("Waiting for approval")).toBeNull();
+    expect(screen.queryByText("Approve this device")).toBeNull();
+  });
+
   test("an ordinary failure is still an ordinary failure", async () => {
     await render(
       <ThemeProvider>

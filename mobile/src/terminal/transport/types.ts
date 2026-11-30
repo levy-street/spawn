@@ -583,6 +583,30 @@ export const CANNOT_OPEN_CODE = "cannot_open_terminals";
  *  exactly the same. */
 export const CANNOT_OPEN_MESSAGE =
   "SPAWN D can't open terminals on this host right now. It keeps trying.";
+/**
+ * The `rtc.status` codes the phone acts on. The full, fixed list of the codes
+ * a daemon gives with `failed` or `unavailable` is `RTC_STATUS_CODES` in
+ * `daemon/src` (`rtc.rs`), mirrored in `server/spawn_server/ws/`
+ * (`host_signal.py`), where the server adds its own; older daemons and
+ * servers send none. A code not named here, an unknown one, and none at all
+ * leave a status meaning what it always meant.
+ */
+export const RTC_STATUS_CODES = {
+  /** No room for another connection, at the host or at the server: not a
+   *  refusal, and nothing to replace. The phone keeps trying as it does after
+   *  `unavailable`. */
+  capacity: "capacity",
+  /** No daemon is connected for the host (the server's own code): as
+   *  `unavailable`, whatever the status. */
+  hostOffline: "host_offline",
+  /** The server's: the host's daemon cannot share its connection. Final. */
+  daemonUpdateRequired: "daemon_update_required",
+} as const;
+export const HOST_NO_ROOM_CODE = "host_no_room";
+/** What the host's card and a terminal that has drawn nothing yet say while
+ *  the host's newest word is that it has no room. The browser says the same. */
+export const HOST_NO_ROOM_MESSAGE =
+  "This host has no room for another connection right now. SPAWN D keeps trying.";
 /** A peer on which no new channel opens is being replaced: its channels went
  *  unanswered while its host answered on the root, or the WebView could not
  *  create one on it while it was ready (`worker/worker-channel-watch.js`). */

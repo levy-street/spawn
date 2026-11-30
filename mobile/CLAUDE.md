@@ -164,7 +164,14 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   yet say "SPAWN D can't open terminals on this host right now. It keeps
   trying." (`CANNOT_OPEN_MESSAGE`, the browser's words). Ready does not end
   it: the worker's `connection-works`, sent once per peer when the daemon
-  first speaks on one of its channels, does (`on("working")`).
+  first speaks on one of its channels, does (`on("working")`). The
+  `rtc.status` codes the phone acts on are `RTC_STATUS_CODES` in
+  `transport/types.ts`: `capacity` (with `failed` or `unavailable`) is no
+  room, never a refusal and never a replacement; the phone keeps its reconnect
+  backoff and three minutes as after `unavailable` and says "This host has no
+  room for another connection right now. SPAWN D keeps trying." A first
+  connection answered that way keeps trying too. `host_offline` is
+  `unavailable`; any other code, or none, means what it always did.
   Rebuild `worker.html` and `worker-html.ts` with
   `node src/terminal/worker/build-worker.mjs` after worker source edits.
   Terminal preparation opens session channels while its renderer loads; a bounded

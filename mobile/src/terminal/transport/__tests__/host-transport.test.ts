@@ -5,6 +5,7 @@ jest.mock("@/terminal/transport/daemon-trust", () => ({
 }));
 
 import type { CarriedEndorsement } from "@/data/trust/carried-endorsements";
+import * as deviceTrust from "@/data/trust/device-trust";
 import { createHostPinStore, type HostPin } from "@/data/trust/host-pins";
 import { randomBytes } from "@/lib/crypto/bootstrap";
 import type { NativeToWorkerMessage, WorkerToNativeMessage } from "@/terminal/transport/bridge";
@@ -314,6 +315,39 @@ const CHANNELS_UNANSWERED = {
   message: "The connection stopped opening new terminals and tools. SPAWN D is making a new one.",
   retryable: true,
 };
+const NO_ROOM = {
+  code: "host_no_room",
+  message: "This host has no room for another connection right now. SPAWN D keeps trying.",
+  retryable: true,
+};
+
+/**
+ * The host (or the server) answers native's newest offer with `status`, and
+ * `code` when given, and the bundled worker ends that attempt as it does for
+ * any such status: an error carrying the status's own text, or its generic
+ * one, then `reconnecting`.
+ */
+function answerOffer(signal: FakeSignal, bridge: FakeBridge, status: string, code?: string) {
+  const offer = bridge.sent.filter((message) => message.type === "connect").at(-1);
+  signal.emit({
+    type: "rtc.status",
+    session_id: offer?.type === "connect" ? offer.rtcSessionId : null,
+    scope_type: "host",
+    scope_id: HOST_ID,
+    protocol: "spawn.host.ctl",
+    protocol_version: 2,
+    status,
+    ...(code === undefined ? {} : { code }),
+  });
+  bridge.emit({
+    v: 1,
+    type: "error",
+    code: "channel_closed",
+    message: `RTC ${status} closed before the session retired.`,
+    retryable: true,
+  });
+  bridge.emit({ v: 1, type: "state", state: "reconnecting" });
+}
 
 function openTransport(bridge: FakeBridge, signal: FakeSignal) {
   const transport = createHostTransport({
@@ -1595,6 +1629,223 @@ describe("HostTransport signalling", () => {
     expect(transport.state).toBe("failed");
     expect(bridge.sent.filter((message) => message.type === "connect")).toHaveLength(0);
     expect(await settled).toMatchObject({ code: "rtc_config" });
+  });
+});
+
+describe("HostTransport rtc.status codes", () => {
+  const PINNED = async () => ({
+    status: "trusted" as const,
+    directlyPinned: true,
+    confirmed: true,
+  });
+
+  /** A ready host whose connection is then lost, native's first reconnect
+   *  attempt offering a fresh peer, with fake timers on. */
+  async function lostAndRetrying() {
+    const loadCarriedEndorsements = jest.fn(async () => [CARRIED_EDGE]);
+    const invalidate = jest.spyOn(deviceTrust, "invalidateDeviceHostTrust");
+    const ready = await readyTransport({ loadCarriedEndorsements, probeTrustResult: PINNED });
+    const told: TransportError[] = [];
+    ready.transport.on("error", (error) => told.push(error));
+    jest.useFakeTimers();
+    ready.bridge.emit({ v: 1, type: "state", state: "reconnecting" });
+    await jest.advanceTimersByTimeAsync(650);
+    ready.signal.emit(HOST_RTC_CONFIG);
+    expect(ready.transport.state).toBe("connecting");
+    return {
+      ...ready,
+      told,
+      loadCarriedEndorsements,
+      invalidate,
+      connects: () => ready.bridge.sent.filter((message) => message.type === "connect").length,
+      restore() {
+        invalidate.mockRestore();
+        ready.transport.close();
+        jest.useRealTimers();
+      },
+    };
+  }
+
+  test.each(["failed", "unavailable"])(
+    "capacity with %s is no room: its own sentence, the usual backoff, no refusal and no replacement",
+    async (status) => {
+      const host = await lostAndRetrying();
+      const { transport, signal, bridge, told, signals } = host;
+      try {
+        const offers = host.connects();
+        const attempts = signals();
+        const before = told.length;
+        answerOffer(signal, bridge, status, "capacity");
+        expect(transport.state).toBe("reconnecting");
+        // Said in so many words, and nothing else said meanwhile.
+        expect(told.slice(before)).toEqual([NO_ROOM, NO_ROOM]);
+        expect(transport.lastError).toEqual(NO_ROOM);
+        // Not a refusal: this device's standing with the host is not doubted.
+        expect(host.invalidate).not.toHaveBeenCalled();
+        // Nothing replaced at once; the next attempt waits the backoff it
+        // would after `unavailable` (the second attempt: 1 s, jittered).
+        expect(host.connects()).toBe(offers);
+        await jest.advanceTimersByTimeAsync(699);
+        expect(signals()).toBe(attempts);
+        await jest.advanceTimersByTimeAsync(602);
+        expect(signals()).toBe(attempts + 1);
+        signal.emit(HOST_RTC_CONFIG);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(host.connects()).toBe(offers + 1);
+        // Its offer carries no endorsement edges: nothing was refused.
+        expect(host.loadCarriedEndorsements).not.toHaveBeenCalled();
+        expect(told.map(({ code }) => code)).not.toContain(deviceTrust.DEVICE_NOT_TRUSTED_CODE);
+      } finally {
+        host.restore();
+      }
+    },
+  );
+
+  test.each([
+    ["no room", "capacity", NO_ROOM],
+    ["unavailable", undefined, CANNOT_OPEN],
+  ] as const)(
+    "%s spends the three quick minutes at the same pace, then is tried every five minutes",
+    async (_name, code, saidAfter) => {
+      const host = await lostAndRetrying();
+      const { transport, signal, bridge, signals } = host;
+      /** The host answers each offer at once, for `ms`. */
+      const answerFor = async (ms: number) => {
+        for (let elapsed = 0; elapsed < ms; elapsed += 5_000) {
+          if (transport.state === "signalling") signal.emit(HOST_RTC_CONFIG);
+          if (transport.state === "connecting")
+            answerOffer(signal, bridge, code ? "failed" : "unavailable", code);
+          await jest.advanceTimersByTimeAsync(5_000);
+        }
+      };
+      try {
+        // Inside the three minutes, quick attempts to the end: attempts are at
+        // most 44 s apart (a 39 s backoff, answered within 5 s), so one comes
+        // between 130 s and 175 s.
+        await answerFor(130_000);
+        const quick = signals();
+        await answerFor(45_000);
+        expect(signals()).toBeGreaterThan(quick);
+        // Past them, one attempt five minutes on, and the person told why.
+        await answerFor(10_000);
+        const slow = signals();
+        expect(transport.state).toBe("reconnecting");
+        expect(transport.lastError).toEqual(saidAfter);
+        await jest.advanceTimersByTimeAsync(SLOW_RETRY_MS - 15_000);
+        expect(signals()).toBe(slow);
+        await jest.advanceTimersByTimeAsync(15_000);
+        expect(signals()).toBe(slow + 1);
+      } finally {
+        host.restore();
+      }
+    },
+  );
+
+  test("a first connection the host has no room for keeps trying, saying so, rather than failing as if unapproved", async () => {
+    const bridge = new FakeBridge();
+    const signal = new FakeSignal();
+    let signals = 0;
+    const transport = createHostTransport({
+      hostId: HOST_ID,
+      hostIdentityPublicKey: "host-key",
+      bridge,
+      openSignal: () => {
+        signals += 1;
+        return signal;
+      },
+      probeTrustResult: PINNED,
+    });
+    const settled = transport.open().then(
+      () => null,
+      (error: unknown) => error,
+    );
+    jest.useFakeTimers();
+    try {
+      await jest.advanceTimersByTimeAsync(0);
+      for (let elapsed = 0; elapsed < 30_000; elapsed += 1_000) {
+        if (transport.state === "signalling") signal.emit(HOST_RTC_CONFIG);
+        if (transport.state === "connecting") answerOffer(signal, bridge, "failed", "capacity");
+        await jest.advanceTimersByTimeAsync(1_000);
+      }
+      expect(transport.state).toBe("reconnecting");
+      expect(transport.lastError).toEqual(NO_ROOM);
+      const before = signals;
+      await jest.advanceTimersByTimeAsync(SLOW_RETRY_MS);
+      expect(signals).toBe(before + 1);
+    } finally {
+      transport.close();
+      await settled;
+      jest.useRealTimers();
+    }
+  });
+
+  test("host_offline is unavailable whatever the status: no refusal, and a resume it answers gets a fresh peer at once", async () => {
+    const host = await lostAndRetrying();
+    const { transport, signal, bridge, told } = host;
+    try {
+      answerOffer(signal, bridge, "failed", "host_offline");
+      expect(host.invalidate).not.toHaveBeenCalled();
+      expect(told).toContainEqual(
+        expect.objectContaining({ message: "RTC failed closed before the session retired." }),
+      );
+      expect(transport.lastError).toMatchObject({ code: "connection_lost" });
+    } finally {
+      host.restore();
+    }
+
+    const {
+      transport: resumed,
+      signal: resumeSignal,
+      bridge: resumeBridge,
+    } = await readyTransport();
+    jest.useFakeTimers();
+    try {
+      const first = resumeBridge.sent.find((message) => message.type === "connect");
+      if (first?.type !== "connect") throw new Error("Missing initial peer.");
+      resumeSignal.emit({
+        type: "rtc.status",
+        session_id: first.rtcSessionId,
+        status: "connected",
+        binding_generation: 1,
+      });
+      resumeSignal.emitState("open");
+      expect(resumeSignal.sent).toContainEqual(expect.objectContaining({ type: "rtc.resume" }));
+      resumeSignal.emit({
+        type: "rtc.status",
+        session_id: first.rtcSessionId,
+        status: "failed",
+        code: "host_offline",
+      });
+      expect(resumeBridge.sent.filter((message) => message.type === "connect")).toHaveLength(2);
+    } finally {
+      resumed.close();
+      jest.useRealTimers();
+    }
+  });
+
+  test.each([
+    ["no code", undefined],
+    ["not_approved", "not_approved"],
+    ["another code on the list", "never_connected"],
+    ["a code this phone does not know", "a_code_from_later"],
+  ])("failed with %s is a refusal, as before", async (_name, code) => {
+    const host = await lostAndRetrying();
+    const { transport, signal, bridge, told, signals } = host;
+    try {
+      const attempts = signals();
+      answerOffer(signal, bridge, "failed", code);
+      expect(host.invalidate).toHaveBeenCalledTimes(1);
+      expect(told).toContainEqual(
+        expect.objectContaining({ message: "RTC failed closed before the session retired." }),
+      );
+      expect(transport.lastError).toMatchObject({ code: "connection_lost" });
+      await jest.advanceTimersByTimeAsync(1_301);
+      expect(signals()).toBe(attempts + 1);
+      // The next offer carries this device's endorsement edges.
+      expect(host.loadCarriedEndorsements).toHaveBeenCalled();
+    } finally {
+      host.restore();
+    }
   });
 });
 
