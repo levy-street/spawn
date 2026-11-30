@@ -138,6 +138,13 @@ the id names, which are located and read only over the device's host channel
 (`agent.transcripts` then `fs.read`). Also kept: agent-definition names,
 kinds, commands, environment prefixes, and install commands; skill names, descriptions, bodies, defaults, and session
 grants; public trust material; connection/signaling timing; and IP addresses.
+A browser's device connection that gives up a peer before its offer says why
+in one word from a fixed list (`rtc.abandon`, #182): its saved host approvals
+or device key could not be read or is missing, the host's key is not the one
+it approved, the server named no usable host key, the peer or the offer could
+not be made, a step ran out of time, or its socket was replaced. The frame
+carries nothing else, and the server keeps only the last word on the socket,
+for its log line about a socket that ended soon after it opened.
 Host-agent availability flows expose the definition target, installed
 path/version data, and errors. Historical install output/errors, policy, and
 update timestamps can remain stored. Server-driven installation and agent

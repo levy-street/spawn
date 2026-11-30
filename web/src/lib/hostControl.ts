@@ -9,7 +9,11 @@ import {
 import { parseCapabilities } from "@/lib/preview/capabilities";
 import { hashStream, Sha256 } from "@/lib/sha256";
 import { SignedRtcLiveSession } from "@/lib/signed-rtc-live";
-import type { SignedRtcRefusalReason, SignedRtcTrustDecision } from "@/lib/signed-rtc-trust";
+import type {
+  SignedRtcRefusalReason,
+  SignedRtcTrustCause,
+  SignedRtcTrustDecision,
+} from "@/lib/signed-rtc-trust";
 import {
   backoffDelay,
   buildHostWsUrl,
@@ -26,6 +30,71 @@ import type { DaemonConnection } from "./daemon-connection";
 
 export const HOST_CONTROL_PROTOCOL = "spawn.host.ctl";
 export const HOST_CONTROL_VERSION = 1;
+
+/**
+ * Why the owner of a device connection gave up a peer before its offer went
+ * out (#182). It sends `{"type": "rtc.abandon", "reason": <one of these>}` on
+ * the signalling socket, once per peer, and nothing else: no host, session,
+ * key or message. The server keeps the last one and names it in its line about
+ * a short-lived socket; it reads anything off this list as "other", so the two
+ * lists must match (`RTC_ABANDON_REASONS` in server/spawn_server/ws/host.py).
+ */
+export const RTC_ABANDON_REASONS = [
+  // The trust decision (signed-rtc-trust.ts) said no.
+  "pins_unreadable", // this browser's saved host approvals could not be read
+  "host_refused", // the host's key is not the one this browser approved
+  "identity_unreadable", // this browser's device key could not be read
+  "identity_missing", // this browser holds no device key for the account
+  "host_key_missing", // the server named no usable key for an unapproved host
+  // Making the offer failed.
+  "start_failed", // the browser would not create the peer
+  "offer_failed", // creating or signing the offer threw
+  // The attempt's deadline passed while it was still waiting on one step.
+  "timed_out_trust", // the trust decision (local storage)
+  "timed_out_offer", // creating or signing the offer
+  "timed_out_endorsements", // the account's endorsements (an HTTP request)
+  // The signalling socket was replaced while the offer was still being made.
+  "replaced",
+  "other",
+] as const;
+export type RtcAbandonReason = (typeof RTC_ABANDON_REASONS)[number];
+
+/** What a peer whose offer has not gone out yet is waiting on. */
+type PreparingStage = "starting" | "trust" | "offer" | "endorsements";
+interface PreparingPeer {
+  stage: PreparingStage;
+}
+
+function abandonReasonForCause(cause: SignedRtcTrustCause | undefined): RtcAbandonReason {
+  return cause === "identity_unreadable" ||
+    cause === "identity_missing" ||
+    cause === "host_key_missing"
+    ? cause
+    : "other";
+}
+
+function abandonReasonForDecision(
+  decision: Extract<SignedRtcTrustDecision, { mode: "unpinned" | "refuse" }>,
+): RtcAbandonReason {
+  if (decision.mode === "unpinned") return abandonReasonForCause(decision.cause);
+  switch (decision.reason) {
+    case "pin_storage_error":
+      return "pins_unreadable";
+    case "host_key_substituted":
+    case "host_key_revoked":
+    case "host_key_withheld":
+      return "host_refused";
+    case "browser_identity_unavailable":
+      return decision.cause === "identity_missing" ? "identity_missing" : "identity_unreadable";
+  }
+}
+
+const ABANDON_REASON_FOR_TIMEOUT: Record<PreparingStage, RtcAbandonReason> = {
+  starting: "other",
+  trust: "timed_out_trust",
+  offer: "timed_out_offer",
+  endorsements: "timed_out_endorsements",
+};
 
 const HOST_SIGNAL_SUBPROTOCOL = "spawn.host.v1";
 const MAX_CONTROL_FRAME_BYTES = 16 * 1024;
@@ -440,6 +509,9 @@ export class HostControlClient {
   // `failed` or `disabled` (a host that has not approved this device answers
   // so, without a reason): it retries, but it has been told no.
   private offerFailedAt = 0;
+  // The peer `startRtc` is preparing, from its start until its offer is sent
+  // or it is given up (#182). Null at every other time.
+  private preparing: PreparingPeer | null = null;
   // A wire-version refusal is terminal too, but it is not a trust refusal and
   // must never be surfaced as one. The release watcher owns its recovery UI.
   private terminalReason: HostControlTerminalReason | null = null;
@@ -1654,6 +1726,7 @@ export class HostControlClient {
     const previous = this.ws;
     this.ws = null;
     if (previous) {
+      this.abandonPreparing("replaced", undefined, previous);
       this.detachWebSocket(previous);
       previous.close();
     }
@@ -1664,6 +1737,8 @@ export class HostControlClient {
         () => {
           if (attempt !== this.connectionAttempt || this.stopped) return;
           this.connectTimer = null;
+          if (this.preparing)
+            this.abandonPreparing(ABANDON_REASON_FOR_TIMEOUT[this.preparing.stage]);
           this.failRtc();
         },
         Math.max(1, this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS),
@@ -1914,6 +1989,8 @@ export class HostControlClient {
     this.cleanupRtc(true);
     if (!this.isCurrentWebSocket(ws, attempt) || ws.readyState !== WebSocket.OPEN) return;
     const sessionId = crypto.randomUUID();
+    const preparing: PreparingPeer = { stage: "starting" };
+    this.preparing = preparing;
     let pc: RTCPeerConnection;
     let channel: RTCDataChannel;
     try {
@@ -1924,6 +2001,7 @@ export class HostControlClient {
       });
       channel = pc.createDataChannel(HOST_CONTROL_PROTOCOL, { ordered: true });
     } catch {
+      this.abandonPreparing("start_failed", preparing);
       this.failRtc();
       return;
     }
@@ -2034,6 +2112,7 @@ export class HostControlClient {
       if (this.options.resolveSignedRtcTrust) {
         const decisionPromise = this.prefetchedTrustDecision ?? this.resolveTrustDecision();
         this.prefetchedTrustDecision = null;
+        preparing.stage = "trust";
         decision = await decisionPromise;
         if (this.sessionId !== sessionId || !this.isCurrentWebSocket(ws, attempt)) return;
       }
@@ -2044,6 +2123,7 @@ export class HostControlClient {
         // retrying" overlay for hours (2026-09-28): say so and retry instead.
         this.connectionError = "SPAWN D could not load this browser's device key. Retrying…";
         this.setState("error");
+        this.abandonPreparing(abandonReasonForDecision(decision), preparing);
         this.failRtc(sessionId);
         return;
       }
@@ -2052,9 +2132,11 @@ export class HostControlClient {
         // control channel outright — no raw fallback, no auto-reconnect.
         this.signedRtcRefusal = decision.reason;
         this.setState("error");
+        this.abandonPreparing(abandonReasonForDecision(decision), preparing);
         this.failRtc(sessionId);
         return;
       }
+      preparing.stage = "offer";
       this.signedRtcRefusal = null;
       this.connectionError = null;
       // Commit to signed mode for this generation BEFORE gathering starts, so
@@ -2088,6 +2170,7 @@ export class HostControlClient {
       // device is admitted exactly as before.
       let carried: CarriedEndorsement[] = [];
       if (nextSignedRtcSession && this.options.loadCarriedEndorsements) {
+        preparing.stage = "endorsements";
         try {
           carried = await this.options.loadCarriedEndorsements();
         } catch {
@@ -2102,13 +2185,39 @@ export class HostControlClient {
         ...carrier,
       };
       if (carried.length > 0) offerFrame.carried_endorsements = carried;
+      if (this.preparing === preparing) this.preparing = null;
       this.sendSignal(offerFrame, ws, attempt);
       // The offer (signed envelope when signed) is now the first frame that can
       // disclose this session to the server. Only now release the buffered
       // local candidates, and let later ones flow directly.
       this.localCandidateGate?.release();
     } catch {
-      if (this.isCurrentWebSocket(ws, attempt)) this.failRtc(sessionId);
+      if (!this.isCurrentWebSocket(ws, attempt)) return;
+      this.abandonPreparing("offer_failed", preparing);
+      this.failRtc(sessionId);
+    }
+  }
+
+  /**
+   * The peer being prepared will not make its offer: tell the server why, in
+   * one `rtc.abandon` frame on `ws` (#182). Only a device connection says so,
+   * only once per peer, only for `expected` (when given) and only while the
+   * socket is open; a deliberate close says nothing.
+   */
+  private abandonPreparing(
+    reason: RtcAbandonReason,
+    expected?: PreparingPeer,
+    ws: WebSocket | null = this.ws,
+  ): void {
+    const preparing = this.preparing;
+    if (!preparing || (expected !== undefined && preparing !== expected)) return;
+    this.preparing = null;
+    if (!this.options.deviceConnection || this.stopped) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ type: "rtc.abandon", reason }));
+    } catch {
+      // A socket that cannot take it is being replaced; the attempt is over either way.
     }
   }
 
@@ -2738,6 +2847,11 @@ export class HostControlClient {
   }
 
   private cleanupRtc(notifyServer: boolean): void {
+    // A peer still being prepared is given up with the rest; where no caller
+    // named a reason first, it is "other". Without a socket to say it on, it
+    // simply ends.
+    if (notifyServer) this.abandonPreparing("other");
+    this.preparing = null;
     const sessionId = this.sessionId;
     const bindingNonce = this.bindingNonce;
     const bindingGeneration = this.bindingGeneration;
@@ -2824,6 +2938,7 @@ export class HostControlClient {
       const ws = this.ws;
       this.ws = null;
       if (ws) {
+        this.abandonPreparing("replaced", undefined, ws);
         this.detachWebSocket(ws);
         ws.close();
       }
@@ -2912,6 +3027,7 @@ export class HostControlClient {
     this.reconnectTimer = null;
     if (ws) {
       this.ws = null;
+      this.abandonPreparing("replaced", undefined, ws);
       this.detachWebSocket(ws);
       try {
         ws.close();

@@ -136,6 +136,9 @@ class HostBrowserConn:
     last_status: str | None = None
     last_status_relayed: bool = False
     client_close_code: int | None = None
+    # The last reason a browser gave for giving up a peer before its offer
+    # (`rtc.abandon`, #182), from the fixed list in ws/host.py.
+    abandon_reason: str | None = None
 
     async def send_text(self, payload: dict) -> None:
         async with self.send_lock:
