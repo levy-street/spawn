@@ -1,5 +1,6 @@
 //! Small atomic heartbeat used by local CLI health commands.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,10 @@ pub struct StateFile {
     /// predates the gauge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtc_peers: Option<RtcPeerGauge>,
+    /// What the daemon's peers have come to since it started. Absent from a
+    /// daemon that predates the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtc_outcomes: Option<RtcPeerOutcomes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) support_runtime: Option<crate::support::RuntimeStatus>,
 }
@@ -70,6 +75,21 @@ pub struct RtcPeerGauge {
     pub closing: usize,
     pub host_closing: usize,
     pub cap: usize,
+}
+
+/// The age of the oldest peer connection still live, and how many peers the
+/// daemon has retired and offers it has refused since it started, by the
+/// code their status carried (`rtc::RTC_STATUS_CODES`; codes never seen are
+/// left out). Written by the same 30 s timer as the gauge, and kept apart
+/// from it: the support log's bundle copies the gauge as it is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RtcPeerOutcomes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_secs: Option<u64>,
+    #[serde(default)]
+    pub retired: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub refused: BTreeMap<String, u64>,
 }
 
 pub struct StateStore {
@@ -148,6 +168,7 @@ impl StateStore {
                 release: provenance.release_id().map(str::to_owned),
                 worker_mismatch: false,
                 rtc_peers: None,
+                rtc_outcomes: None,
                 support_runtime: crate::support::runtime_status(),
             }),
         }
@@ -227,11 +248,34 @@ impl StateStore {
     /// Write the heartbeat; `rtc_peers` replaces the gauge when given and
     /// keeps the last one otherwise.
     pub fn heartbeat(&self, sessions: usize, rtc_peers: Option<RtcPeerGauge>) {
+        self.heartbeat_with(sessions, rtc_peers, None);
+    }
+
+    /// The daemon's own state timer: the gauge, and what its peers have come
+    /// to, in the one write.
+    pub fn rtc_heartbeat(
+        &self,
+        sessions: usize,
+        rtc_peers: RtcPeerGauge,
+        rtc_outcomes: RtcPeerOutcomes,
+    ) {
+        self.heartbeat_with(sessions, Some(rtc_peers), Some(rtc_outcomes));
+    }
+
+    fn heartbeat_with(
+        &self,
+        sessions: usize,
+        rtc_peers: Option<RtcPeerGauge>,
+        rtc_outcomes: Option<RtcPeerOutcomes>,
+    ) {
         let mut state = self.state.lock().expect("state heartbeat lock");
         state.sessions = sessions;
         state.support_runtime = crate::support::runtime_status();
         if let Some(rtc_peers) = rtc_peers {
             state.rtc_peers = Some(rtc_peers);
+        }
+        if let Some(rtc_outcomes) = rtc_outcomes {
+            state.rtc_outcomes = Some(rtc_outcomes);
         }
         if let Err(error) = write_atomic(&self.path, &state) {
             tracing::warn!(%error, "could not write SPAWN D heartbeat state");
@@ -657,6 +701,38 @@ mod tests {
             );
         });
         assert!(!local.exists());
+    }
+
+    /// The state timer writes the gauge and the outcomes in one heartbeat;
+    /// a heartbeat that carries neither keeps both; a daemon from before the
+    /// outcomes wrote none, and its file still reads.
+    #[test]
+    fn the_rtc_heartbeat_writes_the_gauge_and_the_outcomes_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::at_path(dir.path().join("state.json"), "", None);
+        let gauge = RtcPeerGauge {
+            in_use: 2,
+            closing: 0,
+            host_closing: 1,
+            cap: 128,
+        };
+        let outcomes = RtcPeerOutcomes {
+            oldest_secs: Some(42),
+            retired: BTreeMap::from([("superseded".to_owned(), 3)]),
+            refused: BTreeMap::from([("not_approved".to_owned(), 1)]),
+        };
+        store.rtc_heartbeat(1, gauge, outcomes.clone());
+        store.heartbeat(1, None);
+        let state = read_path(&store.path).unwrap().unwrap();
+        assert_eq!(state.rtc_peers, Some(gauge));
+        assert_eq!(state.rtc_outcomes, Some(outcomes));
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value["rtc_outcomes"]["retired"]["superseded"], 3);
+
+        let mut old = value;
+        old.as_object_mut().unwrap().remove("rtc_outcomes");
+        let old: StateFile = serde_json::from_value(old).unwrap();
+        assert_eq!(old.rtc_outcomes, None);
     }
 
     #[test]

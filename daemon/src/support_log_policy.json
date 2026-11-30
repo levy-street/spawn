@@ -222,6 +222,10 @@
       "kind": "scalar",
       "why": "Count, size, duration, port, offset, generation or process id; only numeric/bool visitor values pass, never Debug/text."
     },
+    "lived_secs": {
+      "kind": "scalar",
+      "why": "Whole seconds a retired RTC peer lived from admission; only numeric visitor values pass."
+    },
     "local_protocol": {
       "kind": "choice",
       "why": "Only these enum/static values pass; all other text is withheld.",
@@ -368,6 +372,10 @@
       "kind": "withheld",
       "why": "Unreviewed text, peer/file content, command, or opaque Debug value."
     },
+    "relayed": {
+      "kind": "scalar",
+      "why": "Whether a retired RTC peer's selected candidate pair had a relay at either end; only boolean visitor values pass."
+    },
     "release": {
       "kind": "withheld",
       "why": "Unreviewed text, peer/file content, command, or opaque Debug value."
@@ -419,6 +427,25 @@
     "rows": {
       "kind": "scalar",
       "why": "Count, size, duration, port, offset, generation or process id; only numeric/bool visitor values pass, never Debug/text."
+    },
+    "rtc_code": {
+      "kind": "choice",
+      "why": "The fixed retirement/refusal code an RTC status carries (rtc::RTC_STATUS_CODES); only these values pass.",
+      "values": [
+        "not_approved",
+        "capacity",
+        "never_connected",
+        "disconnected",
+        "ice_failed",
+        "acceptor_ended",
+        "streams_failed",
+        "pending_full",
+        "superseded",
+        "session_ended",
+        "daemon_stopping",
+        "bad_offer",
+        "other"
+      ]
     },
     "running_at_once": {
       "kind": "scalar",
@@ -635,7 +662,7 @@
     {
       "target": "spawnd::rtc",
       "file": "src/rtc.rs",
-      "line": 4858,
+      "line": 5143,
       "field": "error",
       "source": "tracing::warn!(%error, path = %path.display(), \"replay dump failed\")",
       "why": "Direct tokio::fs::write io::Error, not a parser or a worker spawn error; path is a separate allowed field."
@@ -714,35 +741,35 @@
     },
     {
       "file": "src/rtc.rs",
-      "line": 4857,
+      "line": 5142,
       "field": "path",
       "source": "tracing::debug!(path = %path.display(), \"replay dumped for diagnostics\")",
       "why": "Configured replay directory plus typed session/request UUIDs; never replay bytes."
     },
     {
       "file": "src/rtc.rs",
-      "line": 4858,
+      "line": 5143,
       "field": "path",
       "source": "tracing::warn!(%error, path = %path.display(), \"replay dump failed\")",
       "why": "Configured replay directory plus typed session/request UUIDs; never replay bytes."
     },
     {
       "file": "src/run.rs",
-      "line": 4415,
+      "line": 4428,
       "field": "shell",
       "source": "tracing::warn!(\n                shell = %shell.display(),\n                mode,\n                \"the user's shell did not say its PATH in time and was stopped; what it would have added is not used\"\n            )",
       "why": "Local Codex home path, or existing absolute shell executable selected separately from arguments."
     },
     {
       "file": "src/run.rs",
-      "line": 4662,
+      "line": 4675,
       "field": "path",
       "source": "tracing::info!(path = %path.display(), \"created the user's Codex home\")",
       "why": "Local Codex home path, or existing absolute shell executable selected separately from arguments."
     },
     {
       "file": "src/run.rs",
-      "line": 4664,
+      "line": 4677,
       "field": "path",
       "source": "tracing::warn!(\n            path = %path.display(),\n            %error,\n            \"could not create the user's Codex home; this window's Codex keeps its own\"\n        )",
       "why": "Local Codex home path, or existing absolute shell executable selected separately from arguments."

@@ -37,6 +37,11 @@ struct InstanceStatus {
     /// live daemon, or from one that predates the gauge.
     #[serde(skip_serializing_if = "Option::is_none")]
     rtc_peers: Option<crate::state::RtcPeerGauge>,
+    /// The age of the oldest live peer, and the retirements and refusals
+    /// since the daemon started, by code, as the live daemon last reported
+    /// them; absent without a live daemon, or from one that predates them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rtc_outcomes: Option<crate::state::RtcPeerOutcomes>,
     /// The build this instance runs: its live daemon's, else the release it
     /// is pointed at, else — with neither — this command's own.
     version: String,
@@ -196,6 +201,7 @@ async fn inspect_instance(dir: &Path, server_cli: Option<String>) -> Result<Inst
     let connection = connection_text(dir, heartbeat);
     let sessions = heartbeat.map_or(0, |state| state.sessions);
     let rtc_peers = build.live().and_then(|state| state.rtc_peers);
+    let rtc_outcomes = build.live().and_then(|state| state.rtc_outcomes.clone());
     let update = release_state(&server, build.tree.as_deref()).await;
     let host_key = crate::creds::host_identity(&stored)?.map(|identity| identity.fingerprint);
     let running = build.live().map(|state| RunningBuild {
@@ -269,6 +275,7 @@ async fn inspect_instance(dir: &Path, server_cli: Option<String>) -> Result<Inst
         service: crate::service::status(dir),
         sessions,
         rtc_peers,
+        rtc_outcomes,
         version: build.version,
         update,
         host_key,
@@ -384,7 +391,10 @@ fn format_age(connected_at: i64) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let seconds = now.saturating_sub(connected_at).max(0) as u64;
+    format_seconds(now.saturating_sub(connected_at).max(0) as u64)
+}
+
+fn format_seconds(seconds: u64) -> String {
     if seconds < 60 {
         "under 1 min".into()
     } else if seconds < 3_600 {
@@ -455,6 +465,22 @@ fn format_plain(output: &StatusOutput, verbose: u8) -> String {
                 text,
                 "  peers        {} of {} in use · {} closing · {} host closing",
                 peers.in_use, peers.cap, peers.closing, peers.host_closing
+            );
+        }
+        if let Some(outcomes) = &instance.rtc_outcomes {
+            let oldest = outcomes
+                .oldest_secs
+                .map_or_else(|| "none live".into(), format_seconds);
+            let _ = writeln!(text, "               oldest peer {oldest}");
+            let _ = writeln!(
+                text,
+                "               retired since start: {}",
+                counts_text(&outcomes.retired)
+            );
+            let _ = writeln!(
+                text,
+                "               refused since start: {}",
+                counts_text(&outcomes.refused)
             );
         }
         let _ = writeln!(
@@ -556,6 +582,20 @@ fn format_plain(output: &StatusOutput, verbose: u8) -> String {
     text
 }
 
+/// Counts by code, most first: `superseded 12 · disconnected 3`, or `none`.
+fn counts_text(counts: &std::collections::BTreeMap<String, u64>) -> String {
+    let mut sorted: Vec<_> = counts.iter().filter(|(_, count)| **count > 0).collect();
+    if sorted.is_empty() {
+        return "none".into();
+    }
+    sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    sorted
+        .iter()
+        .map(|(code, count)| format!("{code} {count}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn abbreviate(value: &str) -> String {
     if value.chars().count() <= 16 {
         return value.to_owned();
@@ -595,6 +635,7 @@ mod tests {
                 host_closing: 0,
                 cap: 128,
             }),
+            rtc_outcomes: None,
         }
     }
 
@@ -663,6 +704,14 @@ mod tests {
                     host_closing: 2,
                     cap: 128,
                 }),
+                rtc_outcomes: Some(crate::state::RtcPeerOutcomes {
+                    oldest_secs: Some(3 * 3_600 + 5),
+                    retired: [("disconnected", 3), ("superseded", 12), ("ice_failed", 3)]
+                        .into_iter()
+                        .map(|(code, count)| (code.to_owned(), count))
+                        .collect(),
+                    refused: Default::default(),
+                }),
                 version: "0.4.2+gabc.diagnostics".into(),
                 update: "up to date".into(),
                 host_key: Some("SHA256:Yr0kQmVd12345678".into()),
@@ -702,7 +751,9 @@ mod tests {
         // names what it is pointed at; the command's own build is one line
         // at the end, never mistaken for either.
         assert!(plain.contains("  sessions     2 running\n"));
-        assert!(plain.contains("  peers        5 of 128 in use · 1 closing · 2 host closing\n"));
+        assert!(plain.contains(
+            "  peers        5 of 128 in use · 1 closing · 2 host closing\n               oldest peer 3 h\n               retired since start: superseded 12 · disconnected 3 · ice_failed 3\n               refused since start: none\n  version"
+        ));
         assert!(plain.contains("  version      0.4.2+gabc.diagnostics · up to date\n"));
         assert!(plain.contains(
             "  release      0.4.2+gabc.diagnostics-1234abcd (diagnostics) · /Users/x/.local/lib/spawn/releases/0.4.2+gabc.diagnostics-1234abcd\n"
@@ -724,6 +775,15 @@ mod tests {
         assert_eq!(json["instances"][0]["rtc_peers"]["closing"], 1);
         assert_eq!(json["instances"][0]["rtc_peers"]["host_closing"], 2);
         assert_eq!(json["instances"][0]["rtc_peers"]["cap"], 128);
+        assert_eq!(json["instances"][0]["rtc_outcomes"]["oldest_secs"], 10_805);
+        assert_eq!(
+            json["instances"][0]["rtc_outcomes"]["retired"]["superseded"],
+            12
+        );
+        assert_eq!(
+            json["instances"][0]["rtc_outcomes"]["refused"],
+            serde_json::json!({})
+        );
         assert_eq!(json["instances"][0]["service"]["running"], true);
         assert_eq!(json["instances"][0]["browser_pins"], 3);
         assert_eq!(json["instances"][0]["version"], "0.4.2+gabc.diagnostics");
@@ -763,6 +823,7 @@ mod tests {
                 },
                 sessions: 0,
                 rtc_peers: None,
+                rtc_outcomes: None,
                 version: "0.1.0".into(),
                 update: String::new(),
                 host_key: None,
@@ -780,6 +841,9 @@ mod tests {
         assert!(plain.contains(
             "  sharing      off\n               unavailable until a device approval proves the account\n"
         ));
+        // A daemon that reports no outcomes adds no line for them.
+        assert!(!plain.contains("oldest peer"));
+        assert!(!plain.contains("since start"));
         assert!(!plain.contains("approved by device"));
     }
 

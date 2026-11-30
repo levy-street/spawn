@@ -473,7 +473,9 @@ impl RtcSessions {
             .await
         {
             tracing::debug!(%error, "device connection admission failed");
-            send_host_status(&out_tx, signal.signal_id, &binding, "failed").await;
+            let code = code_of(&error, RtcCode::Other);
+            self.note_refused(code);
+            send_host_status(&out_tx, signal.signal_id, &binding, "failed", code).await;
         }
     }
 
@@ -488,25 +490,33 @@ impl RtcSessions {
     ) -> Result<bool> {
         let existing = self.host_peers.lock().await.get(signal_id).cloned();
         let Some(existing) = existing else {
-            anyhow::ensure!(
-                !proposed.ice_restart,
-                "restart of unknown device connection"
-            );
+            if proposed.ice_restart {
+                return Err(refused(
+                    RtcCode::BadOffer,
+                    "restart of unknown device connection",
+                ));
+            }
             return Ok(false);
         };
-        let pair = existing.pair.as_ref().context("not a device connection")?;
+        let pair = existing
+            .pair
+            .as_ref()
+            .ok_or_else(|| refused(RtcCode::BadOffer, "not a device connection"))?;
         let _restart = pair.restart.lock().await;
-        let ufrag = ice_ufrag(sdp).context("missing ICE ufrag")?;
-        anyhow::ensure!(
-            proposed.ice_restart
-                && existing.binding == *binding
-                && pair.device_key == proposed.device_key
-                && !pair.retired.load(Ordering::Acquire)
-                && self.trust_epoch_is_current(pair.trust_epoch)
-                && !pair.remote_ufrags.lock().await.contains(&ufrag),
-            "stale device restart"
-        );
-        let local = negotiate(&existing.pc, sdp.to_string()).await?;
+        let ufrag =
+            ice_ufrag(sdp).ok_or_else(|| refused(RtcCode::BadOffer, "missing ICE ufrag"))?;
+        if !(proposed.ice_restart
+            && existing.binding == *binding
+            && pair.device_key == proposed.device_key
+            && !pair.retired.load(Ordering::Acquire)
+            && self.trust_epoch_is_current(pair.trust_epoch)
+            && !pair.remote_ufrags.lock().await.contains(&ufrag))
+        {
+            return Err(refused(RtcCode::BadOffer, "stale device restart"));
+        }
+        let local = negotiate(&existing.pc, sdp.to_string())
+            .await
+            .map_err(coded(RtcCode::BadOffer))?;
         anyhow::ensure!(
             !pair.retired.load(Ordering::Acquire) && self.trust_epoch_is_current(pair.trust_epoch),
             "trust changed during restart"
@@ -564,11 +574,18 @@ impl RtcSessions {
         // browser's shared connection never sends `rtc.close`. Tell it now,
         // so a device reconnecting all day never fills those caps.
         for host in &retired {
+            self.note_retired(
+                "host",
+                &host.signal_id,
+                RtcCode::Superseded,
+                &host.peer.life,
+            );
             self.send_or_defer_status(super::host_status_frame(
                 host.signal_id.clone(),
                 &host.peer.binding,
                 "unavailable",
                 Some("superseded by a newer connection from this device"),
+                Some(RtcCode::Superseded),
             ));
         }
         retired
@@ -972,6 +989,7 @@ impl RtcSessions {
                 remote_ufrags: Arc::new(Mutex::new(HashSet::new())),
                 restart_lock: Arc::new(Mutex::new(())),
                 admission: parent.admission.inherit(),
+                life: Arc::clone(&parent.life),
                 fence: Arc::clone(&fence),
             };
             {
@@ -1081,10 +1099,11 @@ impl RtcSessions {
             })
             .map(|peer| Arc::clone(&peer.pc));
         let Some(pc) = pc else { return };
-        if !self
-            .retire_host_if_same(signal_id, &pc, Some(PENDING_BOUND_STAYED_FULL))
-            .await
-        {
+        let reason = RetireReason {
+            code: RtcCode::PendingFull,
+            message: PENDING_BOUND_STAYED_FULL,
+        };
+        if !self.retire_host_if_same(signal_id, &pc, Some(reason)).await {
             return;
         }
         tracing::warn!(
@@ -1660,10 +1679,13 @@ pub(super) mod tests {
                     && value["session_id"] == signal_id.as_str()
                     && value["status"] != "connected"
                 {
-                    return value["status"].as_str().unwrap_or_default().to_owned();
+                    return (
+                        value["status"].as_str().unwrap_or_default().to_owned(),
+                        value["code"].as_str().unwrap_or_default().to_owned(),
+                    );
                 }
             }
-            String::new()
+            (String::new(), String::new())
         })
         .await;
         let resident = sessions.host_peers.lock().await.len();
@@ -1679,9 +1701,15 @@ pub(super) mod tests {
             "the pair stopped serving: {} streams failed in all, but a channel opened after the first {EARLY}",
             EARLY + MAX_FAILED_DATA_CHANNEL_STREAMS - 1
         );
+        // The vendored acceptor ends as it ends for any closed association,
+        // so the daemon cannot tell this stop apart: `acceptor_ended`, not
+        // `streams_failed`.
         assert_eq!(
-            goodbye.ok().as_deref(),
-            Some("unavailable"),
+            goodbye
+                .as_ref()
+                .ok()
+                .map(|(status, code)| (status.as_str(), code.as_str())),
+            Some(("unavailable", "acceptor_ended")),
             "a connection whose streams kept failing was not retired and announced"
         );
         assert_eq!(resident, 0, "the pair left the host map");
@@ -1806,6 +1834,7 @@ pub(super) mod tests {
         // daemon's own multi-thread runtime a reader of the map can get in
         // between.
         let mut announced = Vec::new();
+        let mut goodbye_code = None;
         let said_goodbye = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = signal_rx.recv().await {
                 let value: Value = serde_json::from_str(frame.as_str()).unwrap();
@@ -1814,6 +1843,7 @@ pub(super) mod tests {
                     let goodbye = status != "connected";
                     announced.push(status);
                     if goodbye {
+                        goodbye_code = value["code"].as_str().map(str::to_owned);
                         break;
                     }
                 }
@@ -1852,6 +1882,7 @@ pub(super) mod tests {
             1,
             "the goodbye is said once: {announced:?}"
         );
+        assert_eq!(goodbye_code.as_deref(), Some("acceptor_ended"));
         assert_eq!(
             sessions.peer_admission.charged(),
             0,
@@ -2773,11 +2804,11 @@ pub(super) mod tests {
     }
 
     /// The first status the server hears for `signal_id` that is not
-    /// `connected`: its status and message.
+    /// `connected`: its status, message and code.
     async fn goodbye(
         signal_rx: &mut mpsc::Receiver<WsOutbound>,
         signal_id: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, String)> {
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(frame) = signal_rx.recv().await {
                 let value: Value = serde_json::from_str(frame.as_str()).unwrap();
@@ -2788,6 +2819,7 @@ pub(super) mod tests {
                     return Some((
                         value["status"].as_str().unwrap_or_default().to_owned(),
                         value["message"].as_str().unwrap_or_default().to_owned(),
+                        value["code"].as_str().unwrap_or_default().to_owned(),
                     ));
                 }
             }
@@ -3009,7 +3041,8 @@ pub(super) mod tests {
             said,
             Some((
                 "unavailable".to_owned(),
-                PENDING_BOUND_STAYED_FULL.to_owned()
+                PENDING_BOUND_STAYED_FULL.to_owned(),
+                "pending_full".to_owned(),
             )),
             "the server hears the retired connection is gone"
         );
@@ -3512,7 +3545,7 @@ pub(super) mod tests {
 
     /// What a test logs, as the ordinary log writes it.
     #[derive(Clone, Default)]
-    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(crate) struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for Logged {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -3526,7 +3559,7 @@ pub(super) mod tests {
     }
 
     impl Logged {
-        fn lines(&self) -> Vec<String> {
+        pub(crate) fn lines(&self) -> Vec<String> {
             String::from_utf8(self.0.lock().unwrap().clone())
                 .unwrap()
                 .lines()
@@ -3541,6 +3574,14 @@ pub(super) mod tests {
     fn capture_module_warnings(
         support: Option<&crate::support_log::SupportLog>,
     ) -> (Logged, tracing::subscriber::DefaultGuard) {
+        capture_warnings("spawnd::rtc::pair", support)
+    }
+
+    /// `capture_module_warnings` for the module `target` names.
+    pub(crate) fn capture_warnings(
+        target: &'static str,
+        support: Option<&crate::support_log::SupportLog>,
+    ) -> (Logged, tracing::subscriber::DefaultGuard) {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::Layer;
         let logged = Logged::default();
@@ -3549,8 +3590,8 @@ pub(super) mod tests {
             .with_ansi(false)
             .without_time()
             .with_writer(move || sink.clone())
-            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                *meta.level() == tracing::Level::WARN && meta.target() == "spawnd::rtc::pair"
+            .with_filter(tracing_subscriber::filter::filter_fn(move |meta| {
+                *meta.level() == tracing::Level::WARN && meta.target() == target
             }));
         let subscriber = tracing_subscriber::registry()
             .with(ordinary)
@@ -4553,6 +4594,9 @@ pub(super) mod tests {
         let status: Value = serde_json::from_str(status.as_str()).unwrap();
         assert_eq!(status["type"], "rtc.status");
         assert_eq!(status["status"], "failed");
+        assert_eq!(status["message"], Value::Null);
+        // A signal id already in use is none of the listed refusals.
+        assert_eq!(status["code"], "other");
 
         {
             let hosts = sessions.host_peers.lock().await;
@@ -4625,6 +4669,7 @@ pub(super) mod tests {
                 pc: Arc::clone(&pc),
                 binding: binding.clone(),
                 admission: sessions.peer_admission.try_acquire().unwrap(),
+                life: Default::default(),
             },
         );
 
@@ -4657,6 +4702,9 @@ pub(super) mod tests {
             value["message"],
             "superseded by a newer connection from this device"
         );
+        assert_eq!(value["code"], "superseded");
+        let outcomes = sessions.outcomes().await;
+        assert_eq!(outcomes.retired.get("superseded"), Some(&1));
         sessions.close_retired_host_peers(retired).await;
         let _ = pc.close().await;
     }
@@ -5094,8 +5142,12 @@ pub(super) mod tests {
             .expect("the offer reached the take under the lock");
         // The reaper takes the device's connection meanwhile: its slot goes
         // back to the cap, and there is no pair left for the offer to take.
+        let reason = RetireReason {
+            code: RtcCode::Disconnected,
+            message: "stayed disconnected",
+        };
         sessions
-            .retire_host_if_same(&first_id, &first_pc, Some("stayed disconnected"))
+            .retire_host_if_same(&first_id, &first_pc, Some(reason))
             .await;
         assert_eq!(sessions.peer_admission.charged(), MAX_RTC_PEERS - 1);
         gate.release.notify_one();
