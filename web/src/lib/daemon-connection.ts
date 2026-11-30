@@ -192,7 +192,7 @@ export class SharedDaemonConnection implements DaemonConnection {
   // quota spent): read back before local storage, so the term and the row of
   // take-overs still hold for this tab when they cannot be shared.
   private readonly unstored = new Map<string, string>();
-  // The row as this tab last wrote it (`readTakeovers`).
+  // The row as this tab last wrote it, kept while it leads (`readTakeovers`).
   private ownRow = { count: 0, at: 0 };
   private lockAbort: AbortController | null = null;
   private releaseLock: (() => void) | null = null;
@@ -656,6 +656,10 @@ export class SharedDaemonConnection implements DaemonConnection {
       });
     this.stopRootConnection();
     this.leader = null;
+    // A tab that loses the lead forgets its copy of the row: whichever tab
+    // leads next reads or writes the stored row itself, and may end it, and
+    // this copy would otherwise come back if this tab led again.
+    this.ownRow = { count: 0, at: 0 };
     this.releaseLock?.();
     this.releaseLock = null;
     this.lockAbort?.abort();
@@ -689,7 +693,14 @@ export class SharedDaemonConnection implements DaemonConnection {
     }
     if (root.getState() === "ready" && !this.peerReadyAt) this.peerReadyAt = Date.now();
     const row = this.readTakeovers(Date.now());
-    const cannotOpen = row.count >= CANNOT_OPEN_AFTER_REPLACEMENTS && this.answeredAt <= row.at;
+    // On a link that is ready, only once something has failed on it since it
+    // came up (a channel unanswered, given up on, or not created): one that
+    // has had no trouble is not known to be failing, and with nothing opened
+    // on it nothing is trying it either.
+    const cannotOpen =
+      row.count >= CANNOT_OPEN_AFTER_REPLACEMENTS &&
+      this.answeredAt <= row.at &&
+      (root.getState() !== "ready" || this.troubleAt >= this.readySince);
     const offerFailedAt = root.getOfferFailedAt();
     this.post({
       type: "snapshot",

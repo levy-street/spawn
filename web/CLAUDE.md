@@ -158,8 +158,10 @@ from the catalogue. Every claim about spawnd survives a diff against
   since its last action, with no suspicion since; becoming ready does not end
   it. At three
   in a row with nothing answered since the last, the snapshot carries
-  `cannotOpen` and the terminal overlay and host status show
-  `CANNOT_OPEN_MESSAGE` with Retry until a channel is answered. The owner
+  `cannotOpen` (on a ready link only after trouble since it came up) and the
+  terminal overlay and host status show `CANNOT_OPEN_MESSAGE` with Retry
+  until a channel is answered or the row is twenty minutes old. A tab that
+  loses the lead forgets its own copy of the row. The owner
   also retires a working peer before it is old (`RETIRE_*`: 4,000 channels
   created or 20 hours ready, at 30 quiet seconds; anyway at 6,000 or 24
   hours), outside the row and never while the row has a failure in it.

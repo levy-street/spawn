@@ -1587,6 +1587,55 @@ test("a tab on older page code that deletes the row whenever its link is ready c
   }
 });
 
+test("a tab that loses the lead forgets its own count: leading again after the row was ended, it starts from nothing", async () => {
+  jest.useFakeTimers();
+  const a = tab();
+  const aBus = [...Bus.instances].at(-1)!;
+  await within(() => a.getSnapshot().state === "ready", 1_000);
+  const b = tab();
+  await within(() => b.getSnapshot().state === "ready", 1_000);
+  // A makes its fifth replacement in a row: four before it, the last five
+  // minutes ago, so this one is due at once.
+  localStorage.setItem(ROW, `4:${Date.now() - 5 * 60_000}`);
+  const first = roots[0];
+  first.daemon = speaks;
+  first.cannotCreate = "ready";
+  a.createChannel(label("ctl"));
+  await advance(10, 1);
+  expect(first.rebuilds).toBe(1);
+  expect(storedRow()?.count).toBe(5);
+  // A hangs, and B, which a person is looking at, takes the lead.
+  Bus.hung.add(aBus);
+  await within(() => roots.length === 2, 30_000);
+  Bus.hung.delete(aBus);
+  const second = roots[1];
+  second.daemon = speaks;
+  await within(
+    () => a.getSnapshot().generation === second.generation && a.getSnapshot().state === "ready",
+    5_000,
+  );
+  // B's connection works for five minutes, a channel answered: B ends the row.
+  const heard = heardOn(b.createChannel(label("ctl")));
+  await within(() => heard.length === 1, 1_000);
+  await advance(ROW_ENDS_AFTER_WORKING_MS + 5_000, 500);
+  expect(storedRow()).toBeNull();
+  // B is closed. A leads again, well within twenty minutes of its own last
+  // write, and nothing of its old count comes back.
+  b.close();
+  await within(() => roots.length === 3 && a.getSnapshot().state === "ready", 5_000);
+  const third = roots[2];
+  await advance(2_500, 500);
+  expect(a.getSnapshot().cannotOpen).toBeUndefined();
+  // A new fault is the first of a new row: replaced at once.
+  third.daemon = speaks;
+  third.cannotCreate = "ready";
+  a.createChannel(label("ctl"));
+  await advance(10, 1);
+  expect(third.rebuilds).toBe(1);
+  expect(storedRow()?.count).toBe(1);
+  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(1 in a row)");
+});
+
 test("the row ends after five working minutes: not on becoming ready, and a suspicion starts them again", async () => {
   const { follower, root } = await readyPair();
   root.daemon = speaks;
@@ -1679,10 +1728,12 @@ test("three replacements in a row that did not work are told, in every tab, unti
   expect(root.rebuilds).toBe(2);
   expect(follower.getSnapshot().cannotOpen).toBeUndefined();
   expect(owner.getSnapshot().cannotOpen).toBeUndefined();
-  // The third: in the owner and in the waiting tab, from the owner's snapshot.
+  // The third: in the owner and in the waiting tab, from the owner's snapshot,
+  // while the new peer comes up and again once a terminal fails on it.
   await keepOpening(follower, 10 * 60_000, () => root.rebuilds === 3);
   await within(() => follower.getSnapshot().state === "ready", 1_000);
   expect(told).toEqual([3]);
+  await keepOpening(follower, 4_000);
   expect(follower.getSnapshot().cannotOpen).toBe(true);
   expect(owner.getSnapshot().cannotOpen).toBe(true);
   // It stays while nothing is answered, and the slow attempts carry on.
@@ -1703,8 +1754,9 @@ test("three replacements in a row that did not work are told, in every tab, unti
 test("Retry replaces a connection that reads as ready, at once, and the text stays until one works", async () => {
   const { follower, root } = await readyPair();
   localStorage.setItem(ROW, `3:${Date.now()}`);
-  // The owner announces the row as it stands at its next heartbeat.
-  await advance(2_500, 500);
+  // A terminal goes unanswered on the ready link: trouble, so the person is told.
+  follower.createChannel(label("ctl"));
+  await advance(T.unansweredMs + 2_500, 500);
   expect(follower.getSnapshot().cannotOpen).toBe(true);
   expect(follower.getSnapshot().state).toBe("ready");
   follower.retry();
@@ -1712,6 +1764,46 @@ test("Retry replaces a connection that reads as ready, at once, and the text sta
   expect(root.retryCalls).toBe(1);
   expect(storedRow()?.count).toBe(3);
   expect(follower.getSnapshot().cannotOpen).toBe(true);
+});
+
+test("on a ready link the sentence waits for trouble since it came up; on one that is not ready it shows as before", async () => {
+  const { follower, root } = await readyPair();
+  // Three replacements in a row, the last just now, nothing answered since.
+  localStorage.setItem(ROW, `3:${Date.now()}`);
+  // Ready, and nothing has failed on it: not known to be failing.
+  await advance(60_000, 500);
+  expect(follower.getSnapshot().state).toBe("ready");
+  expect(follower.getSnapshot().cannotOpen).toBeUndefined();
+  // Not ready: shown, as before.
+  root.setState("open");
+  await advance(10, 1);
+  expect(follower.getSnapshot().cannotOpen).toBe(true);
+  // Ready again: a new readiness, not known to be failing either.
+  root.setState("ready");
+  await advance(2_500, 500);
+  expect(follower.getSnapshot().cannotOpen).toBeUndefined();
+  // A terminal goes unanswered on it: trouble since it came up, so shown.
+  follower.createChannel(label("ctl"));
+  await advance(T.unansweredMs - 1_000, 500);
+  expect(follower.getSnapshot().cannotOpen).toBeUndefined();
+  await advance(3_500, 500);
+  expect(follower.getSnapshot().cannotOpen).toBe(true);
+  // So is a terminal that cannot be created, at once, after the next readiness.
+  root.setState("open");
+  root.setState("ready");
+  await advance(2_500, 500);
+  expect(follower.getSnapshot().cannotOpen).toBeUndefined();
+  root.cannotCreate = "terminals";
+  follower.createChannel(label("ctl"));
+  await advance(2_500, 500);
+  expect(follower.getSnapshot().cannotOpen).toBe(true);
+  // An answer still clears it.
+  root.cannotCreate = false;
+  root.daemon = speaks;
+  const heard = heardOn(follower.createChannel(label("ctl")));
+  await within(() => heard.length === 1, 1_000);
+  await advance(20, 1);
+  expect(follower.getSnapshot().cannotOpen).toBeUndefined();
 });
 
 test("a host with no room for another connection is its answer: no take-over, no rebuild, nothing in the row", async () => {
