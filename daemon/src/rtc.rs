@@ -5782,8 +5782,10 @@ const RTC_STATUS_CODES: [&str; 13] = [
 /// `RTC_STATUS_CODES`, one variant each, in the same order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RtcCode {
-    /// Refused on trust: no pin, no valid chain, revoked, a bad or missing
-    /// signature.
+    /// A verdict on the offering device: unsigned where signatures are
+    /// required, or signed and admitted by no pin and no chain — revoked,
+    /// unknown, or an envelope this daemon could read the sender of but not
+    /// verify (`run::unadmitted_offer_code`). Never a fault of the host's own.
     NotApproved,
     /// No room: peer slots or host-peer slots are full.
     Capacity,
@@ -5804,7 +5806,8 @@ pub(crate) enum RtcCode {
     PendingFull,
     /// The same device made a newer connection.
     Superseded,
-    /// The session this peer served, or would have, is gone.
+    /// The session backend this peer served, or would have, is gone: ended,
+    /// restarted or replaced. The session itself may well live on.
     SessionEnded,
     /// The daemon is shutting down or restarting. Nothing sends it yet: a
     /// stopping daemon says nothing about its peers.
@@ -13862,6 +13865,16 @@ mod tests {
         for (code, word) in named {
             assert_eq!(code.as_str(), word);
         }
+        // The support log admits the code field by this same list.
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("support_log_policy.json")).unwrap();
+        let admitted: Vec<&str> = policy["fields"]["rtc_code"]["values"]
+            .as_array()
+            .expect("the support log policy admits rtc_code by a list")
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(admitted, RTC_STATUS_CODES);
     }
 
     /// A status without a code reads exactly as it did before there were

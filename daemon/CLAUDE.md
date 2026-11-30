@@ -561,19 +561,38 @@ which refusal (`not_approved`, `capacity`, `bad_offer`, `session_ended`,
 `disconnected`, `ice_failed`, `acceptor_ended`, `pending_full`,
 `superseded`, `session_ended`). The status and its message are what they
 were; the code only says why — so the connect timer's "never connected" is
-`disconnected` for a peer that had connected and is between paths. `streams_failed` and `daemon_stopping` are on
-the list with nothing sending them yet: the vendored acceptor ends the same
-way for an association it stopped over failed streams as for any other, so
-such a peer says `acceptor_ended`, and a stopping daemon says nothing about
-its peers (nor does trust invalidation, which closes every peer). The server
-relays a code only from its own copy of the list (`DAEMON_RTC_STATUS_CODES`
-in `ws/host_signal.py`), and a server test reads this list to keep the two
-the same. A retirement of a peer that had connected is one WARN, `rtc peer
-retired`, with the code, how long the peer lived and, when its connect line
-named the pair, whether the path was relayed; a peer that never connected,
-or an offer refused at the door, keeps the level it had, except that a
-refusal for `capacity` is also warned of at most once a minute, with how
-many were refused since.
+`disconnected` for a peer that had connected and is between paths. Two words
+are narrower than they sound. `not_approved` is a verdict on the offering
+device and nothing else: an unsigned offer where signatures are required,
+or a signed one no pin and no chain admitted — a revoked key, a device this
+host does not know, an account it cannot anchor, no valid chain, and an
+envelope whose claimed sender reads but which does not verify, which the
+verifier does not tell apart from an envelope that is otherwise malformed,
+too large, or of an algorithm or version this daemon does not accept
+(`run::unadmitted_offer_code`). A host that cannot read its own identity
+says `other` instead, an envelope whose sender cannot be read `bad_offer`,
+and an offer that names another session `bad_offer`. `session_ended` means
+the session backend the peer served, or would have, is gone — ended,
+restarted ("session restarting") or replaced ("session replaced", "session
+backend was replaced …") — not that the session no longer exists: after a
+restart or a replacement it lives on under a new backend. `streams_failed`
+and `daemon_stopping` are on the list with nothing sending them yet: the
+vendored acceptor ends the same way for an association it stopped over
+failed streams as for any other, so such a peer says `acceptor_ended`, and
+a stopping daemon says nothing about its peers (nor does trust
+invalidation, which closes every peer). The server relays a code only from
+its own copy of the list (`DAEMON_RTC_STATUS_CODES` in `ws/host_signal.py`),
+and a server test reads this list to keep the two the same; the support
+log admits the `rtc_code` field by a third copy, which the list's own test
+reads. A retirement that sends a status, of a peer that had connected, is
+one WARN, `rtc peer retired`, with the code, how long the peer lived and,
+when its connect line named the pair, whether the path was relayed. One
+that sends no status — trust invalidation, the daemon stopping, a
+negotiation or answer signature that failed after admission, the device's
+or server's own close — logs none, and neither does a peer that never connected; an offer
+refused at the door keeps the level it had, except that a refusal for
+`capacity` is also warned of at most once a minute, with how many were
+refused since.
 No status goes out before a connection's registration is acknowledged
 (`deferred_pruned`): the server refuses frames before `register`, and one
 refused would be one never deferred. A peer outlives the control connection

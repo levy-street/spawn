@@ -91,10 +91,12 @@ authorization and durable-state requirements for their replacement.
   daemon holds the host (`ws/host.py`, `ws/browser.py`), `capacity` when a
   binding cap is reached (the per-socket and binding-identity caps in
   `ws/host.py`, the per-user and per-browser caps in `ws/browser.py`, and
-  the caps `try_register_rtc_session` in `ws/broker.py` names at
-  registration). Its other answers — `expired`, `signalling_lost`,
-  `rebound`, a stale restart or resume, signalling that could not reach the
-  daemon, a daemon connection gone — carry none.
+  the caps `try_register_rtc_session` in `ws/broker.py` names when
+  `ws/daemon.py` registers a host binding). Its other answers — `failed`
+  while WebRTC is disabled (`ws/host.py`; `disabled` in `ws/browser.py`),
+  `expired`, `signalling_lost`, `rebound`, a stale restart or resume, a
+  session id already in use, signalling that could not reach the daemon, a
+  daemon connection gone — carry none.
 - A `/ws/host` socket that ends within 30 seconds of being accepted logs one
   WARNING, at most once every ten minutes per account and host (#176): how
   long it lived, the close code the client sent, whether `rtc.config` went
