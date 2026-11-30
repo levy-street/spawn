@@ -1261,27 +1261,35 @@ class WebViewHostTransport implements StreamingHostTransport {
   }
 
   /**
-   * The host worker found a peer on which no new channel opens while its root
-   * channel answers (`worker/worker-channel-watch.js`, which owns the trigger
-   * and its backoff). Replace it on the same signalling socket: the worker
-   * closes the old binding, then offers a fresh peer. Views and tools leave
-   * `ready` with it and attach again once the new one is, as after any
-   * reconnect, and say why meanwhile.
+   * The host worker found a peer on which no new channel opens: one whose
+   * channels go unanswered while its root channel answers, or one on which
+   * the WebView cannot create a channel while it is ready (#184)
+   * (`worker/worker-channel-watch.js`, which owns the trigger and its
+   * backoff). Replace it on the same signalling socket: the worker closes the
+   * old binding, then offers a fresh peer. Views and tools leave `ready` with
+   * it and attach again once the new one is, as after any reconnect, and say
+   * why meanwhile.
    */
   #rebuildPeer(message: Extract<WorkerToNativeMessage, { type: "rebuild" }>): void {
-    // About a peer native has already replaced: the one it has now may be
-    // perfectly healthy.
+    // Sent before the worker had this native's newest `connect`: about a peer
+    // native has since replaced, and the one it has now may be perfectly
+    // healthy. The worker names the session of the newest `connect` it has,
+    // not its peer's own: one that kept a connected peer through a `connect`
+    // that did not force a rebuild still holds an older session.
     if (message.rtcSessionId !== this.#activeRtcSessionId) return;
     if (this.parent || this.#state !== "ready" || !this.#cachedConfig || !this.#workerStarted)
       return;
-    // The daemon side of #120 stays visible from here: the host and how long
-    // each step waited, nothing a terminal carries.
+    // The daemon side of #120 stays visible from here: the host and what each
+    // step found, nothing a terminal carries.
+    const why =
+      message.reason === "channel_not_created"
+        ? "a channel could not be created on it while it was ready"
+        : `one waited ${seconds(message.waitedMs)}, two probes ${seconds(message.probeMs)}, ` +
+          (message.rootAnswered === true
+            ? `while the root channel answered a ping in ${Math.round(message.rootMs)} ms`
+            : `and the root channel did not answer two pings in ${seconds(message.rootMs)}`);
     console.warn(
-      `SPAWN D: host ${this.hostId}: no new channel opens on its connection ` +
-        `(one waited ${seconds(message.waitedMs)}, two probes ${seconds(message.probeMs)}, ` +
-        (message.rootAnswered === true
-          ? `while the root channel answered a ping in ${Math.round(message.rootMs)} ms); `
-          : `and the root channel did not answer two pings in ${seconds(message.rootMs)}); `) +
+      `SPAWN D: host ${this.hostId}: no new channel opens on its connection (${why}); ` +
         `making a new connection (${message.rebuilds} in a row).`,
     );
     this.#emitError({

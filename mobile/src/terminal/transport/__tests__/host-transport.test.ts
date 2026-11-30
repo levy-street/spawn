@@ -6,11 +6,13 @@ jest.mock("@/terminal/transport/daemon-trust", () => ({
 
 import type { CarriedEndorsement } from "@/data/trust/carried-endorsements";
 import { createHostPinStore, type HostPin } from "@/data/trust/host-pins";
+import { randomBytes } from "@/lib/crypto/bootstrap";
 import type { NativeToWorkerMessage, WorkerToNativeMessage } from "@/terminal/transport/bridge";
 import { decodeBridgeBytes, encodeBridgeBytes } from "@/terminal/transport/bridge";
 import { HOST_FILE_MAX_BYTES, HOST_STREAM_CHUNK_BYTES } from "@/terminal/transport/host-ctl-codec";
 import { createHostTransport } from "@/terminal/transport/host-transport";
 import type { SignalChannelLike, WorkerEndpoint } from "@/terminal/transport/types";
+import { TERMINAL_WORKER_HTML } from "@/terminal/worker/worker-html";
 
 jest.mock("@/terminal/transport/signed-signalling", () => ({
   browserIdentityWire: jest.fn(async () => "browser-key"),
@@ -290,6 +292,238 @@ function openTransport(bridge: FakeBridge, signal: FakeSignal) {
     (error: unknown) => error,
   );
   return { transport, settled };
+}
+
+const HOST_RTC_CONFIG = {
+  type: "rtc.config",
+  enabled: true,
+  ice_servers: [],
+  scope_type: "host",
+  scope_id: HOST_ID,
+  protocol: "spawn.host.ctl",
+  protocol_version: 2,
+};
+
+function workerModule(marker: string): string {
+  const markerIndex = TERMINAL_WORKER_HTML.indexOf(marker);
+  const start = TERMINAL_WORKER_HTML.lastIndexOf("(() => {", markerIndex);
+  const end = TERMINAL_WORKER_HTML.indexOf("\n})();", markerIndex) + "\n})();".length;
+  if (markerIndex < 0 || start < 0 || end < start)
+    throw new Error(`Missing worker module: ${marker}`);
+  return TERMINAL_WORKER_HTML.slice(start, end);
+}
+
+/** A FakeBridge that also delivers what native sends to a bundled worker, a
+ *  turn later, as the WebView does. */
+class WiredBridge extends FakeBridge {
+  deliver: ((message: NativeToWorkerMessage) => void) | null = null;
+  override send(message: NativeToWorkerMessage): void {
+    super.send(message);
+    const deliver = this.deliver;
+    if (deliver) void Promise.resolve().then(() => deliver(message));
+  }
+}
+
+interface WorkerChannel {
+  label: string;
+  readyState: string;
+  bufferedAmount: number;
+  binaryType: string;
+  onopen: (() => void) | null;
+  onclose: (() => void) | null;
+  onerror: (() => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  send(value: unknown): void;
+  close(): void;
+  addEventListener(): void;
+  removeEventListener(): void;
+}
+
+/**
+ * The host worker's own transport, host protocol, channel watch and terminal
+ * pairs, from the bundle, on a fake peer, wired to native through `bridge`.
+ * The daemon answers pings on the root and says nothing on any other channel.
+ * Nothing global is replaced: the bundle's `globalThis` and
+ * `RTCPeerConnection` are handed to it.
+ */
+function bundledHostWorker(bridge: WiredBridge, signal: FakeSignal) {
+  const peers: WorkerPeer[] = [];
+  let rebuilds = 0;
+  const harness: Record<string, unknown> & {
+    state: Record<string, unknown>;
+    receiveHostCtl?: (value: unknown) => void;
+    handleTransportMessage?: (message: unknown) => Promise<void>;
+  } = {
+    state: {
+      mode: "host",
+      scopeId: HOST_ID,
+      browserKey: "browser-key",
+      hostKey: "host-key",
+      pc: null,
+      pty: null,
+      ctl: null,
+      rtcSessionId: null,
+      bindingNonce: null,
+      bindingGeneration: null,
+      offerSent: false,
+      pendingLocalCandidates: [],
+      pendingRemoteCandidates: [],
+      pendingSign: new Map(),
+      disconnectTimer: null,
+      stopped: false,
+    },
+    post: (message: Record<string, unknown>) => {
+      if (message["type"] === "rebuild") rebuilds += 1;
+      void Promise.resolve().then(() => bridge.emit({ v: 1, ...message } as WorkerToNativeMessage));
+    },
+    error: (code: string, message: string, retryable = false) =>
+      bridge.emit({ v: 1, type: "error", code, message, retryable }),
+    decodeBase64: (value: string) => new Uint8Array(Buffer.from(value, "base64")),
+    encodeBase64: (value: Uint8Array) => Buffer.from(value).toString("base64"),
+    bytesFromMessage: async (value: unknown) => new Uint8Array(value as ArrayBuffer),
+  };
+  const channel = (label: string): WorkerChannel => {
+    const created: WorkerChannel = {
+      label,
+      readyState: "connecting",
+      bufferedAmount: 0,
+      binaryType: "blob",
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      send(value: unknown) {
+        if (label !== "spawn.host.ctl") return;
+        const frame = JSON.parse(String(value)) as { request_id?: string; operation?: string };
+        if (frame.operation !== "ping") return;
+        void Promise.resolve().then(() =>
+          harness.receiveHostCtl?.(
+            JSON.stringify({
+              version: 1,
+              type: "response",
+              request_id: frame.request_id,
+              ok: true,
+              result: { pong: true },
+            }),
+          ),
+        );
+      },
+      close() {
+        created.readyState = "closed";
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    if (label !== "spawn.host.ctl")
+      void Promise.resolve().then(() => {
+        if (created.readyState !== "connecting") return;
+        created.readyState = "open";
+        created.onopen?.();
+      });
+    return created;
+  };
+  class WorkerPeer {
+    connectionState = "new";
+    remoteDescription: unknown = null;
+    readonly channels: WorkerChannel[] = [];
+    onicecandidate: ((event: { candidate: unknown }) => void) | null = null;
+    onconnectionstatechange: (() => void) | null = null;
+    constructor() {
+      peers.push(this);
+    }
+    createDataChannel(label: string) {
+      const created = channel(label);
+      this.channels.push(created);
+      return created;
+    }
+    createOffer() {
+      return Promise.resolve({ type: "offer", sdp: "v=0\r\nlocal-offer" });
+    }
+    setLocalDescription() {
+      return Promise.resolve();
+    }
+    setRemoteDescription(description: unknown) {
+      this.remoteDescription = description;
+      return Promise.resolve();
+    }
+    addIceCandidate() {
+      return Promise.resolve();
+    }
+    getStats() {
+      return Promise.resolve(new Map());
+    }
+    close() {
+      this.connectionState = "closed";
+    }
+  }
+  const sources = [
+    "const CHANNEL_OPTIONS = Object.freeze({ ordered: true })",
+    "const host = { binding: false, channel: false, hello: false }",
+    "const DAEMON_SPEAKS_FIRST = ",
+    "const MAX_RECEIVE = 2 * 1024 * 1024",
+  ].map(workerModule);
+  new Function("globalThis", "RTCPeerConnection", sources.join("\n"))(
+    { spawnWorker: harness },
+    WorkerPeer,
+  );
+  bridge.deliver = (message) => {
+    // `init` is the worker runtime's own, not part of this wiring.
+    if (message.type === "init") return;
+    void harness.handleTransportMessage?.(message).catch(() => {});
+  };
+  const hello = (peer: WorkerPeer) =>
+    peer.channels[0]?.onmessage?.({
+      data: JSON.stringify({
+        version: 1,
+        type: "hello",
+        protocol: "spawn.host.ctl",
+        capabilities: [...FULL_CAPABILITIES, "session.transport.v1"],
+        limits: {
+          frame_bytes: 16 * 1024,
+          chunk_bytes: HOST_STREAM_CHUNK_BYTES,
+          file_bytes: HOST_FILE_MAX_BYTES,
+          range_bytes: 16 * 1024 * 1024,
+          preview_bytes: 2 * 1024 * 1024,
+          preview_pixels: [128, 256, 512, 1024],
+        },
+      }),
+    });
+  return {
+    peers: () => peers,
+    rebuildsAsked: () => rebuilds,
+    hello,
+    /** The host answers the worker's newest peer, for `sessionId`; the peer
+     *  connects and its root opens, with the daemon's hello or without it. */
+    bringUp(sessionId: string, { hello: greet }: { hello: boolean }) {
+      const peer = peers.at(-1);
+      if (!peer) throw new Error("The worker made no peer.");
+      signal.emit({
+        type: "rtc.answer",
+        session_id: sessionId,
+        binding_nonce: "f".repeat(32),
+        scope_type: "host",
+        scope_id: HOST_ID,
+        protocol: "spawn.host.ctl",
+        protocol_version: 2,
+        signed_envelope: JSON.stringify({
+          sender_identity_public_key: "host-key",
+          sdp: "v=0\r\nremote-answer",
+        }),
+      });
+      peer.connectionState = "connected";
+      peer.onconnectionstatechange?.();
+      const root = peer.channels[0];
+      if (root) {
+        root.readyState = "open";
+        root.onopen?.();
+      }
+      if (greet) hello(peer);
+      return peer;
+    },
+    retire() {
+      bridge.deliver = null;
+    },
+  };
 }
 
 describe("HostTransport signalling", () => {
@@ -582,6 +816,147 @@ describe("HostTransport signalling", () => {
     } finally {
       warn.mockRestore();
       transport.close();
+    }
+  });
+
+  test("a peer on which a channel cannot be created is replaced at the worker's word, and says so truly", async () => {
+    const { transport, bridge } = await readyTransport();
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const errors: unknown[] = [];
+    transport.on("error", (error) => errors.push(error));
+    try {
+      const connects = () =>
+        bridge.sent.filter(
+          (message): message is Extract<NativeToWorkerMessage, { type: "connect" }> =>
+            message.type === "connect",
+        );
+      bridge.emit({
+        v: 1,
+        type: "rebuild",
+        reason: "channel_not_created",
+        rtcSessionId: connects()[0]?.rtcSessionId ?? "",
+        rebuilds: 1,
+      });
+      expect(connects()).toHaveLength(2);
+      expect(connects()[1]).toMatchObject({ forceRebuild: true, closePrevious: true });
+      // What a terminal and the host's card say is as true for this cause.
+      expect(errors).toEqual([
+        {
+          code: "channels_unanswered",
+          message:
+            "The connection stopped opening new terminals and tools. SPAWN D is making a new one.",
+          retryable: true,
+        },
+      ]);
+      expect(warn.mock.calls.map(([line]) => String(line))).toEqual([
+        "SPAWN D: host 00112233-4455-6677-8899-aabbccddeeff: no new channel opens on its " +
+          "connection (a channel could not be created on it while it was ready); making a new " +
+          "connection (1 in a row).",
+      ]);
+    } finally {
+      warn.mockRestore();
+      transport.close();
+    }
+  });
+
+  test("a peer the worker kept while native's session id moved on is still replaced at the worker's word", async () => {
+    // Native names a new session in every `connect`; a worker whose peer is
+    // connected keeps it and ignores one that does not force a rebuild. A
+    // rebuilt peer whose hello came after native's own deadline did just
+    // that: native, reconnecting, asked for a new session; the worker kept
+    // the connected one; its late hello made native ready on it.
+    const ids = jest.mocked(randomBytes);
+    let drawn = 0;
+    ids.mockImplementation((length: number) => {
+      const bytes = new Uint8Array(length);
+      new DataView(bytes.buffer).setUint32(0, ++drawn);
+      return bytes;
+    });
+    const bridge = new WiredBridge();
+    const signal = new FakeSignal();
+    const worker = bundledHostWorker(bridge, signal);
+    const transport = createHostTransport({
+      hostId: HOST_ID,
+      hostIdentityPublicKey: "host-key",
+      bridge,
+      openSignal: () => signal,
+      probeTrustResult: async () => ({ status: "trusted", directlyPinned: true, confirmed: true }),
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const connects = () =>
+      bridge.sent.filter(
+        (message): message is Extract<NativeToWorkerMessage, { type: "connect" }> =>
+          message.type === "connect",
+      );
+    try {
+      const opened = transport.open().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await flush();
+      signal.emit(HOST_RTC_CONFIG);
+      await flush();
+      worker.bringUp(connects()[0]?.rtcSessionId ?? "", { hello: true });
+      await flush();
+      expect(await opened).toBeNull();
+      expect(transport.state).toBe("ready");
+
+      jest.useFakeTimers();
+      // The first peer is replaced; its successor connects, but its hello
+      // waits past native's deadline.
+      bridge.emit({
+        v: 1,
+        type: "rebuild",
+        reason: "channels_unanswered",
+        rtcSessionId: connects()[0]?.rtcSessionId ?? "",
+        waitedMs: 10_000,
+        probeMs: 20_000,
+        rootAnswered: true,
+        rootMs: 1,
+        rebuilds: 1,
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      const kept = connects()[1]?.rtcSessionId ?? "";
+      const keptPeer = worker.bringUp(kept, { hello: false });
+      await jest.advanceTimersByTimeAsync(25_000);
+      expect(transport.state).toBe("reconnecting");
+      await jest.advanceTimersByTimeAsync(1_000);
+      signal.emit(HOST_RTC_CONFIG);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(connects()).toHaveLength(3);
+      expect(connects()[2]).not.toHaveProperty("forceRebuild");
+      // The worker kept its connected peer, and that peer's late hello makes
+      // native ready on it.
+      expect(worker.peers()).toHaveLength(2);
+      worker.hello(keptPeer);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("ready");
+
+      // That peer stops opening channels while its root answers.
+      bridge.send({
+        v: 1,
+        type: "pair-attach",
+        attachmentId: "00000000-0000-4000-8000-000000000001",
+        sessionId: "11111111-2222-4333-8444-555555555555",
+        viewId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(worker.rebuildsAsked()).toBe(1);
+      // Native acts on it: the old binding, as the server knows it, is closed
+      // and a fresh peer offered.
+      expect(connects()).toHaveLength(4);
+      expect(connects()[3]).toMatchObject({ forceRebuild: true, closePrevious: true });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(signal.sent).toContainEqual(
+        expect.objectContaining({ type: "rtc.close", session_id: kept }),
+      );
+      expect(worker.peers()).toHaveLength(3);
+    } finally {
+      jest.useRealTimers();
+      warn.mockRestore();
+      transport.close();
+      worker.retire();
+      ids.mockImplementation((length: number) => new Uint8Array(length));
     }
   });
 

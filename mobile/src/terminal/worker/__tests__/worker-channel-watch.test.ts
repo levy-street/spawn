@@ -83,7 +83,16 @@ interface Harness {
 
 function hostWorker() {
   const channels: Channel[] = [];
-  const peer = { daemon: silent, rootAnswers: true, pings: 0 };
+  const peer = {
+    daemon: silent,
+    rootAnswers: true,
+    pings: 0,
+    /** Why creating a channel on the peer throws, if it does: `"ready"`,
+     *  though it reads as ready, as `createDataChannel` does once it has no
+     *  stream id or label budget left to give (#184); `"leaving"`, because the
+     *  peer stops being connected as it is asked. */
+    cannotCreate: false as false | "ready" | "leaving",
+  };
   const root = new Channel("spawn.host.ctl", (_channel, value) => {
     const frame = JSON.parse(String(value)) as { request_id: string; operation: string };
     if (frame.operation !== "ping") return;
@@ -100,23 +109,26 @@ function hostWorker() {
     );
   });
   root.readyState = "open";
+  const pc = {
+    connectionState: "connected",
+    createDataChannel(label: string) {
+      if (peer.cannotCreate === "leaving") pc.connectionState = "disconnected";
+      if (peer.cannotCreate) throw new Error("RTCDataChannel creation failed");
+      const channel = new Channel(label);
+      channels.push(channel);
+      const daemon = peer.daemon;
+      // A real microtask: jest's fake timers also hold queueMicrotask.
+      void Promise.resolve().then(() => {
+        channel.open();
+        daemon(channel);
+      });
+      return channel;
+    },
+  };
   const harness: Harness = {
     state: {
       mode: "host",
-      pc: {
-        connectionState: "connected",
-        createDataChannel(label: string) {
-          const channel = new Channel(label);
-          channels.push(channel);
-          const daemon = peer.daemon;
-          // A real microtask: jest's fake timers also hold queueMicrotask.
-          void Promise.resolve().then(() => {
-            channel.open();
-            daemon(channel);
-          });
-          return channel;
-        },
-      },
+      pc,
       ctl: root,
       rtcSessionId: "rtc-1",
     },
@@ -426,4 +438,95 @@ test("a peer leaving readiness forgets what it was waiting on", async () => {
   } finally {
     worker.close();
   }
+});
+
+describe("a channel the WebView cannot create on a ready peer (#184)", () => {
+  /** How each kind of channel meets a peer that has nothing left to give one:
+   *  a terminal's attach and a host tool ask for theirs; the watch's own probe
+   *  is asked for when a terminal's control channel has gone unanswered. */
+  const causes = {
+    attach: async (worker: ReturnType<typeof hostWorker>, n: number) => {
+      worker.peer.cannotCreate = "ready";
+      worker.attach(n);
+      worker.peer.cannotCreate = false;
+    },
+    tool: async (worker: ReturnType<typeof hostWorker>, n: number) => {
+      worker.peer.cannotCreate = "ready";
+      worker.openTool(n);
+      worker.peer.cannotCreate = false;
+    },
+    probe: async (worker: ReturnType<typeof hostWorker>, n: number) => {
+      worker.attach(n);
+      worker.peer.cannotCreate = "ready";
+      await jest.advanceTimersByTimeAsync(SUSPECT);
+      worker.peer.cannotCreate = false;
+    },
+  };
+
+  test.each(Object.keys(causes) as Array<keyof typeof causes>)(
+    "%s: native is asked for a new peer at once, without a probe, and once per backoff",
+    async (kind) => {
+      const worker = hostWorker();
+      const cause = causes[kind];
+      try {
+        await cause(worker, 1);
+        expect(worker.rebuilds()).toEqual([
+          { type: "rebuild", reason: "channel_not_created", rtcSessionId: "rtc-1", rebuilds: 1 },
+        ]);
+        // No probe in between: a probe's shorter label can still fit where a
+        // terminal's no longer does, and its hello would stand the watch down.
+        expect(worker.probes()).toHaveLength(0);
+        expect(worker.peer.pings).toBe(0);
+
+        // Inside the backoff it happens again: nothing more is asked.
+        await jest.advanceTimersByTimeAsync(BASE / 2);
+        await cause(worker, 2);
+        expect(worker.rebuilds()).toHaveLength(1);
+
+        // After it, once more, on the next rung.
+        await jest.advanceTimersByTimeAsync(BASE);
+        await cause(worker, 3);
+        expect(worker.rebuilds()).toHaveLength(2);
+        expect(worker.rebuilds()[1]).toMatchObject({
+          reason: "channel_not_created",
+          rebuilds: 2,
+        });
+      } finally {
+        worker.close();
+      }
+    },
+  );
+
+  test("a tool that cannot be given a channel gets the answer it got before, then native is asked", async () => {
+    const worker = hostWorker();
+    try {
+      await causes.tool(worker, 1);
+      const posted = worker.harness.post.mock.calls.map(
+        ([message]) => message as Record<string, unknown>,
+      );
+      const answer = posted.findIndex(
+        (message) =>
+          message["type"] === "host-consumer-event" &&
+          (message["message"] as Record<string, unknown>)["code"] === "host_consumer_open",
+      );
+      const asked = posted.findIndex((message) => message["type"] === "rebuild");
+      expect(answer).toBeGreaterThanOrEqual(0);
+      expect(asked).toBeGreaterThan(answer);
+    } finally {
+      worker.close();
+    }
+  });
+
+  test("a creation refused because the peer is no longer connected is no evidence", async () => {
+    const worker = hostWorker();
+    try {
+      worker.peer.cannotCreate = "leaving";
+      worker.attach(1);
+      worker.openTool(2);
+      await jest.advanceTimersByTimeAsync(2 * (SUSPECT + 2 * PROBE + 2 * ROOT));
+      expect(worker.rebuilds()).toHaveLength(0);
+    } finally {
+      worker.close();
+    }
+  });
 });

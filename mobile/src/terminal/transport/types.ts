@@ -558,8 +558,9 @@ export const CONNECT_TIMEOUT_MESSAGE =
   "The host did not answer in time. It may be offline, or it may not have approved this device.";
 export const LOST_CONNECTION_MESSAGE =
   "SPAWN D lost the connection to this host and could not restore it.";
-/** A peer on which no new channel opened, while its host answered on the root,
- *  is being replaced (`worker/worker-channel-watch.js`). */
+/** A peer on which no new channel opens is being replaced: its channels went
+ *  unanswered while its host answered on the root, or the WebView could not
+ *  create one on it while it was ready (`worker/worker-channel-watch.js`). */
 export const CHANNELS_UNANSWERED_CODE = "channels_unanswered";
 /** What a terminal and the host's card say meanwhile. The browser says the
  *  same, in a terminal and in the host's row (web `REBUILDING_MESSAGE`,
