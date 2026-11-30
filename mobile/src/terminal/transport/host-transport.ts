@@ -328,8 +328,10 @@ class WebViewHostTransport implements StreamingHostTransport {
     if (this.parent) return;
     // Waiting for its next slow attempt the worker holds no peer to restart
     // (asked to, it would only report one closed): a new network is a reason
-    // to try now instead.
-    if (this.#tryNowIfWaiting()) return;
+    // to try now instead. A slow attempt still signalling has no peer either,
+    // and will offer one on whatever network there is now: it is left alone,
+    // where a restart request would end it and wait five minutes more.
+    if (this.#tryNowIfWaiting() || (this.#slow && this.#state === "signalling")) return;
     if (!this.#workerStarted || this.#state === "closed" || this.#state === "failed") return;
     this.#refreshConfigBefore(() => {
       if (!this.#workerStarted || this.#state === "closed" || this.#state === "failed") return;

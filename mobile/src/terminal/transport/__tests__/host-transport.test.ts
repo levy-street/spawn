@@ -643,6 +643,7 @@ async function replacingHost() {
   };
   const host = {
     bridge,
+    signal,
     worker,
     transport,
     connects,
@@ -1745,6 +1746,48 @@ describe("HostTransport waiting five minutes for its next attempt", () => {
       expect(host.transport.lastError).toEqual(CANNOT_OPEN);
     } finally {
       host.restore();
+    }
+  });
+
+  test("a network change while a five-minute attempt is still signalling is left to that attempt", async () => {
+    // The bundled worker, so that what it does with a network change is its own.
+    const host = await replacingHost();
+    const { bridge, signal, transport, connects } = host;
+    const told: TransportError[] = [];
+    transport.on("error", (error) => told.push(error));
+    try {
+      // The host ends the peer: the worker drops it, and every attempt after
+      // goes unanswered for three minutes.
+      signal.emit({
+        type: "rtc.status",
+        session_id: connects().at(-1)?.rtcSessionId,
+        scope_type: "host",
+        scope_id: HOST_ID,
+        protocol: "spawn.host.ctl",
+        protocol_version: 2,
+        status: "unavailable",
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("reconnecting");
+      await jest.advanceTimersByTimeAsync(181_000);
+      expect(transport.lastError).toEqual(CANNOT_OPEN);
+      // A five-minute attempt starts; before its offer the network changes.
+      await jest.advanceTimersByTimeAsync(SLOW_RETRY_MS);
+      expect(transport.state).toBe("signalling");
+      const offers = connects().length;
+      const before = told.length;
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      // Nothing for the worker to restart, and nothing said: the attempt goes on.
+      expect(bridge.sent.filter((message) => message.type === "network-changed")).toHaveLength(0);
+      expect(transport.state).toBe("signalling");
+      expect(told.slice(before)).toEqual([]);
+      signal.emit(HOST_RTC_CONFIG);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(connects()).toHaveLength(offers + 1);
+      expect(transport.state).toBe("connecting");
+    } finally {
+      host.retire();
     }
   });
 

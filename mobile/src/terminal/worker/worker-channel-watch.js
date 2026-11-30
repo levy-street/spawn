@@ -43,7 +43,8 @@
   // One proof at a time. Replacements for these reasons make one row for the
   // host: the first goes at once, the second waits thirty seconds after it,
   // and each further one twice the wait before, up to ten minutes (the
-  // browser's take-over row has the same numbers). A row ends only once a
+  // browser's rebuilds wait the same; its take-overs are paced by how long
+  // the link has been stuck). A row ends only once a
   // peer has worked for five minutes — a channel heard opening on it, and no
   // suspicion and no channel it could not create since — because views
   // reattaching and being answered after a rebuild say nothing about whether
