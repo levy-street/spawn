@@ -594,6 +594,7 @@ export function TerminalOverlay({
               onTitleChange={(next) => setLastKnownTitle(session.id, next)}
               onTransport={handleTransport}
               ref={surfaceRef}
+              run={`${session.host_id} ${session.started_at}`}
               sessionId={session.id}
             />
           </View>
@@ -615,6 +616,8 @@ export function TerminalOverlay({
           awaitingApproval={awaitingApproval}
           error={connectionError}
           hasEverBeenReady={hasEverBeenReady}
+          hostId={host.id}
+          hostName={host.name}
           sharedConnectionReady={transportRef.current?.daemonState === "ready"}
           sharedConnectionUnavailable={
             transportRef.current?.daemonState !== undefined &&

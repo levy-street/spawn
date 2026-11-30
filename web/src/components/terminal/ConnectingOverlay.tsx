@@ -4,7 +4,9 @@ import { LoaderCircle, Lock, LockOpen, PlugZap, ShieldAlert, Unplug } from "luci
 import { useEffect, useState } from "react";
 import { REFUSAL_DETAIL } from "@/components/terminal/ConnectionChip";
 import type { SocketState } from "@/components/terminal/useSessionSocket";
-import { REBUILDING_MESSAGE } from "@/lib/channel-watch";
+import { Button } from "@/components/ui/button";
+import { CANNOT_OPEN_MESSAGE, REBUILDING_MESSAGE } from "@/lib/channel-watch";
+import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
 import type { SignedRtcRefusalReason } from "@/lib/signed-rtc-trust";
 import { cn } from "@/lib/utils";
 
@@ -22,7 +24,9 @@ type Stage =
   | "blocked"
   | "disabled"
   | "host-offline"
+  | "no-room"
   | "dropped"
+  | "cannot-open"
   | "rebuilding"
   | "reaching"
   | "securing"
@@ -52,13 +56,17 @@ function stageFor(
   refusal: SignedRtcRefusalReason | null | undefined,
   hostOffline: boolean,
   rebuilding: boolean,
+  cannotOpen: boolean,
+  noRoom: boolean,
 ): Stage {
   if (refusal) return "blocked";
   if (socketState === "unauthorized") return "unauthorized";
   if (socketState === "disabled") return "disabled";
   if (socketState === "open") return !v3 || dcOpen ? "secured" : "securing";
   if (hostOffline) return "host-offline";
+  if (noRoom) return "no-room";
   if (socketState === "closed" || socketState === "error") return "dropped";
+  if (cannotOpen) return "cannot-open";
   if (rebuilding) return "rebuilding";
   return "reaching";
 }
@@ -115,6 +123,24 @@ function viewFor(
         body: slow
           ? "The link is still down. SPAWN D keeps retrying — nothing in the session is lost."
           : "The link dropped. SPAWN D is retrying automatically.",
+        icon: PlugZap,
+        tone: "text-warning",
+        ring: "ring-warning/40",
+        lines: ["flowing", "waiting"],
+      };
+    case "no-room":
+      return {
+        title: `Reconnecting${where}`,
+        body: HOST_FULL_MESSAGE,
+        icon: PlugZap,
+        tone: "text-warning",
+        ring: "ring-warning/40",
+        lines: ["flowing", "waiting"],
+      };
+    case "cannot-open":
+      return {
+        title: `Reconnecting${where}`,
+        body: CANNOT_OPEN_MESSAGE,
         icon: PlugZap,
         tone: "text-warning",
         ring: "ring-warning/40",
@@ -185,6 +211,9 @@ export function ConnectingOverlay({
   hostOffline = false,
   sharedConnectionReady = false,
   rebuilding = false,
+  cannotOpen = false,
+  noRoom = false,
+  onRetry,
 }: {
   socketState: SocketState;
   v3: boolean;
@@ -198,8 +227,24 @@ export function ConnectingOverlay({
   sharedConnectionReady?: boolean;
   /** The host's connection is being replaced because no channel opened on it. */
   rebuilding?: boolean;
+  /** Three replacements of the host's connection in a row have not given it
+   *  one that works (`DaemonSnapshot.cannotOpen`). */
+  cannotOpen?: boolean;
+  /** The host's last answer was that it has no room for another connection. */
+  noRoom?: boolean;
+  /** Replace the host's connection now: offered with `cannotOpen`. */
+  onRetry?: () => void;
 }) {
-  const stage = stageFor(socketState, v3, dcOpen, refusal, hostOffline, rebuilding);
+  const stage = stageFor(
+    socketState,
+    v3,
+    dcOpen,
+    refusal,
+    hostOffline,
+    rebuilding,
+    cannotOpen,
+    noRoom,
+  );
   const secured = stage === "secured";
 
   const [slow, setSlow] = useState(false);
@@ -253,11 +298,14 @@ export function ConnectingOverlay({
 
   const view = viewFor(stage, hostName, refusal, slow);
   const Icon = view.icon;
+  // A Retry is a control, so the card that offers one is not hidden from
+  // assistive technology, and takes the pointer for that button alone.
+  const retry = stage === "cannot-open" && !notRunningNotice && onRetry ? onRetry : null;
   // The status chip in the corner is this pane's live region; announcing the
   // same transitions twice is worse than not announcing them here at all.
   return (
     <div
-      aria-hidden
+      aria-hidden={retry ? undefined : true}
       data-testid="terminal-connecting"
       data-stage={stage}
       className={cn(
@@ -294,6 +342,18 @@ export function ConnectingOverlay({
             {notRunningNotice ? RESTART_HINT : view.body}
           </p>
         </div>
+        {retry && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="pointer-events-auto h-7 px-2.5 text-xs"
+            onClick={retry}
+            aria-label={hostName ? `Retry connection to ${hostName}` : "Retry connection"}
+          >
+            Retry
+          </Button>
+        )}
       </div>
     </div>
   );

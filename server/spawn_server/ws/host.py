@@ -40,6 +40,8 @@ from .host_signal import (
     MAX_HOST_RTC_SESSIONS_PER_BROWSER,
     RTC_BINDING_TOMBSTONE_TTL_SECONDS,
     RTC_CONNECTED_SESSION_TTL_SECONDS,
+    RTC_STATUS_CODE_CAPACITY,
+    RTC_STATUS_CODE_HOST_OFFLINE,
     RTC_TERMINAL_STATUSES,
     HostPresenceOwner,
     HostSignalEnvelope,
@@ -886,7 +888,13 @@ async def host_ws(
                             await get_backend().get_ephemeral(host_presence_key(host_id))
                         )
                 if daemon_owner is None:
-                    await _send_status(conn, host_id, session_id, "unavailable")
+                    await _send_status(
+                        conn,
+                        host_id,
+                        session_id,
+                        "unavailable",
+                        code=RTC_STATUS_CODE_HOST_OFFLINE,
+                    )
                     continue
                 if ice_restart:
                     async with sessions_lock:
@@ -942,11 +950,10 @@ async def host_ws(
                 now = time.monotonic()
                 async with sessions_lock:
                     _prune_sessions(sessions, retired, now, tombstones_changed)
-                    if (
-                        session_id in sessions
-                        or len(sessions) >= MAX_HOST_RTC_SESSIONS_PER_BROWSER
-                        or not _rtc_binding_capacity_available(sessions, retired)
-                    ):
+                    collision = session_id in sessions
+                    full = len(sessions) >= MAX_HOST_RTC_SESSIONS_PER_BROWSER
+                    at_capacity = full or not _rtc_binding_capacity_available(sessions, retired)
+                    if collision or at_capacity:
                         binding = None
                     else:
                         binding = BrowserRtcSession(
@@ -963,7 +970,12 @@ async def host_ws(
                         )
                         sessions[session_id] = binding
                 if binding is None:
-                    await _send_status(conn, host_id, session_id, "failed")
+                    if collision:
+                        await _send_status(conn, host_id, session_id, "failed")
+                    else:
+                        await _send_status(
+                            conn, host_id, session_id, "failed", code=RTC_STATUS_CODE_CAPACITY
+                        )
                     continue
                 if not await _binding_is_current_owner(host_id, binding):
                     await _retire_if_exact_binding(

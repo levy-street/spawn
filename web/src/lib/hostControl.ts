@@ -143,6 +143,29 @@ const CONSUMER_REFUSALS_BEFORE_ERROR = 2;
 const CONSUMER_REFUSED_RETRY_CAP_MS = 30_000;
 export const CONSUMER_REFUSED_MESSAGE =
   "Too many SPAWN D views are open on this host. Close a few windows or tabs and this one reconnects on its own.";
+/**
+ * The `code`s of an `rtc.status` this client acts on. Daemons and servers that
+ * know codes send one from a fixed list, whose whole lives in `daemon/src`
+ * and is mirrored in `server/spawn_server/ws/`; older ones send none. Any
+ * other code (`not_approved` among them), an unknown one and none are handled
+ * exactly as a status without a code always was.
+ * - `capacity`, with `failed` or `unavailable`: the host has no room for
+ *   another connection. Its answer, not a refusal of this device and not a
+ *   fault a new connection would fix: say so (`HOST_FULL_MESSAGE`) and keep
+ *   trying on the reconnect backoff, starting no take-over and no rebuild.
+ * - `host_offline`: the server's own answer when no daemon is connected,
+ *   handled as `unavailable`.
+ * - `daemon_update_required`: the host's daemon must be updated first.
+ */
+export const RTC_STATUS_CODES_ACTED_ON = [
+  "capacity",
+  "host_offline",
+  "daemon_update_required",
+] as const;
+/** What the person sees while a host answers `capacity`. The phone says the
+ *  same, word for word. */
+export const HOST_FULL_MESSAGE =
+  "This host has no room for another connection right now. SPAWN D keeps trying.";
 // A request whose acknowledgement is lost may or may not have taken effect, so
 // it must never be transparently retried. Launching an application is exactly
 // that: a lost ack could still have opened a window on someone's desktop.
@@ -516,6 +539,10 @@ export class HostControlClient {
   // `failed` or `disabled` (a host that has not approved this device answers
   // so, without a reason): it retries, but it has been told no.
   private offerFailedAt = 0;
+  // The host's last answer was that it has no room for another connection
+  // (`capacity`): said (`HOST_FULL_MESSAGE`) until it answers otherwise, a
+  // peer says hello, or the connection is started again.
+  private hostFull = false;
   // The peer `startRtc` is preparing, from its start until its offer is sent
   // or it is given up (#182). Null at every other time.
   private preparing: PreparingPeer | null = null;
@@ -536,6 +563,12 @@ export class HostControlClient {
   private openingStreams = 0;
   private consumerRefusals = 0;
   private refusalTimer: ReturnType<typeof setTimeout> | null = null;
+  // A consumer's failed or lost channels in a row, which its retry wait
+  // doubles with, and the shared connection as it was when this
+  // consumer last tried to open one: null until it tries on the connection as
+  // it now is. Only a connection it has not tried opens one without the wait.
+  private consumerFailures = 0;
+  private attemptedOn: { generation: string | null } | null = null;
   private pending = new Map<string, PendingRequest>();
   private incomingStreams = new Map<string, IncomingStream>();
   private cancelledIncomingStreams = new Map<string, CancelledIncomingStream>();
@@ -649,6 +682,8 @@ export class HostControlClient {
     if (snapshot.state !== "ready") {
       // A new peer is a new budget of consumer channels at the daemon.
       this.clearConsumerRefusal();
+      // Whatever comes back ready is a connection this consumer has not tried.
+      this.attemptedOn = null;
       this.setState(snapshot.state);
       return;
     }
@@ -657,8 +692,20 @@ export class HostControlClient {
       return;
     }
     if (this.channel?.readyState === "connecting" || this.channel?.readyState === "open") return;
-    // Refused for too many views: the backoff reopens, not every snapshot.
-    if (this.refusalTimer) return;
+    if (this.attemptedOn?.generation === snapshot.generation) {
+      // After a failed, refused or lost channel on this connection the next
+      // waits its turn: the shared connection publishes every few seconds
+      // while it is ready (its round trip is in the snapshot), and opening
+      // on each one spent the browser's channels as fast as it published.
+      if (this.reconnectTimer || this.refusalTimer) return;
+    } else if (this.attemptedOn) {
+      // A new peer announced while ready: as above, a connection not tried.
+      this.clearConsumerRefusal();
+      this.clearConsumerWait();
+    } else {
+      // Not tried yet: open one now, the wait from the beginning.
+      this.clearConsumerWait();
+    }
     try {
       this.openConsumerChannel(connection);
       // A refused consumer keeps saying why while it tries again.
@@ -675,6 +722,7 @@ export class HostControlClient {
    *  connection cannot take another. */
   private openConsumerChannel(connection: DaemonConnection): void {
     const id = crypto.randomUUID();
+    this.attemptedOn = { generation: connection.getSnapshot().generation };
     const channel = connection.createChannel(`spawn.host.ctl/${id}`);
     this.sessionId = id;
     this.channel = channel;
@@ -752,6 +800,15 @@ export class HostControlClient {
     this.refusalTimer = null;
     if (this.consumerRefusals >= CONSUMER_REFUSALS_BEFORE_ERROR) this.connectionError = null;
     this.consumerRefusals = 0;
+  }
+
+  /** A consumer's retry wait starts again from the beginning. */
+  private clearConsumerWait(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.refusalTimer) clearTimeout(this.refusalTimer);
+    this.refusalTimer = null;
+    this.consumerFailures = 0;
   }
 
   private sharedReconnectDelayMs(): number {
@@ -858,6 +915,7 @@ export class HostControlClient {
 
   connect(): void {
     this.connectionError = null;
+    this.hostFull = false;
     if (!this.stopped) return;
     this.stopped = false;
     this.signedRtcRefusal = null;
@@ -878,7 +936,7 @@ export class HostControlClient {
   }
 
   getConnectionError(): string | null {
-    return this.connectionError;
+    return this.connectionError ?? (this.hostFull ? HOST_FULL_MESSAGE : null);
   }
 
   /** When an offer was last refused (`failed` or `disabled`); 0 if never. */
@@ -929,6 +987,8 @@ export class HostControlClient {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.clearConsumerRefusal();
+    this.consumerFailures = 0;
+    this.attemptedOn = null;
     this.clearConnectDeadline();
     this.clearSignalWatchdog();
     this.clearRtcRecoveryTimers();
@@ -1739,18 +1799,7 @@ export class HostControlClient {
     }
     if (!preserveHealthyRtc) this.setState("connecting");
     this.clearConnectDeadline();
-    if (!preserveHealthyRtc) {
-      this.connectTimer = setTimeout(
-        () => {
-          if (attempt !== this.connectionAttempt || this.stopped) return;
-          this.connectTimer = null;
-          if (this.preparing)
-            this.abandonPreparing(ABANDON_REASON_FOR_TIMEOUT[this.preparing.stage]);
-          this.failRtc();
-        },
-        Math.max(1, this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS),
-      );
-    }
+    if (!preserveHealthyRtc) this.armConnectDeadline(attempt);
     let ws: WebSocket;
     try {
       ws = new WebSocket(
@@ -1758,6 +1807,8 @@ export class HostControlClient {
         HOST_SIGNAL_SUBPROTOCOL,
       );
     } catch {
+      // No socket, so no word from the host: what it said before is stale.
+      this.hostFull = false;
       this.setState("error");
       this.scheduleReconnect();
       return;
@@ -1902,7 +1953,8 @@ export class HostControlClient {
           this.pendingRemoteCandidates.push(message.candidate);
         }
       } else if (message.type === "rtc.status" && message.session_id === this.sessionId) {
-        if (message.code === "daemon_update_required") {
+        const code = RTC_STATUS_CODES_ACTED_ON.find((acted) => acted === message.code);
+        if (code === "daemon_update_required") {
           this.requireTransportUpdate("Update SPAWN D on this host to share its connection.");
           return;
         }
@@ -1910,18 +1962,33 @@ export class HostControlClient {
         if (["resumed", "rebound", "signalling_lost", "connected"].includes(message.status)) {
           if (message.status === "resumed") {
             this.clearRtcResumeTimer();
+            this.hostFull = false;
             this.connectionWorks();
           }
           return;
         }
-        if (this.resumeInFlight && message.status === "unavailable") {
+        const failure = ["failed", "disabled", "unavailable"].includes(message.status);
+        if (
+          code === "capacity" &&
+          (message.status === "failed" || message.status === "unavailable")
+        ) {
+          // No room at the host: neither a refusal of this device nor a
+          // reason to give up on a peer sooner. Say so, and retry on the
+          // reconnect backoff like any failed attempt.
+          this.hostFull = true;
+          this.failRtc(message.session_id);
+          return;
+        }
+        if (failure) this.hostFull = false;
+        // The server's own answer when no daemon is connected.
+        const status = code === "host_offline" && failure ? "unavailable" : message.status;
+        if (this.resumeInFlight && status === "unavailable") {
           this.fallBackFromResume();
           return;
         }
-        if (message.status === "failed" || message.status === "disabled")
-          this.offerFailedAt = Date.now();
-        if (["failed", "disabled", "unavailable"].includes(message.status)) {
-          if (this.iceRestartInFlight && message.status === "unavailable") {
+        if (status === "failed" || status === "disabled") this.offerFailedAt = Date.now();
+        if (failure) {
+          if (this.iceRestartInFlight && status === "unavailable") {
             this.fallBackToFreshRtc(this.sessionId);
           } else {
             this.failRtc(message.session_id);
@@ -1931,10 +1998,14 @@ export class HostControlClient {
     };
     ws.onerror = () => {
       if (!this.isCurrentWebSocket(ws, attempt)) return;
+      // The signalling socket failed: "no room" was the host's word on it,
+      // and says nothing about this outage. It returns if the host says so again.
+      this.hostFull = false;
       this.setState("error");
     };
     ws.onclose = (event) => {
       if (!this.isCurrentWebSocket(ws, attempt)) return;
+      this.hostFull = false;
       this.detachWebSocket(ws);
       this.ws = null;
       this.clearSignalWatchdog();
@@ -1995,6 +2066,11 @@ export class HostControlClient {
     if (!this.isCurrentWebSocket(ws, attempt)) return;
     this.cleanupRtc(true);
     if (!this.isCurrentWebSocket(ws, attempt) || ws.readyState !== WebSocket.OPEN) return;
+    // A peer started on a socket that is already open (a rebuild, an ICE
+    // restart or a resume that gave up) gets the deadline a socket's first
+    // peer has; one that starts while that deadline runs keeps what is left.
+    // Without it an offer never answered waited for ever.
+    if (!this.connectTimer) this.armConnectDeadline(attempt);
     const sessionId = crypto.randomUUID();
     const preparing: PreparingPeer = { stage: "starting" };
     this.preparing = preparing;
@@ -2072,7 +2148,12 @@ export class HostControlClient {
     pc.onconnectionstatechange = () => {
       if (this.sessionId !== sessionId || this.pc !== pc) return;
       if (pc.connectionState === "connected") {
-        this.connectionWorks();
+        // Connected alone shows nothing works: a peer can connect while its
+        // daemon never says hello, and its deadline then redialled about
+        // every fifteen seconds for ever. A peer whose daemon has already
+        // said hello and that connects again (an ICE restart, which brings
+        // no new hello) has shown it.
+        if (this.helloReceived) this.connectionWorks();
         if (
           this.options.deviceConnection &&
           this.capabilities.size &&
@@ -2465,6 +2546,7 @@ export class HostControlClient {
     }
     if (message.type === "hello" && message.protocol === HOST_CONTROL_PROTOCOL) {
       this.helloReceived = true;
+      this.hostFull = false;
       this.clearConnectDeadline();
       this.connectionWorks();
       // Parsed before `ready` so no subscriber can observe a ready client with
@@ -2478,6 +2560,7 @@ export class HostControlClient {
       }
       if (this.options.sharedConnection) {
         this.clearConsumerRefusal();
+        this.consumerFailures = 0;
         this.connectionError = null;
         this.rotating = false;
         this.flushHeld();
@@ -2921,11 +3004,22 @@ export class HostControlClient {
 
   private scheduleReconnect(): void {
     if (this.options.sharedConnection) {
-      if (!this.stopped && !this.reconnectTimer)
-        this.reconnectTimer = setTimeout(() => {
-          this.reconnectTimer = null;
-          this.syncShared();
-        }, this.sharedReconnectDelayMs());
+      // A consumer's next channel after a failed or lost one, or one refused
+      // once: from half a second, doubling with each in a row to 30 s, and
+      // starting again after a hello (a channel refused twice waits on its own
+      // timer, from 2 s). Only this wait, or a connection not tried yet,
+      // opens it (`syncShared`).
+      if (this.stopped || this.reconnectTimer) return;
+      const delay = backoffDelay(
+        this.consumerFailures,
+        { base: this.sharedReconnectDelayMs(), cap: CONSUMER_REFUSED_RETRY_CAP_MS },
+        this.options.reconnectRandom,
+      );
+      this.consumerFailures = Math.min(this.consumerFailures + 1, 30);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.syncShared();
+      }, delay);
       return;
     }
     if (
@@ -2976,6 +3070,24 @@ export class HostControlClient {
     this.scheduleReconnect();
   }
 
+  /**
+   * Give up the attempt on socket `attempt` if nothing has said hello within
+   * the connect timeout: a peer whose offer never went out says why, and the
+   * attempt fails onto the reconnect backoff.
+   */
+  private armConnectDeadline(attempt: number): void {
+    this.clearConnectDeadline();
+    this.connectTimer = setTimeout(
+      () => {
+        if (attempt !== this.connectionAttempt || this.stopped) return;
+        this.connectTimer = null;
+        if (this.preparing) this.abandonPreparing(ABANDON_REASON_FOR_TIMEOUT[this.preparing.stage]);
+        this.failRtc();
+      },
+      Math.max(1, this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS),
+    );
+  }
+
   private clearConnectDeadline(): void {
     if (this.connectTimer) clearTimeout(this.connectTimer);
     this.connectTimer = null;
@@ -3019,9 +3131,10 @@ export class HostControlClient {
 
   /**
    * Evidence that the connection works: the daemon's hello, a resume the
-   * server confirmed, or the peer reaching connected. Only this restarts the
-   * reconnect backoff. A deliberate restart (Retry, a pin change, a wake) may
-   * still try at once, but leaves the schedule where it was.
+   * server confirmed, or a peer that has said hello connecting again. A peer
+   * merely reaching connected is not. Only this restarts the reconnect
+   * backoff. A deliberate restart (Retry, a pin change, a wake) may still try
+   * at once, but leaves the schedule where it was.
    */
   private connectionWorks(): void {
     this.reconnectAttempt = 0;

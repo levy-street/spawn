@@ -98,6 +98,26 @@ The daemon control frames implemented in `daemon/src/proto.rs` are:
 | daemon → server | `register` (`existing_sessions`, optional `spec`, `supports_support_log:true`), `host.heartbeat` (optional `cpu_bucket`/`mem_bucket`), `host.pong`, `session.started`, `session.exit`, `session.activity`, `session.input_activity`, `session.foreground`, `host.agents.check_result`, `host.agents.install_result`, `rtc.answer`, `rtc.candidate`, `rtc.status`, `error` |
 | server → daemon | `registered` (ordinary trust data), `host.support_log_consent`, `support_log.collect`, `host.browser_pins`, `host.heartbeat`, `host.ping`, `host.agents.check`, `host.agents.install`, `session.create`, `session.restart`, `session.kill`, `rtc.offer`, `rtc.candidate`, `rtc.close` |
 
+Every `rtc.status` the daemon sends with `failed` or `unavailable` carries a
+`code`, one word from a fixed list (`RTC_STATUS_CODES` in `daemon/src/rtc.rs`:
+`not_approved`, `capacity`, `never_connected`, `disconnected`, `ice_failed`,
+`acceptor_ended`, `streams_failed`, `pending_full`, `superseded`,
+`session_ended`, `daemon_stopping`, `bad_offer`, `other`), and no other status
+does. The status and its `message` keep their meaning; the code says why.
+`not_approved` is a verdict on the offering device (unsigned where signatures
+are required, or admitted by no pin and no chain), never a fault of the host's
+own, which is `other`. A daemon cannot tell a signed envelope it does not
+understand from one that fails verification, so a client must not treat
+`not_approved` as final for an envelope format or protocol version the daemon
+has not advertised support for; gate such versions on a capability first, as
+`supports_device_connections` gates protocol 2. `session_ended` means the session backend the peer
+served, or would have, is gone — ended, restarted or replaced — not that the
+session no longer exists. The server relays a code to the device only when it
+is on its own copy of the list (`DAEMON_RTC_STATUS_CODES` in
+`ws/host_signal.py`), and its own answers to an offer carry `host_offline`
+(no daemon holds the host) or `capacity` (a binding cap reached). A peer that
+does not know the field ignores it.
+
 With storage ready, the pump alone sends support frames to hosts declaring
 `supports_support_log: true`. After ordinary `registered`, it sends the
 account's current signed statement or null in `host.support_log_consent`,

@@ -47,6 +47,17 @@ type ConnectionInfoListener = (info: ConnectionInfo) => void;
 type PairEvent = Extract<WorkerToNativeMessage, { type: "pair-command" | "pair-event" }>;
 const MAX_PENDING_VIEW_EVENTS = 512;
 const MAX_PENDING_VIEW_EVENT_BYTES = 2 * 1024 * 1024;
+// After a failed attachment the next waits its turn, as in the browser: from
+// half a second, doubling up to ten seconds. While the host's last answer for
+// this run is that it does not run the session, the wait doubles up to five
+// minutes instead. Every attempt opens two channels on the host's connection;
+// a terminal left on a session its host lost, or on a daemon that closes
+// without saying why, opened them twice a second for as long as it stayed
+// open (#184). Not never: the host can run the session again, and nothing
+// else tells this view so.
+const ATTACH_RETRY_FIRST_MS = 500;
+const ATTACH_RETRY_CAP_MS = 10_000;
+const ATTACH_RETRY_NOT_RUNNING_CAP_MS = 5 * 60_000;
 function isNotRunningFrame(data: unknown): boolean {
   if (typeof data !== "string" || data.length > 16 * 1024) return false;
   try {
@@ -87,6 +98,13 @@ class WebViewSessionTransport implements SessionTransport {
   #inputSequence = 0;
   #subscriptions: Array<() => void> = [];
   #retry: ReturnType<typeof setTimeout> | null = null;
+  // Failed attachments since this view last opened or was ready, its
+  // connection last came up, or the session started a new run.
+  #retryAttempts = 0;
+  // The run the current attachment was made for, and the run the host last
+  // said it does not run.
+  #attemptRun = "";
+  #notRunningRun: string | null = null;
   #deadline: ReturnType<typeof setTimeout> | null = null;
   #opening: Promise<void> | null = null;
   #resolveOpen: (() => void) | null = null;
@@ -122,6 +140,8 @@ class WebViewSessionTransport implements SessionTransport {
   prepare(): void {
     if (this.#lease) return;
     if (!this.options.hostId) throw new Error("Terminal attachment requires its host ID.");
+    this.#retryAttempts = 0;
+    this.#notRunningRun = null;
     this.#lease = retainHostTransport(
       { hostId: this.options.hostId, hostIdentityPublicKey: this.options.hostIdentityPublicKey },
       false,
@@ -140,6 +160,7 @@ class WebViewSessionTransport implements SessionTransport {
             isNotRunningFrame(message.data)
           ) {
             this.#attemptRefused = true;
+            this.#notRunningRun = this.#attemptRun;
             this.#reportAttachResult?.(true);
           }
           if (!this.#workerStarted) {
@@ -177,6 +198,16 @@ class WebViewSessionTransport implements SessionTransport {
   }
   networkChanged(): void {
     // The app-owned daemon surface handles network changes once for every view.
+  }
+  runChanged(run: string): void {
+    // A new run of the session: what the host said was about the last one.
+    if (this.#notRunningRun === null || this.#notRunningRun === run) return;
+    this.#notRunningRun = null;
+    this.#retryAttempts = 0;
+    if (!this.#retry) return;
+    clearTimeout(this.#retry);
+    this.#retry = null;
+    this.#syncConnection();
   }
   async open(): Promise<void> {
     if (this.#state === "ready") return;
@@ -349,6 +380,9 @@ class WebViewSessionTransport implements SessionTransport {
     if (this.#lease.shared.transport.state !== "ready") {
       this.options.attachResultListener?.()?.(false);
       this.#detach();
+      // What comes back ready is a connection this view has not tried yet.
+      this.#retryAttempts = 0;
+      this.#notRunningRun = null;
       if (this.#lease.shared.transport.state === "failed") {
         const error = this.#lease.shared.transport.lastError ?? this.#lastError;
         if (error) {
@@ -370,6 +404,7 @@ class WebViewSessionTransport implements SessionTransport {
     const attachment = { attachmentId: newUuid(), sessionId: this.sessionId, viewId: this.#viewId };
     this.#attachmentId = attachment.attachmentId;
     this.#attemptRefused = false;
+    this.#attemptRun = this.options.run?.() ?? "";
     this.#reportAttachResult = this.options.attachResultListener?.();
     this.#setState("connecting");
     try {
@@ -442,13 +477,20 @@ class WebViewSessionTransport implements SessionTransport {
     }
   }
   #retryAttachment(): void {
+    // Any other end of an attachment is the host's last answer.
+    if (!this.#attemptRefused) this.#notRunningRun = null;
     this.#detach();
     if (!this.#lease) return;
     this.#setState("reconnecting");
+    const cap =
+      this.#notRunningRun === (this.options.run?.() ?? "")
+        ? ATTACH_RETRY_NOT_RUNNING_CAP_MS
+        : ATTACH_RETRY_CAP_MS;
+    const delay = Math.min(cap, ATTACH_RETRY_FIRST_MS * 2 ** this.#retryAttempts++);
     this.#retry = setTimeout(() => {
       this.#retry = null;
       this.#syncConnection();
-    }, 500);
+    }, delay);
   }
   #handleWorkerMessage(message: WorkerToNativeMessage): void {
     if (!this.#workerStarted || activeDeviceIdentityAccount() !== this.#accountId) return;
@@ -479,6 +521,8 @@ class WebViewSessionTransport implements SessionTransport {
         ) {
           clearTimeout(this.#deadline ?? undefined);
           this.#deadline = null;
+          this.#retryAttempts = 0;
+          this.#notRunningRun = null;
           this.#reportAttachResult?.(false);
           this.#setState("ready");
           this.#resolveOpen?.();

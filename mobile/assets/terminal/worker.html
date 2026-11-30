@@ -303,6 +303,8 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
     pty: null,
     ctl: null,
     rtcSessionId: null,
+    /** Host mode: the session of native's latest `connect`, kept or not. */
+    connectRtcSessionId: null,
     bindingNonce: null,
     bindingGeneration: null,
     /** Host mode has no binding generation; the sent offer arms its candidates. */
@@ -2422,7 +2424,23 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
       });
       return;
     }
-    const dc = api.state.pc.createDataChannel(`spawn.host.ctl/${id}`, { ordered: true });
+    let dc;
+    try {
+      dc = api.state.pc.createDataChannel(`spawn.host.ctl/${id}`, { ordered: true });
+    } catch {
+      post(id, {
+        type: "error",
+        code: "host_consumer_open",
+        message: "Host tool channel could not open.",
+        retryable: false,
+      });
+      // Ready, yet the WebView would not create the channel (#184): the
+      // watch replaces the peer, within its limits, once the tool has its
+      // answer. Only this call says that; anything else that throws in here
+      // is the tool's own failure, not the peer's.
+      api.channelWatch?.creationFailed();
+      return;
+    }
     const entry = {
       dc,
       queue: [],
@@ -2493,7 +2511,7 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
     api.channelWatch?.opened(dc.label);
     dc.onmessage = ({ data }) => {
       if (consumers.get(id) !== entry) return;
-      api.channelWatch?.answered(dc.label);
+      api.channelWatch?.answered(dc.label, true);
       protocol.receiveHostCtl(data);
     };
     dc.onclose = dc.onerror = () => {
@@ -2584,20 +2602,37 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
   // answers a probe inside those windows; one briefly unreachable loses ICE
   // consent and leaves `connected`, which resets the watch.
   //
+  // A channel the WebView cannot create on a ready peer (#184) is proof by
+  // itself, with no probe: `createDataChannel` threw, for a terminal's attach,
+  // a host tool or a probe of the watch's own, which on a connected peer means
+  // it has nothing left to give a new channel (a free stream id, or room for
+  // the labels of the channels it still holds). A probe's label is shorter than
+  // a terminal's, so it can still fit where a terminal's no longer does, and its
+  // hello would stand the watch down while every terminal kept failing. The
+  // asker gets the answer it always got first. A creation refused because the
+  // peer is not connected says nothing.
+  //
   // A refusal is an answer: the daemon closes a channel it refuses at once.
-  // One proof at a time. Rebuilds for this reason are at least thirty seconds
-  // apart and each one in a run doubles that, up to five minutes; a run ends
-  // only when the peer has gone five minutes without a suspicion, since views
+  // One proof at a time. Replacements for these reasons make one row for the
+  // host: the first goes at once, the second waits thirty seconds after it,
+  // and each further one twice the wait before, up to ten minutes (the
+  // browser's rebuilds wait the same; its take-overs are paced by how long
+  // the link has been stuck). A row ends only once a
+  // peer has worked for five minutes — a channel heard opening on it, and no
+  // suspicion and no channel it could not create since — because views
   // reattaching and being answered after a rebuild say nothing about whether
-  // the fault comes back.
+  // the fault comes back, and a host that is merely out of reach has not
+  // worked at all. The row belongs to this document, so it outlasts every
+  // peer and signalling socket; each request tells native how many
+  // replacements the row holds.
   const api = globalThis.spawnWorker;
   const state = api.state;
   const UNANSWERED_MS = 10_000;
   const PROBE_MS = 10_000;
   const ROOT_SILENCE_MS = 20_000;
   const REBUILD_BACKOFF_MS = 30_000;
-  const REBUILD_BACKOFF_CAP_MS = 300_000;
-  const RUN_QUIET_MS = 300_000;
+  const REBUILD_BACKOFF_CAP_MS = 600_000;
+  const ROW_WORKING_MS = 300_000;
   const DAEMON_SPEAKS_FIRST = /^spawn\.(?:ctl|host\.ctl)\//;
   // Monotonic: a clock jump or a sleeping phone must not move a decision.
   const now = () => performance.now();
@@ -2606,7 +2641,13 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
   let proof = null;
   let rebuilds = 0;
   let notBefore = Number.NEGATIVE_INFINITY;
-  let troubleAt = Number.NEGATIVE_INFINITY;
+  // Since when the current peer has worked: null until a channel is heard
+  // opening on it, and again after any trouble or once the peer is gone.
+  let workingSince = null;
+  // Whether native has heard that the current peer works. Once per peer: a
+  // person told SPAWN D cannot open terminals on the host is told otherwise
+  // the moment one opens.
+  let told = false;
 
   function peerReady() {
     return (
@@ -2622,6 +2663,28 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
     clearTimeout(entry.timer);
     pending.delete(label);
     return entry;
+  }
+
+  /** The daemon spoke first on a channel of the ready peer: it works. */
+  function worked() {
+    if (!peerReady()) return;
+    workingSince ??= now();
+    if (told) return;
+    told = true;
+    api.post({
+      type: "connection-works",
+      rtcSessionId: state.connectRtcSessionId ?? state.rtcSessionId,
+    });
+  }
+
+  /** Trouble, or the peer gone: whatever stretch of working it had is over,
+   * and if it lasted five minutes the row ended with it. */
+  function stopWorking(at) {
+    if (workingSince !== null && at - workingSince >= ROW_WORKING_MS) {
+      rebuilds = 0;
+      notBefore = Number.NEGATIVE_INFINITY;
+    }
+    workingSince = null;
   }
 
   function endProof(current) {
@@ -2645,15 +2708,19 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
         ordered: true,
       });
     } catch {
+      // A ready peer that cannot create a channel opens nothing new: proof,
+      // not a peer the watch could not test.
+      if (peerReady()) replace(current, { reason: "channel_not_created" });
       return false;
     }
     current.probes.push(channel);
-    channel.onmessage =
-      channel.onclose =
-      channel.onerror =
-        () => {
-          if (proof === current) endProof(current);
-        };
+    channel.onclose = channel.onerror = () => {
+      if (proof === current) endProof(current);
+    };
+    channel.onmessage = () => {
+      worked();
+      if (proof === current) endProof(current);
+    };
     return true;
   }
 
@@ -2710,23 +2777,31 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
     if (proof !== current || !current.probesSilent) return;
     const rootAnswered = current.rootAnsweredMs !== null;
     if (!rootAnswered && current.rootSilentPings < 2) return;
-    const at = now();
-    const probeMs = at - current.since;
-    endProof(current);
-    if (at < notBefore || !peerReady()) return;
-    rebuilds += 1;
-    troubleAt = at;
-    notBefore = at + Math.min(REBUILD_BACKOFF_CAP_MS, REBUILD_BACKOFF_MS * 2 ** (rebuilds - 1));
-    // Native replaces this peer, and only this one, and says why; nothing a
-    // terminal carries is in it.
-    api.post({
-      type: "rebuild",
+    replace(current, {
       reason: "channels_unanswered",
-      rtcSessionId: state.rtcSessionId,
       waitedMs: current.waitedMs,
-      probeMs,
+      probeMs: now() - current.since,
       rootAnswered,
       rootMs: rootAnswered ? current.rootAnsweredMs : current.rootSilentMs,
+    });
+  }
+
+  /** End any proof and ask native for a new peer, no sooner than the row allows. */
+  function replace(current, why) {
+    const at = now();
+    if (current) endProof(current);
+    if (at < notBefore || !peerReady()) return;
+    rebuilds += 1;
+    notBefore = at + Math.min(REBUILD_BACKOFF_CAP_MS, REBUILD_BACKOFF_MS * 2 ** (rebuilds - 1));
+    // Native replaces this peer, and only this one, and says why; nothing a
+    // terminal carries is in it. It acts only while the session it last asked
+    // this worker for is still its newest: a worker that kept a connected peer
+    // through a `connect` that did not force a rebuild still holds the older
+    // session, which native has stopped naming.
+    api.post({
+      type: "rebuild",
+      ...why,
+      rtcSessionId: state.connectRtcSessionId ?? state.rtcSessionId,
       rebuilds,
     });
   }
@@ -2747,8 +2822,7 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
 
   function suspect(waitedMs) {
     const at = now();
-    if (rebuilds > 0 && at - troubleAt >= RUN_QUIET_MS) rebuilds = 0;
-    troubleAt = at;
+    stopWorking(at);
     if (proof || at < notBefore || !peerReady()) return;
     const current = {
       probes: [],
@@ -2780,17 +2854,30 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
       }, UNANSWERED_MS);
       pending.set(label, { since, timer });
     },
-    /** The daemon spoke on the channel, or closed it: either way it answered. */
-    answered(label) {
-      if (take(label) && proof) endProof(proof);
+    /** The daemon spoke on the channel (`spoke`), or closed it: either way it
+     * answered, and only speaking shows the peer working. */
+    answered(label, spoke = false) {
+      if (!take(label)) return;
+      if (spoke) worked();
+      if (proof) endProof(proof);
     },
     /** The channel went for a reason that says nothing about the daemon. */
     forget(label) {
       take(label);
     },
-    /** The peer left `connected` or was torn down. The run of rebuilds and
-     * its backoff carry over to the next peer. */
+    /** The worker could not create a channel on the peer, once its asker has
+     * been answered: proof by itself while the peer is ready. */
+    creationFailed() {
+      if (!peerReady()) return;
+      stopWorking(now());
+      replace(proof, { reason: "channel_not_created" });
+    },
+    /** The peer left `connected` or was torn down. The row of rebuilds and
+     * its backoff carry over to the next peer, unless this one had worked
+     * for five minutes. */
     reset() {
+      stopWorking(now());
+      told = false;
       for (const entry of pending.values()) clearTimeout(entry.timer);
       pending.clear();
       for (const settle of [...pings.values()]) settle(new Error("The peer was replaced."));
@@ -2927,7 +3014,7 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
         dc.onmessage = ({ data }) => {
           if (!item.heard) {
             item.heard = true;
-            api.channelWatch?.answered(dc.label);
+            api.channelWatch?.answered(dc.label, true);
           }
           const pendingBytes =
             typeof data === "string" ? sizeOf(data) : (data.byteLength ?? data.size);
@@ -2974,6 +3061,11 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
       }
     } catch {
       detach(id);
+      // Connected, yet the WebView would not create the channel (#184): this
+      // peer cannot open what it is asked for, and the daemon never hears of
+      // it. The watch replaces the peer, within its limits, once the view has
+      // its answer.
+      api.channelWatch?.creationFailed();
     }
   }
 
@@ -3342,6 +3434,11 @@ html,body,#terminal{position:fixed;inset:0;width:100%;height:100%;margin:0;paddi
 
   async function startPeer(message) {
     if (state.mode !== "host") throw new Error("Terminal views attach to the daemon connection.");
+    // The session native asked for last, kept or not: a connected peer stays
+    // through a `connect` that does not force a rebuild, under its own older
+    // session, and native compares what this worker asks of it with this one
+    // (worker-channel-watch.js).
+    state.connectRtcSessionId = message.rtcSessionId;
     if (state.pc?.connectionState === "connected" && message.forceRebuild !== true) return;
     if (state.pc && state.rtcSessionId === message.rtcSessionId) return;
     // A peer replaced because no channel opened on it tells the server and

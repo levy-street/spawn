@@ -973,12 +973,133 @@ async def test_session_binding_user_cap_returns_failed_status(client, monkeypatc
             frame.get("session_id") == "over-user-cap"
             and frame.get("status") == "failed"
             and frame.get("message") == "RTC session limit reached."
+            and frame.get("code") == "capacity"
             for frame in _messages_of_type(ws, "rtc.status")
         )
     )
     ws.queue_disconnect()
     await asyncio.wait_for(task, timeout=1)
     await broker.unregister_daemon(daemon)
+
+
+async def test_a_refused_registration_is_answered_without_a_code(client, monkeypatch):
+    """The answer to a registration the broker refuses says the session id is
+    in use, so it carries no code: not for an id another binding holds, and
+    not for a cap that filled between the check that answers `capacity` and
+    the registration."""
+    from spawn_server.ws import host_signal
+
+    monkeypatch.setenv("SPAWN_WEBRTC_ENABLED", "1")
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    user_id, token = await _signup(client, "ws-browser-registration-refused@example.com")
+    host_id, pty_id = await _create_host_and_session(user_id)
+    daemon_ws = FakeDaemonWebSocket()
+    daemon = DaemonConn(host_id=host_id, user_id=user_id, websocket=daemon_ws)  # type: ignore[arg-type]
+    broker = get_broker()
+    await broker.register_daemon(daemon)
+    await _accept_daemon(daemon)
+    await broker.attach_session_to_daemon(pty_id, daemon)
+    holder = BrowserConn(user_id, pty_id, FakeBrowserWebSocket())  # type: ignore[arg-type]
+    assert await broker.register_rtc_session(
+        "taken",
+        holder,
+        daemon=daemon,
+        scope_type="session",
+        scope_id=pty_id,
+        protocol="spawn.pty",
+        protocol_version=2,
+        binding_nonce="1" * 32,
+    )
+
+    ws = FakeBrowserWebSocket(authorization=f"Bearer {token}")
+    task = asyncio.create_task(
+        browser_ws(ws, pty_session_id=pty_id, token=None)  # type: ignore[arg-type]
+    )
+
+    async def refused(session_id: str, nonce: str) -> dict[str, Any]:
+        ws.queue_text(
+            _session_rtc_frame(
+                pty_id,
+                type="rtc.offer",
+                session_id=session_id,
+                binding_nonce=nonce,
+                sdp="v=0\r\n",
+            )
+        )
+        await _wait_until(
+            lambda: any(
+                frame.get("session_id") == session_id and frame.get("status") == "failed"
+                for frame in _messages_of_type(ws, "rtc.status")
+            )
+        )
+        return next(
+            frame
+            for frame in _messages_of_type(ws, "rtc.status")
+            if frame.get("session_id") == session_id and frame.get("status") == "failed"
+        )
+
+    in_use = await refused("taken", "2" * 32)
+    assert in_use["message"] == "RTC session id is already in use."
+    assert "code" not in in_use
+
+    # The per-user cap fills after the check saw room.
+    async def room_seen(**_: object) -> bool:
+        return True
+
+    monkeypatch.setattr(broker, "session_rtc_capacity_available", room_seen)
+    monkeypatch.setattr(host_signal, "MAX_SESSION_RTC_SESSIONS_PER_USER", 1)
+    raced = await refused("filled-meanwhile", "3" * 32)
+    assert raced["message"] == "RTC session id is already in use."
+    assert "code" not in raced
+
+    ws.queue_disconnect()
+    await asyncio.wait_for(task, timeout=1)
+    await broker.unregister_daemon(daemon)
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+
+
+async def test_session_offer_with_no_daemon_connected_is_answered_host_offline(client, monkeypatch):
+    """No daemon holds the session's host: the server answers the offer
+    itself, with `unavailable` and the message as before, and `host_offline`."""
+    monkeypatch.setenv("SPAWN_WEBRTC_ENABLED", "1")
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    user_id, token = await _signup(client, "ws-browser-offline@example.com")
+    _host_id, pty_id = await _create_host_and_session(user_id)
+    ws = FakeBrowserWebSocket(authorization=f"Bearer {token}")
+    task = asyncio.create_task(
+        browser_ws(ws, pty_session_id=pty_id, token=None)  # type: ignore[arg-type]
+    )
+    ws.queue_text(
+        _session_rtc_frame(
+            pty_id,
+            type="rtc.offer",
+            session_id="nobody-home",
+            binding_nonce="e" * 32,
+            sdp="v=0\r\n",
+        )
+    )
+    await _wait_until(
+        lambda: any(
+            frame.get("session_id") == "nobody-home"
+            for frame in _messages_of_type(ws, "rtc.status")
+        )
+    )
+    status = next(
+        frame
+        for frame in _messages_of_type(ws, "rtc.status")
+        if frame.get("session_id") == "nobody-home"
+    )
+    assert status == {
+        "type": "rtc.status",
+        "session_id": "nobody-home",
+        "status": "unavailable",
+        "message": "No daemon is connected.",
+        "code": "host_offline",
+        "binding_nonce": "e" * 32,
+    }
+    ws.queue_disconnect()
+    await asyncio.wait_for(task, timeout=1)
+    get_settings.cache_clear()  # type: ignore[attr-defined]
 
 
 async def test_session_signed_offer_and_answer_are_opaque_symmetric_and_no_downgrade(

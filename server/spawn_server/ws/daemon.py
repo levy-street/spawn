@@ -39,7 +39,7 @@ from .alerts import (
     is_shell_command,
     session_died_payload,
 )
-from .broker import DaemonConn, RtcSessionBinding, get_broker
+from .broker import RTC_BINDING_REFUSED_CAPACITY, DaemonConn, RtcSessionBinding, get_broker
 from .close_codes import (
     WS_CLOSE_CONSISTENCY,
     WS_CLOSE_CONTENT_FORBIDDEN,
@@ -49,11 +49,13 @@ from .close_codes import (
     WS_CLOSE_SUPERSEDED,
 )
 from .host_signal import (
+    DAEMON_RTC_STATUS_CODES,
     HOST_CONTROL_PROTOCOL,
     HOST_DAEMON_PRESENCE_TTL_SECONDS,
     HOST_RTC_SESSION_TTL_SECONDS,
     HOST_RTC_STATUS_ALLOWLIST,
     RTC_BINDING_ORPHAN_GRACE_SECONDS,
+    RTC_STATUS_CODE_CAPACITY,
     RTC_TERMINAL_STATUSES,
     HostOwnerRevocation,
     HostPresenceOwner,
@@ -1747,7 +1749,7 @@ async def _process_host_rtc_signal(
                 return True
             await _bounded_send_text(conn, signal)
             return True
-        registered = await broker.register_rtc_session(
+        refusal = await broker.try_register_rtc_session(
             session_id,
             remote_browser,
             daemon=conn,
@@ -1759,21 +1761,21 @@ async def _process_host_rtc_signal(
             signed_signal=signed_signal,
             ttl_seconds=HOST_RTC_SESSION_TTL_SECONDS,
         )
-        if not registered:
+        if refusal is not None:
+            refused: dict[str, object] = {
+                "type": "rtc.status",
+                "session_id": session_id,
+                "scope_type": "host",
+                "scope_id": conn.host_id,
+                "protocol": HOST_CONTROL_PROTOCOL,
+                "protocol_version": protocol_version,
+                "binding_nonce": binding_nonce,
+                "status": "failed",
+            }
+            if refusal == RTC_BINDING_REFUSED_CAPACITY:
+                refused["code"] = RTC_STATUS_CODE_CAPACITY
             try:
-                await _bounded_send_text(
-                    remote_browser,
-                    {
-                        "type": "rtc.status",
-                        "session_id": session_id,
-                        "scope_type": "host",
-                        "scope_id": conn.host_id,
-                        "protocol": HOST_CONTROL_PROTOCOL,
-                        "protocol_version": protocol_version,
-                        "binding_nonce": binding_nonce,
-                        "status": "failed",
-                    },
-                )
+                await _bounded_send_text(remote_browser, refused)
             except Exception:
                 await _close_daemon_consistency_failure(conn)
                 return False
@@ -3029,6 +3031,11 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                         message = obj.get("message")
                         if isinstance(message, str):
                             payload["message"] = message[:256]
+                        # Why, as one word from the fixed list; anything else
+                        # is left behind.
+                        code = obj.get("code")
+                        if isinstance(code, str) and code in DAEMON_RTC_STATUS_CODES:
+                            payload["code"] = code
                         payload.update(
                             {
                                 "scope_type": binding.scope_type,

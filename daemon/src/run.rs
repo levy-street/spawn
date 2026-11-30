@@ -30,7 +30,7 @@ use crate::proto::{
     Outbound, SessionCreate,
 };
 use crate::pty::{self, WsOutbound};
-use crate::rtc::{HostRtcSignal, RtcAnswerSigner, RtcSessions};
+use crate::rtc::{HostRtcSignal, RtcAnswerSigner, RtcCode, RtcSessions};
 use crate::sessions::{SessionLifecycleSnapshot, SessionRegistry};
 use crate::worker_backend;
 use crate::ws::{self, WsInbound};
@@ -703,13 +703,14 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
         interval.tick().await;
         loop {
             interval.tick().await;
-            // Sessions and the RTC peer cap, for `spawnd status`. Written
-            // here, on the daemon's own clock and off the offer path: peers
-            // keep opening and closing through a server outage, and the
-            // state file write is an fsync.
-            heartbeat_store.heartbeat(
+            // Sessions, the RTC peer cap and what the peers have come to,
+            // for `spawnd status`. Written here, on the daemon's own clock
+            // and off the offer path: peers keep opening and closing through
+            // a server outage, and the state file write is an fsync.
+            heartbeat_store.rtc_heartbeat(
                 state_registry.ids().len(),
-                Some(state_rtc_sessions.admission_gauge().await),
+                state_rtc_sessions.admission_gauge().await,
+                state_rtc_sessions.outcomes().await,
             );
         }
     });
@@ -1771,6 +1772,7 @@ fn claimed_offer_fingerprint(envelope: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn refuse_rtc_offer(
     out_tx: &mpsc::Sender<WsOutbound>,
+    rtc_sessions: &RtcSessions,
     signal_id: &str,
     binding_nonce: Option<&String>,
     scope_type: Option<&String>,
@@ -1778,12 +1780,14 @@ fn refuse_rtc_offer(
     protocol: Option<&String>,
     protocol_version: Option<u16>,
     message: &str,
+    code: RtcCode,
 ) {
     // Without the nonce the relay cannot bind the status to the offer, so
     // there is nobody to tell.
     let Some(nonce) = binding_nonce else {
         return;
     };
+    rtc_sessions.note_refused(code);
     let frame = Outbound::RtcStatus {
         session_id: signal_id.to_string(),
         binding_nonce: Some(nonce.clone()),
@@ -1793,9 +1797,32 @@ fn refuse_rtc_offer(
         protocol_version,
         status: "failed".to_string(),
         message: Some(message.to_string()),
+        code: Some(code.as_str().to_owned()),
     };
     if let Ok(text) = serde_json::to_string(&frame) {
         let _ = out_tx.try_send(WsOutbound::json(text));
+    }
+}
+
+/// The code for a signed offer no pin and no chain admitted. Only a verdict
+/// on the offering device is `not_approved`. A host that cannot read its own
+/// identity refuses every signed offer for its own fault (`other`), and an
+/// envelope whose claimed sender cannot be read names no device to judge
+/// (`bad_offer`). The verifier says only that it refused, not why, so an
+/// envelope whose sender reads but that is otherwise malformed, too large, or
+/// of an algorithm or version this daemon does not accept is still
+/// `not_approved`.
+fn unadmitted_offer_code(record: &StoredCreds, claimed_sender: Option<&str>) -> RtcCode {
+    let host_key = creds::host_identity(record)
+        .ok()
+        .flatten()
+        .and_then(|identity| public_key_from_wire(&identity.public_key).ok());
+    if host_key.is_none() {
+        RtcCode::Other
+    } else if claimed_sender.is_none() {
+        RtcCode::BadOffer
+    } else {
+        RtcCode::NotApproved
     }
 }
 
@@ -2469,6 +2496,7 @@ async fn dispatch_loop(
                                     );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2476,11 +2504,13 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         "The offer did not describe the session it was routed to.",
+                                        RtcCode::BadOffer,
                                     );
                                     continue;
                                 }
                                 None => {
-                                    match claimed_offer_fingerprint(envelope) {
+                                    let claimed = claimed_offer_fingerprint(envelope);
+                                    match &claimed {
                                         Some(fingerprint) => tracing::warn!(
                                             claimed_browser_fingerprint = %fingerprint,
                                             "refusing an RTC offer from a browser this host has \
@@ -2492,8 +2522,13 @@ async fn dispatch_loop(
                                             "rejecting signed RTC offer that no local pin verified"
                                         ),
                                     }
+                                    let code = unadmitted_offer_code(
+                                        &live_credentials.record,
+                                        claimed.as_deref(),
+                                    );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2501,6 +2536,7 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         RTC_REFUSED_UNPINNED_BROWSER,
+                                        code,
                                     );
                                     continue;
                                 }
@@ -2518,6 +2554,7 @@ async fn dispatch_loop(
                                     );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2525,6 +2562,7 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         "This host cannot sign an RTC answer right now.",
+                                        RtcCode::Other,
                                     );
                                     continue;
                                 }
@@ -2548,6 +2586,7 @@ async fn dispatch_loop(
                                 );
                                 refuse_rtc_offer(
                                     out_tx,
+                                    rtc_sessions,
                                     &signal_id,
                                     binding_nonce.as_ref(),
                                     scope_type.as_ref(),
@@ -2555,6 +2594,7 @@ async fn dispatch_loop(
                                     protocol.as_ref(),
                                     protocol_version,
                                     "This host requires signed RTC signalling.",
+                                    RtcCode::NotApproved,
                                 );
                                 continue;
                             }
@@ -8213,6 +8253,8 @@ mod tests {
             assert_eq!(unexpected.len(), 1);
             assert_eq!(unexpected[0]["type"], "rtc.status");
             assert_eq!(unexpected[0]["status"], "failed");
+            assert_eq!(unexpected[0]["message"], RTC_REFUSED_UNPINNED_BROWSER);
+            assert_eq!(unexpected[0]["code"], "not_approved");
             assert_eq!(unexpected[0]["session_id"], server_session_id);
             observed_tx.send(()).expect("refusal observation");
             close_rx.await.expect("close request");
@@ -9208,6 +9250,126 @@ mod tests {
         );
         assert!(cmd_shim_command_line(&["update", "&whoami"]).is_none());
         assert!(cmd_shim_command_line(&["--version", "user supplied"]).is_none());
+    }
+
+    /// A signed offer no pin or chain admitted is `not_approved` only when
+    /// the refusal is a verdict on the device: a host that cannot read its own
+    /// identity is at fault itself, and an envelope whose sender cannot be read
+    /// names no device.
+    #[test]
+    fn an_unadmitted_offer_is_not_approved_only_as_a_verdict_on_the_device() {
+        let with_identity = credential_record(
+            1,
+            1,
+            "unadmitted-offer-token",
+            Uuid::new_v4(),
+            "https://spawn.example",
+            9,
+            &[],
+        );
+        assert!(creds::host_identity(&with_identity)
+            .ok()
+            .flatten()
+            .is_some());
+        assert_eq!(
+            unadmitted_offer_code(&with_identity, Some("SHA256:claimed")),
+            RtcCode::NotApproved
+        );
+        assert_eq!(
+            unadmitted_offer_code(&with_identity, None),
+            RtcCode::BadOffer
+        );
+        let without_identity = StoredCreds::default();
+        assert!(creds::host_identity(&without_identity)
+            .ok()
+            .flatten()
+            .is_none());
+        assert_eq!(
+            unadmitted_offer_code(&without_identity, Some("SHA256:claimed")),
+            RtcCode::Other
+        );
+        assert_eq!(
+            unadmitted_offer_code(&without_identity, None),
+            RtcCode::Other
+        );
+    }
+
+    /// Each refusal at the door says why in a code from the fixed list,
+    /// beside the message it always had, and is counted under it; without a
+    /// nonce nobody can be told, and nothing is sent or counted.
+    #[tokio::test]
+    async fn a_refused_offer_says_why_in_a_code() {
+        let rtc_sessions = RtcSessions::new();
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let nonce = "a".repeat(32);
+        let scope_type = "host".to_owned();
+        let protocol = "spawn.host.ctl".to_owned();
+        let scope_id = Uuid::new_v4();
+        let sites = [
+            (
+                "The offer did not describe the session it was routed to.",
+                RtcCode::BadOffer,
+                "bad_offer",
+            ),
+            (
+                RTC_REFUSED_UNPINNED_BROWSER,
+                RtcCode::NotApproved,
+                "not_approved",
+            ),
+            (
+                "This host cannot sign an RTC answer right now.",
+                RtcCode::Other,
+                "other",
+            ),
+            (
+                "This host requires signed RTC signalling.",
+                RtcCode::NotApproved,
+                "not_approved",
+            ),
+        ];
+        for (message, code, word) in sites {
+            refuse_rtc_offer(
+                &out_tx,
+                &rtc_sessions,
+                "refused-offer",
+                Some(&nonce),
+                Some(&scope_type),
+                Some(scope_id),
+                Some(&protocol),
+                Some(1),
+                message,
+                code,
+            );
+            let frame = out_rx.try_recv().expect("the refusal is sent");
+            let value: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+            assert_eq!(value["type"], "rtc.status");
+            assert_eq!(value["session_id"], "refused-offer");
+            assert_eq!(value["binding_nonce"], nonce);
+            assert_eq!(value["status"], "failed");
+            assert_eq!(value["message"], message);
+            assert_eq!(value["code"], word);
+        }
+        refuse_rtc_offer(
+            &out_tx,
+            &rtc_sessions,
+            "no-nonce",
+            None,
+            Some(&scope_type),
+            Some(scope_id),
+            Some(&protocol),
+            Some(1),
+            RTC_REFUSED_UNPINNED_BROWSER,
+            RtcCode::NotApproved,
+        );
+        assert!(out_rx.try_recv().is_err());
+        assert_eq!(
+            rtc_sessions.outcomes().await.refused,
+            BTreeMap::from([
+                ("bad_offer".to_owned(), 1),
+                ("not_approved".to_owned(), 2),
+                ("other".to_owned(), 1),
+            ])
+        );
     }
 }
 

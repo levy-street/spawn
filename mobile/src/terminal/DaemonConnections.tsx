@@ -15,8 +15,23 @@ import type { HostTransport } from "@/terminal/transport/types";
  * host already appears — its Hosts card, the terminals running on it — so a
  * host that is only asleep never puts a banner over everything else.
  */
-function DaemonSurface({ hostId, publicKey }: { hostId: string; publicKey: string }) {
+function DaemonSurface({
+  hostId,
+  publicKey,
+  online,
+}: {
+  hostId: string;
+  publicKey: string;
+  /** Whether the server lists the host as online: a connection whose quick
+   *  attempts are spent tries again only while it does. */
+  online: boolean;
+}) {
   const transport = useRef<HostTransport | null>(null);
+  const listedOnline = useRef(online);
+  listedOnline.current = online;
+  useEffect(() => {
+    transport.current?.setListedOnline?.(online);
+  }, [online]);
   const [awaitingApproval, setAwaitingApproval] = useState(false);
   const approval = useHostApprovalWatch(hostId, awaitingApproval);
   const { setHostTransport, setHostProblem, setHostRetry, removeHost } =
@@ -50,6 +65,7 @@ function DaemonSurface({ hostId, publicKey }: { hostId: string; publicKey: strin
       hostIdentityPublicKey={publicKey}
       onTransport={(next) => {
         transport.current = next;
+        next.setListedOnline?.(listedOnline.current);
       }}
       onStateChange={(next) => {
         if (next === "ready") {
@@ -62,6 +78,9 @@ function DaemonSurface({ hostId, publicKey }: { hostId: string; publicKey: strin
         setHostProblem(hostId, error.message);
         if (error.code === DEVICE_NOT_TRUSTED_CODE) setAwaitingApproval(true);
       }}
+      // Told SPAWN D cannot open terminals here, the card says so past ready,
+      // until a channel opens on the connection.
+      onWorking={() => setHostProblem(hostId, null)}
     />
   );
 }
@@ -84,6 +103,7 @@ export function DaemonConnections({ accountId }: { accountId: string }) {
         <DaemonSurface
           key={`${host.id}:${host.host_public_key}`}
           hostId={host.id}
+          online={host.status === "online"}
           publicKey={host.host_public_key ?? ""}
         />
       ))}

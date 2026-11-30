@@ -510,6 +510,12 @@ async def test_host_signaling_rejects_non_owner_and_cross_host_session(client):
         sum(message.get("type") == "rtc.offer" for message in _json_messages(second_daemon_ws))
         == second_rtc_count
     )
+    refused = [
+        message
+        for message in _json_messages(second_ws)
+        if message.get("type") == "rtc.status" and message.get("status") == "failed"
+    ]
+    assert "code" not in refused[0], "a session id in use is no want of room"
 
     second_ws.queue_text(
         {
@@ -950,6 +956,12 @@ async def test_host_signaling_rejects_repeated_offers_and_caps_pending_sessions(
         )
     )
     assert sum(message.get("type") == "rtc.offer" for message in _json_messages(daemon_socket)) == 1
+    repeated = [
+        message
+        for message in _json_messages(browser_socket)
+        if message.get("type") == "rtc.status" and message.get("session_id") == "pending-0"
+    ]
+    assert "code" not in repeated[-1], "a repeated offer is no want of room"
 
     for index in range(1, 8):
         browser_socket.queue_text(
@@ -974,10 +986,82 @@ async def test_host_signaling_rejects_repeated_offers_and_caps_pending_sessions(
             message.get("type") == "rtc.status"
             and message.get("session_id") == "over-cap"
             and message.get("status") == "failed"
+            and message.get("code") == "capacity"
             for message in _json_messages(browser_socket)
         )
     )
     assert sum(message.get("type") == "rtc.offer" for message in _json_messages(daemon_socket)) == 8
+
+    browser_socket.queue_disconnect()
+    await asyncio.gather(browser_task, _stop_daemon(daemon_socket, daemon_task))
+
+
+async def test_an_offer_with_no_daemon_connected_is_answered_host_offline(client):
+    """No daemon holds the host: the server answers the offer itself, with
+    `unavailable` as before and the one code only the server uses."""
+    user_id, token = await _signup(client, "host-rtc-offline@example.com")
+    host_id = await _create_host(user_id, "offline-host")
+    browser_socket = FakeWebSocket(authorization=f"Bearer {token}")
+    browser_task = asyncio.create_task(host_ws(browser_socket, host_id=host_id))  # type: ignore[arg-type]
+    await _wait_until(lambda: bool(browser_socket.sent_text))
+    browser_socket.queue_text(
+        {"type": "rtc.offer", "session_id": "nobody-home", "sdp": "v=0\r\n", **_metadata(host_id)}
+    )
+    await _wait_until(
+        lambda: any(
+            message.get("type") == "rtc.status" and message.get("session_id") == "nobody-home"
+            for message in _json_messages(browser_socket)
+        )
+    )
+    status = next(
+        message
+        for message in _json_messages(browser_socket)
+        if message.get("type") == "rtc.status" and message.get("session_id") == "nobody-home"
+    )
+    assert status["status"] == "unavailable"
+    assert status["code"] == "host_offline"
+    assert "message" not in status
+    browser_socket.queue_disconnect()
+    await asyncio.wait_for(browser_task, timeout=1)
+
+
+async def test_a_host_binding_cap_reached_at_the_daemon_is_answered_capacity(client, monkeypatch):
+    """The daemon's side of the server registers the binding; at the per-host
+    cap it answers `failed` itself, as before, and now says it was for want
+    of room."""
+    from spawn_server.ws import host_signal
+
+    monkeypatch.setattr(host_signal, "MAX_HOST_RTC_SESSIONS_PER_HOST", 1)
+    user_id, token = await _signup(client, "host-rtc-host-cap@example.com")
+    host_id = await _create_host(user_id, "host-cap")
+    daemon_socket, daemon_task = await _start_daemon(user_id, host_id)
+    browser_socket = FakeWebSocket(authorization=f"Bearer {token}")
+    browser_task = asyncio.create_task(host_ws(browser_socket, host_id=host_id))  # type: ignore[arg-type]
+    await _wait_until(lambda: bool(browser_socket.sent_text))
+
+    browser_socket.queue_text(
+        {"type": "rtc.offer", "session_id": "holds-the-cap", "sdp": "v=0\r\n", **_metadata(host_id)}
+    )
+    await _wait_until(
+        lambda: any(message.get("type") == "rtc.offer" for message in _json_messages(daemon_socket))
+    )
+    browser_socket.queue_text(
+        {"type": "rtc.offer", "session_id": "past-the-cap", "sdp": "v=0\r\n", **_metadata(host_id)}
+    )
+    await _wait_until(
+        lambda: any(
+            message.get("type") == "rtc.status" and message.get("session_id") == "past-the-cap"
+            for message in _json_messages(browser_socket)
+        )
+    )
+    status = next(
+        message
+        for message in _json_messages(browser_socket)
+        if message.get("type") == "rtc.status" and message.get("session_id") == "past-the-cap"
+    )
+    assert status["status"] == "failed"
+    assert status["code"] == "capacity"
+    assert sum(message.get("type") == "rtc.offer" for message in _json_messages(daemon_socket)) == 1
 
     browser_socket.queue_disconnect()
     await asyncio.gather(browser_task, _stop_daemon(daemon_socket, daemon_task))
