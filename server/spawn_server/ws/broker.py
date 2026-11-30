@@ -50,6 +50,10 @@ log = logging.getLogger(__name__)
 
 
 SUPPORT_UNSENT = object()
+# Why `try_register_rtc_session` registered no binding: a binding cap reached,
+# or anything else.
+RTC_BINDING_REFUSED_CAPACITY = "capacity"
+RTC_BINDING_REFUSED = "refused"
 
 
 def daemon_wire(payload: dict) -> str:
@@ -659,6 +663,39 @@ class Broker:
         ttl_seconds: int | None = None,
         now: float | None = None,
     ) -> bool:
+        refusal = await self.try_register_rtc_session(
+            session_id,
+            conn,
+            daemon=daemon,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            protocol=protocol,
+            protocol_version=protocol_version,
+            binding_nonce=binding_nonce,
+            signed_signal=signed_signal,
+            ttl_seconds=ttl_seconds,
+            now=now,
+        )
+        return refusal is None
+
+    async def try_register_rtc_session(
+        self,
+        session_id: str,
+        conn: BrowserConn | HostBrowserConn | RedisBrowserConn,
+        *,
+        daemon: DaemonConn,
+        scope_type: str,
+        scope_id: str,
+        protocol: str,
+        protocol_version: int,
+        binding_nonce: str | None = None,
+        signed_signal: bool = False,
+        ttl_seconds: int | None = None,
+        now: float | None = None,
+    ) -> str | None:
+        """`register_rtc_session`, saying why a binding was not registered:
+        `None` when it was, `RTC_BINDING_REFUSED_CAPACITY` when a binding cap is
+        reached, and `RTC_BINDING_REFUSED` for anything else."""
         async with self._lock:
             now = time.monotonic() if now is None else now
             self._prune_expired_rtc_sessions_locked(now)
@@ -671,24 +708,24 @@ class Broker:
 
             nonce = binding_nonce or new_rtc_binding_nonce()
             if not valid_rtc_binding_nonce(nonce):
-                return False
+                return RTC_BINDING_REFUSED
             route_nonce = getattr(conn, "binding_nonce", nonce)
             if route_nonce != nonce:
-                return False
+                return RTC_BINDING_REFUSED
             identity = (session_id, daemon.id, generation, nonce)
             # A retired identity is an immutable generation. Reinstalling it
             # would make delayed frames indistinguishable from current ones,
             # even if the entry existed only until the caller's follow-up
             # lookup. Reject it before mutating the live-session map.
             if identity in self._retired_rtc_bindings:
-                return False
+                return RTC_BINDING_REFUSED
             if (
                 len(self._rtc_sessions) + len(self._retired_rtc_bindings)
                 >= MAX_RTC_BINDING_IDENTITIES
             ):
-                return False
+                return RTC_BINDING_REFUSED_CAPACITY
             if session_id in self._rtc_sessions:
-                return False
+                return RTC_BINDING_REFUSED
             if scope_type == "host":
                 from .host_signal import (
                     MAX_HOST_RTC_SESSIONS_PER_BROWSER,
@@ -702,17 +739,17 @@ class Broker:
                     if binding.scope_type == "host" and binding.scope_id == scope_id
                 ]
                 if len(host_bindings) >= MAX_HOST_RTC_SESSIONS_PER_HOST:
-                    return False
+                    return RTC_BINDING_REFUSED_CAPACITY
                 if (
                     sum(binding.daemon is daemon for binding in host_bindings)
                     >= MAX_HOST_RTC_SESSIONS_PER_DAEMON
                 ):
-                    return False
+                    return RTC_BINDING_REFUSED_CAPACITY
                 if (
                     sum(binding.browser.route_id == conn.route_id for binding in host_bindings)
                     >= MAX_HOST_RTC_SESSIONS_PER_BROWSER
                 ):
-                    return False
+                    return RTC_BINDING_REFUSED_CAPACITY
             elif scope_type == "session":
                 from .host_signal import (
                     MAX_SESSION_RTC_SESSIONS_PER_BROWSER,
@@ -732,7 +769,7 @@ class Broker:
                     )
                     >= MAX_SESSION_RTC_SESSIONS_PER_BROWSER
                 ):
-                    return False
+                    return RTC_BINDING_REFUSED_CAPACITY
             self._rtc_sessions[session_id] = RtcSessionBinding(
                 session_id=session_id,
                 browser=conn,
@@ -747,7 +784,7 @@ class Broker:
                 expires_at=float("inf") if ttl_seconds is None else now + ttl_seconds,
                 signed_signal=signed_signal,
             )
-            return True
+            return None
 
     async def session_rtc_capacity_available(
         self,

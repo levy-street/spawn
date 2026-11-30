@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -33,7 +34,10 @@ from spawn_server.ws.daemon import (
     daemon_ws,
 )
 from spawn_server.ws.host_signal import (
+    DAEMON_RTC_STATUS_CODES,
     HOST_DAEMON_PRESENCE_TTL_SECONDS,
+    RTC_STATUS_CODE_CAPACITY,
+    RTC_STATUS_CODE_HOST_OFFLINE,
     HostPresenceOwner,
     RedisBrowserConn,
     browser_signal_channel,
@@ -2708,11 +2712,13 @@ async def test_daemon_terminal_host_status_frees_the_binding(client):
                 "protocol_version": 2,
                 "status": "unavailable",
                 "message": "stayed disconnected",
+                "code": "disconnected",
             }
         )
         dispatch = decode_rtc_signal_dispatch(await asyncio.wait_for(anext(stream), timeout=1))
         assert dispatch is not None
         assert dispatch.signal["status"] == "unavailable"
+        assert dispatch.signal["code"] == "disconnected", "a listed code is relayed"
     for _ in range(100):
         if await broker.rtc_session_for(session_id) is None:
             break
@@ -2915,6 +2921,101 @@ async def test_daemon_terminal_status_for_a_forgotten_binding_is_a_no_op(client)
     assert [item for item in _sent_json(ws) if item.get("type") == "error"] == [
         {"type": "error", "code": "unknown_frame", "frame_type": "no.such.frame"}
     ], "no error for the goodbye"
+
+    ws.queue_disconnect()
+    await asyncio.wait_for(task, timeout=1)
+
+
+def test_the_server_keeps_the_daemons_list_of_status_codes():
+    """The daemon's list of `rtc.status` codes, read from its source, is the
+    server's: a code added on one side and not the other would be dropped
+    without a word, or relayed unvetted."""
+    source = (Path(__file__).resolve().parents[2] / "daemon" / "src" / "rtc.rs").read_text()
+    declared = re.search(r"const RTC_STATUS_CODES: \[&str; (\d+)\] = \[(.*?)\];", source, re.S)
+    assert declared is not None, "RTC_STATUS_CODES is no longer declared in daemon/src/rtc.rs"
+    codes = re.findall(r'"([^"]*)"', declared.group(2))
+    assert len(codes) == int(declared.group(1))
+    assert len(set(codes)) == len(codes)
+    assert set(codes) == DAEMON_RTC_STATUS_CODES
+    # The server's own words: one the daemon never says, one it shares.
+    assert RTC_STATUS_CODE_HOST_OFFLINE not in DAEMON_RTC_STATUS_CODES
+    assert RTC_STATUS_CODE_CAPACITY in DAEMON_RTC_STATUS_CODES
+
+
+async def test_daemon_rtc_status_code_is_relayed_only_from_the_list(client, caplog):
+    """The relay rebuilds the frame it sends the browser. A `code` on the
+    fixed list goes with it; anything else — a word off the list, the
+    server's own `host_offline`, a number, an over-long string — is left
+    behind, never logged, and the frame is otherwise relayed as it would have
+    been. A frame from a daemon that sends no code relays exactly as before."""
+    caplog.set_level("DEBUG")
+    user_id, _ = await _signup(client, "ws-daemon-rtc-code@example.com")
+    host_id = await _create_host(user_id)
+    pty_id = await _create_session_row(user_id, host_id)
+    token = auth.issue_daemon_token(host_id, user_id)
+    broker = get_broker()
+
+    ws = FakeDaemonWebSocket(authorization=f"Bearer {token}")
+    task = asyncio.create_task(daemon_ws(ws, token=None))  # type: ignore[arg-type]
+    ws.queue_text({"type": "register", "version": "rtc-test"})
+    await _wait_until(lambda: any(item.get("type") == "registered" for item in _sent_json(ws)))
+    live_daemon = broker.get_daemon_for_host(host_id)
+    assert live_daemon is not None and live_daemon.host_generation is not None
+    nonce = "9" * 32
+    browser_conn = RedisBrowserConn(
+        user_id=user_id,
+        host_id=host_id,
+        channel=browser_signal_channel(nonce),
+        daemon_connection_id=live_daemon.id,
+        daemon_generation=live_daemon.host_generation,
+        binding_nonce=nonce,
+    )
+    assert await broker.register_rtc_session(
+        "rtc-code",
+        browser_conn,
+        daemon=live_daemon,
+        scope_type="session",
+        scope_id=pty_id,
+        protocol="spawn.pty",
+        protocol_version=2,
+        binding_nonce=nonce,
+    )
+    frame = {
+        "type": "rtc.status",
+        "session_id": "rtc-code",
+        "binding_nonce": nonce,
+        "scope_type": "session",
+        "scope_id": pty_id,
+        "protocol": "spawn.pty",
+        "protocol_version": 2,
+        "status": "unavailable",
+        "message": "session ended",
+    }
+    relayed = {**frame, "binding_generation": live_daemon.host_generation}
+    unlisted = "shiny-new-code"
+    cases: list[tuple[dict[str, Any], dict[str, Any]]] = [
+        ({**frame, "code": "session_ended"}, {**relayed, "code": "session_ended"}),
+        (
+            {**frame, "status": "failed", "code": "not_approved"},
+            {**relayed, "status": "failed", "code": "not_approved"},
+        ),
+        ({**frame, "code": unlisted}, relayed),
+        ({**frame, "code": RTC_STATUS_CODE_HOST_OFFLINE}, relayed),
+        ({**frame, "code": 42}, relayed),
+        ({**frame, "code": None}, relayed),
+        ({**frame, "code": "x" * 300}, relayed),
+        (frame, relayed),
+    ]
+    async with get_backend().subscribe_channel(browser_conn.channel) as stream:
+        for sent, expected in cases:
+            ws.queue_text(sent)
+            dispatch = decode_rtc_signal_dispatch(await asyncio.wait_for(anext(stream), timeout=1))
+            assert dispatch is not None
+            assert dispatch.signal == expected, sent.get("code")
+    assert not any(unlisted in record.getMessage() for record in caplog.records)
+    assert not any(item.get("type") == "error" for item in _sent_json(ws)), (
+        "a dropped code is no fault in the frame"
+    )
 
     ws.queue_disconnect()
     await asyncio.wait_for(task, timeout=1)

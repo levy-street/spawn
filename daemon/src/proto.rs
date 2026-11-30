@@ -422,6 +422,10 @@ pub enum Outbound {
         status: String,
         #[serde(default)]
         message: Option<String>,
+        /// Why a `failed` or `unavailable` was sent, as one word from
+        /// `rtc::RTC_STATUS_CODES`; absent from every other status.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     Error {
         session_id: Option<Uuid>,

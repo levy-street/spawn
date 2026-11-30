@@ -554,6 +554,26 @@ per-browser, and per-user caps until its TTL; a browser's shared connection
 never sends `rtc.close`, so nothing else would free it. `unavailable`, not `failed`: to a device `failed` on its
 active binding is a refusal of its offer and it drops its trust verdict,
 while `unavailable` is a connection that is gone, answered with a new one.
+Every `failed` and `unavailable` the daemon sends carries a `code`, one word
+from `RTC_STATUS_CODES` in `rtc.rs` (`RtcCode`), and no other status does:
+which refusal (`not_approved`, `capacity`, `bad_offer`, `session_ended`,
+`never_connected`, `other`) or which loss (`never_connected`,
+`disconnected`, `ice_failed`, `acceptor_ended`, `pending_full`,
+`superseded`, `session_ended`). The status and its message are what they
+were; the code only says why — so the connect timer's "never connected" is
+`disconnected` for a peer that had connected and is between paths. `streams_failed` and `daemon_stopping` are on
+the list with nothing sending them yet: the vendored acceptor ends the same
+way for an association it stopped over failed streams as for any other, so
+such a peer says `acceptor_ended`, and a stopping daemon says nothing about
+its peers (nor does trust invalidation, which closes every peer). The server
+relays a code only from its own copy of the list (`DAEMON_RTC_STATUS_CODES`
+in `ws/host_signal.py`), and a server test reads this list to keep the two
+the same. A retirement of a peer that had connected is one WARN, `rtc peer
+retired`, with the code, how long the peer lived and, when its connect line
+named the pair, whether the path was relayed; a peer that never connected,
+or an offer refused at the door, keeps the level it had, except that a
+refusal for `capacity` is also warned of at most once a minute, with how
+many were refused since.
 No status goes out before a connection's registration is acknowledged
 (`deferred_pruned`): the server refuses frames before `register`, and one
 refused would be one never deferred. A peer outlives the control connection
@@ -592,8 +612,12 @@ connection's, since peers keep opening and closing through a server outage
 — and written to the state file as `rtc_peers` (`in_use`, `closing`,
 `host_closing`, `cap`); `spawnd status` prints it as the `peers` line, so a
 leak — of slots, or of peers that never finish closing — shows while it is
-one peer. Never write the state file from the RTC path: that write is an
-fsync, and the offer path waits on the locks it would run under.
+one peer. The same write carries `rtc_outcomes` (`RtcSessions::outcomes`):
+the age of the oldest live peer connection and the retirements and
+refusals by code since the daemon started, which `spawnd status` prints
+under the `peers` line. It is kept out of the gauge, which the support log's
+bundle copies as it is. Never write the state file from the RTC path: that
+write is an fsync, and the offer path waits on the locks it would run under.
 
 ## The support log
 

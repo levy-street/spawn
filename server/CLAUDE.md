@@ -80,6 +80,21 @@ authorization and durable-state requirements for their replacement.
   host-v1 and session-v2 routes remain supported. The daemon advertises
   `supports_device_connections`; an old daemon must produce an explicit update
   refusal. Session channel attachment never becomes a server signaling route.
+- A daemon's `rtc.status` is relayed rebuilt from the fields the server knows
+  (`ws/daemon.py`): its status (from `HOST_RTC_STATUS_ALLOWLIST` for host
+  scope), its `message` cut to 256 characters, the binding's own fields, and
+  a `code` only when it is on `DAEMON_RTC_STATUS_CODES` (`ws/host_signal.py`),
+  the same list as `RTC_STATUS_CODES` in `daemon/src/rtc.rs` —
+  `tests/test_ws_daemon.py` reads the daemon's list to keep the two the same.
+  Any other `code` is dropped and never logged. An answer the server makes to
+  an offer itself keeps its status and gains a code: `host_offline` when no
+  daemon holds the host (`ws/host.py`, `ws/browser.py`), `capacity` when a
+  binding cap is reached (the per-socket and binding-identity caps in
+  `ws/host.py`, the per-user and per-browser caps in `ws/browser.py`, and
+  the caps `try_register_rtc_session` in `ws/broker.py` names at
+  registration). Its other answers — `expired`, `signalling_lost`,
+  `rebound`, a stale restart or resume, signalling that could not reach the
+  daemon, a daemon connection gone — carry none.
 - A `/ws/host` socket that ends within 30 seconds of being accepted logs one
   WARNING, at most once every ten minutes per account and host (#176): how
   long it lived, the close code the client sent, whether `rtc.config` went
