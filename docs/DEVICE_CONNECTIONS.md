@@ -158,8 +158,9 @@ too, so a new owner tab, a new connection and a new watch inherit it instead
 of starting from nothing, and a rebuild followed by a take-over, or the
 reverse, is paced as two in a row. A tab still open on older page code deletes
 the stored row whenever its link becomes ready; the tab that last wrote the
-row keeps its own copy of it for twenty minutes, so that does not start the
-row again from nothing. The row ends when the connection has demonstrably
+row keeps its own copy of it for twenty minutes while it leads, so that does
+not start the row again from nothing. A tab that loses the lead forgets its
+copy, since the tab that leads next reads or writes the stored row itself. The row ends when the connection has demonstrably
 worked for five minutes: ready, a channel the daemon speaks on first answered
 since the row's last action, and no suspicion or replacement since. Becoming
 ready is not enough, since a peer can be ready while no channel opens on it.
@@ -174,7 +175,10 @@ Retry does not count in it.
 Once three replacements in a row have not given the host a connection that
 works (the row's count is three or more and no channel the daemon speaks on
 first has been answered since its last action), the browser owner's snapshot
-says so (`cannotOpen`), and a terminal that has drawn nothing yet and the
+says so (`cannotOpen`): while the link is not ready, and on a ready link once
+something has failed on it since it came up (a channel unanswered, given up
+on or not created), since a ready link with no trouble is not known to be
+failing. A terminal that has drawn nothing yet and the
 host's Hosts row and card say "SPAWN D can't open terminals on this host right
 now. It keeps trying." with Retry, in place of "making a new one" and "taking
 longer than usual", in every tab; a tab on older page code ignores it. Retry
@@ -183,7 +187,7 @@ attempts go on at the bound while something keeps opening channels on the
 host (a terminal or a tool retrying) or, before the link is ready, while the
 rules above allow a take-over; a link that is ready with nothing opened on it
 is not tried again until something is. The text goes the moment a channel is
-answered. From the third replacement in a row, or when a lost connection's
+answered, or when the row is twenty minutes old. From the third replacement in a row, or when a lost connection's
 three minutes of quick reconnects are spent, the phone says the same sentence
 on the host's card with Retry, and in a terminal that has drawn nothing yet.
 Its worker reports once per peer when the daemon first speaks on a channel;
