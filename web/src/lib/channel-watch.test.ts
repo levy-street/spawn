@@ -33,7 +33,17 @@ class Peer implements WatchedPeer {
   hello: (index: number) => number | null = () => null;
   rebuiltAt: number[] = [];
   onRebuild: () => void = () => {};
+  /** Whether the peer reads as ready, and whether a channel can be created on
+   *  it: a connected peer with no stream id left to give cannot (#184). */
+  isReady = true;
+  creates = true;
+  creations = 0;
+  ready() {
+    return this.isReady;
+  }
   openProbe(label: string) {
+    this.creations++;
+    if (!this.creates) throw new DOMException("RTCDataChannel creation failed", "OperationError");
     const probe = new Probe(label);
     const delay = this.hello(this.probes.length);
     this.probes.push(probe);
@@ -276,6 +286,100 @@ test("a replacement that stays healthy for five minutes ends the run", async () 
   expect(peer.rebuiltAt).toHaveLength(4);
   expect(peer.rebuiltAt[3]).toBe(before + SUSPECT + PROOF);
   expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(1 in a row)");
+});
+
+test("a channel the owner cannot create on a ready peer gets the peer rebuilt at once", async () => {
+  const peer = new Peer();
+  peer.creates = false;
+  const failedAt = performance.now();
+  watching(peer).creationFailed();
+  expect(peer.rebuiltAt).toEqual([failedAt]);
+  expect(String(warn.mock.calls[0]?.[0])).toBe(
+    "SPAWN D: host host-under-test: no new channel opens on its connection " +
+      "(a channel could not be created on it while it was ready); " +
+      "making a new connection (1 in a row).",
+  );
+  await advance(10 * 60_000, 500);
+  expect(peer.rebuiltAt).toHaveLength(1);
+});
+
+test("a terminal's channel that cannot be created while a probe's still could be: rebuilt at once, once per backoff", async () => {
+  // Chrome's label budget: what the peer still holds leaves room for a
+  // probe's 51-byte label but not a terminal's 120. A probe would be created
+  // and answered, and say nothing about the terminals that keep failing.
+  const peer = new Peer();
+  peer.hello = () => 0;
+  const watch = watching(peer);
+  const failedAt = performance.now();
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toEqual([failedAt]);
+  await advance(T.rebuildBackoffMs - 1_000);
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toHaveLength(1);
+  await advance(1_000);
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toEqual([failedAt, failedAt + T.rebuildBackoffMs]);
+  expect(peer.probes).toHaveLength(0);
+});
+
+test("creation failures inside the backoff do not rebuild again; past it one does, and the wait doubles", async () => {
+  const peer = new Peer();
+  peer.creates = false;
+  const watch = watching(peer);
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toHaveLength(1);
+  // The replacement cannot create channels either: every failure inside the
+  // backoff is held.
+  for (let elapsed = 0; elapsed < T.rebuildBackoffMs - 1_000; elapsed += 500) {
+    watch.creationFailed();
+    await advance(500);
+  }
+  expect(peer.rebuiltAt).toHaveLength(1);
+  await advance(1_000);
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toHaveLength(2);
+  expect(peer.rebuiltAt[1] - peer.rebuiltAt[0]).toBeGreaterThanOrEqual(T.rebuildBackoffMs);
+  await advance(2 * T.rebuildBackoffMs - 1_000);
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toHaveLength(2);
+  await advance(1_000);
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toHaveLength(3);
+  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(3 in a row)");
+});
+
+test("a channel that cannot be created on a peer that is not ready is no evidence", async () => {
+  const peer = new Peer();
+  peer.creates = false;
+  peer.isReady = false;
+  const watch = watching(peer);
+  watch.creationFailed();
+  // Nor is a suspicion whose probe meets the same.
+  watch.opened("pending", ctl());
+  await advance(SUSPECT + PROOF + 2 * T.rootSilenceMs);
+  expect(peer.creations).toBe(1);
+  expect(peer.rebuiltAt).toHaveLength(0);
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test("a probe that cannot be created on a ready peer is proof, in either round", async () => {
+  const first = new Peer();
+  first.creates = false;
+  watching(first).opened("stuck", ctl());
+  const firstOpened = performance.now();
+  await advance(SUSPECT);
+  expect(first.rebuiltAt).toEqual([firstOpened + SUSPECT]);
+
+  const peer = new Peer();
+  watching(peer).opened("stuck", ctl());
+  const opened = performance.now();
+  await advance(SUSPECT);
+  expect(peer.probes).toHaveLength(1);
+  peer.creates = false;
+  await advance(T.probeMs);
+  expect(peer.rebuiltAt).toEqual([opened + SUSPECT + T.probeMs]);
+  expect(peer.probes[0].closed).toBe(true);
+  expect(peer.pings).toBe(0);
 });
 
 test("a view given up on after the abandon threshold raises suspicion; one closed sooner does not", async () => {

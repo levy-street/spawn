@@ -182,7 +182,26 @@ class Root {
     this.retryCalls++;
     this.setState("connecting");
   }
+  /** Why creating a channel on this peer throws, if it does: `"ready"`,
+   *  though it reads as ready, as `RTCPeerConnection.createDataChannel` does
+   *  once it has no stream id or channel left to give (#184); `"terminals"`,
+   *  the same for a terminal's 120-byte label only, as Chrome does when the
+   *  labels of the channels it still holds leave room for a probe's 51 bytes
+   *  and no more; `"leaving"`, because the peer stops being ready as it is
+   *  asked, which `HostControlClient.createDeviceChannel`'s own guard
+   *  refuses. A fresh peer has every id to give. */
+  cannotCreate: false | "ready" | "terminals" | "leaving" = false;
+  /** Every label a channel was asked for, whether or not one was created. */
+  asked: string[] = [];
   createDeviceChannel(label: string) {
+    this.asked.push(label);
+    if (this.cannotCreate === "leaving") this.setState("open");
+    if (this.state !== "ready") throw new Error("Daemon connection is not ready");
+    if (
+      this.cannotCreate === "ready" ||
+      (this.cannotCreate === "terminals" && !label.startsWith("spawn.host.ctl/"))
+    )
+      throw new DOMException("RTCDataChannel creation failed", "OperationError");
     const dc = new Channel(label);
     dc.generation = this.generation;
     this.channels.push(dc);
@@ -204,6 +223,7 @@ class Root {
     if (this.state !== "ready") return false;
     this.rebuilds++;
     this.generation = crypto.randomUUID();
+    this.cannotCreate = false;
     this.setState("open");
     if (this.readyAfterRebuild) setTimeout(() => this.setState("ready"), 5);
     return true;
@@ -798,6 +818,117 @@ test("a reattach burst bigger than an old daemon's accept queue is slow, not a w
   expect(root.probes().every((probe) => probe.readyState === "closed")).toBe(true);
   expect(root.rebuilds).toBe(1);
   expect(warn).toHaveBeenCalledTimes(1);
+});
+
+/** What the bus said about the channel a tab opened with this label, in order. */
+function fateOf(channelLabel: string): string[] {
+  const said = Bus.messages as Array<Said & { channel?: string; label?: string }>;
+  const id = said.find(
+    (message) => message.type === "channel-open" && message.label === channelLabel,
+  )?.channel;
+  return said.filter((message) => id && message.channel === id).map((message) => message.type);
+}
+const probesAsked = (root: Root) =>
+  root.asked.filter((asked) => asked.startsWith("spawn.host.ctl/")).length;
+
+test("a ready owner whose peer can no longer create channels rebuilds it once, and the view opens on the new one", async () => {
+  jest.useFakeTimers();
+  // Both tabs hear the server say the host is online, which a waiting tab
+  // needs before it judges a link stuck at all.
+  tab();
+  const waiting = tab();
+  await within(() => waiting.getSnapshot().state === "ready", 1_000);
+  const seen: DaemonSnapshot[] = [];
+  waiting.subscribe(() => seen.push(waiting.getSnapshot()));
+  const root = roots[0];
+  root.daemon = speaks;
+  const before = root.generation;
+  root.cannotCreate = "ready";
+  const wanted = label("ctl");
+  const view = waiting.createChannel(wanted);
+  await advance(10, 1);
+  // The waiting tab is answered at once, as before, and the daemon never
+  // hears of the channel ...
+  expect(view.readyState).toBe("closed");
+  expect(fateOf(wanted)).toEqual(["channel-open", "channel-closed"]);
+  expect(root.channels).toHaveLength(0);
+  // ... and the owner rebuilds its peer at once.
+  expect(root.rebuilds).toBe(1);
+  await within(
+    () => waiting.getSnapshot().state === "ready" && waiting.getSnapshot().generation !== before,
+    1_000,
+  );
+  expect(seen.some((snapshot) => snapshot.rebuilding && snapshot.state !== "ready")).toBe(true);
+  const reopened = waiting.createChannel(label("ctl"));
+  const heard = heardOn(reopened);
+  await within(() => heard.length === 1, 1_000);
+  expect(root.channels.at(-1)?.generation).toBe(root.generation);
+
+  await advance(30 * 60_000, 500);
+  expect(root.rebuilds).toBe(1);
+  // The lead never moved: the owner replaced its own peer.
+  expect(roots).toHaveLength(1);
+  expect(warn).toHaveBeenCalledTimes(1);
+  expect(String(warn.mock.calls[0]?.[0])).toContain(
+    "a channel could not be created on it while it was ready",
+  );
+});
+
+test("a terminal's channel that cannot be created while a probe's could be: rebuilt at once, and once per backoff", async () => {
+  const { follower, root } = await readyPair();
+  // The daemon would answer a probe at once: only the terminals fail.
+  root.daemon = speaks;
+  root.cannotCreate = "terminals";
+  follower.createChannel(label("ctl"));
+  await within(() => root.rebuilds === 1, 1_000);
+  const rebuiltAt = performance.now();
+  await within(() => follower.getSnapshot().state === "ready", 1_000);
+  // The fresh peer has the same fault: every open is closed at once, as
+  // before, and nothing else happens until the backoff has passed.
+  root.cannotCreate = "terminals";
+  while (performance.now() - rebuiltAt < T.rebuildBackoffMs - 1_000) {
+    const view = follower.createChannel(label("ctl"));
+    await within(() => view.readyState === "closed", 1_000);
+    await advance(500);
+  }
+  expect(root.rebuilds).toBe(1);
+  await advance(1_000);
+  const view = follower.createChannel(label("ctl"));
+  await within(() => view.readyState === "closed", 1_000);
+  expect(root.rebuilds).toBe(2);
+  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(2 in a row)");
+});
+
+test("a creation refused because the peer is no longer ready is no evidence", async () => {
+  const { follower, root } = await readyPair();
+  root.daemon = speaks;
+  root.cannotCreate = "leaving";
+  const view = follower.createChannel(label("ctl"));
+  await within(() => view.readyState === "closed", 1_000);
+  expect(root.state).toBe("open");
+  root.cannotCreate = false;
+  root.setState("ready");
+  await within(() => follower.getSnapshot().state === "ready", 1_000);
+  const reopened = follower.createChannel(label("ctl"));
+  const heard = heardOn(reopened);
+  await within(() => heard.length === 1, 1_000);
+  await advance(2 * WEDGE_TO_REBUILD);
+  expect(probesAsked(root)).toBe(0);
+  expect(root.rebuilds).toBe(0);
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test("an unanswered channel whose probe cannot be created on the ready peer gets it rebuilt", async () => {
+  const { follower, root } = await readyPair();
+  const opened = performance.now();
+  follower.createChannel(label("ctl"));
+  await within(() => root.channels.length === 1, 1_000);
+  root.cannotCreate = "ready";
+  await within(() => root.rebuilds === 1);
+  expect(performance.now() - opened).toBeGreaterThanOrEqual(T.unansweredMs);
+  expect(root.pings).toBe(0);
+  await advance(10 * 60_000, 500);
+  expect(root.rebuilds).toBe(1);
 });
 
 test("a view given up on after the abandon threshold raises suspicion; one closed sooner does not", async () => {

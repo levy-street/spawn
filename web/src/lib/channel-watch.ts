@@ -40,6 +40,16 @@
  *   of its probes inside those windows; one briefly unreachable loses ICE
  *   consent within seconds, which takes the peer out of readiness and resets
  *   the watch.
+ * - A channel the browser cannot create on a ready peer (#184): the owner's
+ *   `createDataChannel` threw, which on a connected peer means it has
+ *   nothing left to give a new channel (in Chrome, a free stream id, or room
+ *   in its budget for the labels and protocols of the channels it still
+ *   holds, closing ones included). That is proof by itself, with no probe: a
+ *   probe's label is shorter than a terminal's, so it can still fit where a
+ *   terminal's no longer does, and its hello would stand the watch down while
+ *   every terminal kept failing. A probe of the watch's own that cannot be
+ *   created on a ready peer is proof as well. A creation refused because the
+ *   peer is not ready says nothing.
  *
  * A refusal is an answer, never a timeout: a daemon closes a channel it
  * refuses at once (a session it does not run, a full pair), so a close counts
@@ -90,6 +100,9 @@ export const REBUILDING_MESSAGE =
 export interface WatchedPeer {
   /** Open a channel of the watch's own on the peer. Throws when it cannot. */
   openProbe(label: string): RTCDataChannel;
+  /** Whether the peer is ready: only then does a channel that cannot be
+   *  created on it say the peer is broken. */
+  ready(): boolean;
   /** One round trip on the root channel; rejects when it is not answered in
    *  time, or at once when it cannot be sent. */
   ping(timeoutMs: number): Promise<unknown>;
@@ -165,6 +178,17 @@ export class ChannelOpenWatch {
     this.take(id);
   }
 
+  /** The owner could not create a channel on the peer while it was ready:
+   *  proof by itself. A probe's shorter label can still fit a label budget a
+   *  terminal's no longer does, and its hello would stand the watch down. */
+  creationFailed(): void {
+    if (this.closed || !this.peer.ready()) return;
+    const at = now();
+    if (this.rebuilds > 0 && at - this.troubleAt >= this.timing.runQuietMs) this.rebuilds = 0;
+    this.troubleAt = at;
+    this.replace(this.proof, "a channel could not be created on it while it was ready");
+  }
+
   /** Readiness ended, or the peer was replaced: what was pending belonged to
    *  the old one. The run of rebuilds and its backoff carry over. */
   reset(): void {
@@ -214,6 +238,10 @@ export class ChannelOpenWatch {
     try {
       channel = this.peer.openProbe(`spawn.host.ctl/${crypto.randomUUID()}`);
     } catch {
+      // A ready peer that cannot create a channel opens nothing new: proof,
+      // not a peer the watch could not test.
+      if (this.peer.ready())
+        this.replace(proof, "a channel could not be created on it while it was ready");
       return false;
     }
     proof.probes.push(channel);
@@ -270,9 +298,20 @@ export class ChannelOpenWatch {
     if (this.proof !== proof || this.closed || !proof.probesSilent) return;
     const rootAnswered = proof.rootAnsweredMs !== null;
     if (!rootAnswered && proof.rootSilentPings < 2) return;
+    const probeMs = now() - proof.since;
+    this.replace(
+      proof,
+      `one waited ${seconds(proof.waitedMs)}, two probes ${seconds(probeMs)}, ` +
+        (rootAnswered
+          ? `while the root channel answered a ping in ${Math.round(proof.rootAnsweredMs ?? 0)} ms`
+          : `and the root channel did not answer two pings in ${seconds(proof.rootSilentMs)}`),
+    );
+  }
+
+  /** End any proof and replace the peer, no sooner than the run allows. */
+  private replace(proof: Proof | null, why: string): void {
     const at = now();
-    const probeMs = at - proof.since;
-    this.endProof(proof);
+    if (proof) this.endProof(proof);
     if (at < this.notBefore || !this.peer.rebuild()) return;
     this.rebuilds += 1;
     this.troubleAt = at;
@@ -283,13 +322,9 @@ export class ChannelOpenWatch {
         this.timing.rebuildBackoffMs * 2 ** (this.rebuilds - 1),
       );
     // The daemon side of #120 stays visible from here: nothing a terminal
-    // carries, only the host and how long each step waited.
+    // carries, only the host and what each step found.
     console.warn(
-      `SPAWN D: host ${this.host}: no new channel opens on its connection ` +
-        `(one waited ${seconds(proof.waitedMs)}, two probes ${seconds(probeMs)}, ` +
-        (rootAnswered
-          ? `while the root channel answered a ping in ${Math.round(proof.rootAnsweredMs ?? 0)} ms); `
-          : `and the root channel did not answer two pings in ${seconds(proof.rootSilentMs)}); `) +
+      `SPAWN D: host ${this.host}: no new channel opens on its connection (${why}); ` +
         `making a new connection (${this.rebuilds} in a row).`,
     );
   }
