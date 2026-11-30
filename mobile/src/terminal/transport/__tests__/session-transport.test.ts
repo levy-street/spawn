@@ -76,7 +76,7 @@ function state(next: TransportState) {
   mockState = next;
   for (const listener of mockListeners) listener(next);
 }
-function view(optionsForView: Pick<SessionTransportOptions, "attachResultListener"> = {}) {
+function view(optionsForView: Pick<SessionTransportOptions, "attachResultListener" | "run"> = {}) {
   const bridge = new FakeBridge();
   const transport = createSessionTransport({
     ...options,
@@ -509,7 +509,7 @@ test("readiness clears the previous attach result", async () => {
   expect(report.mock.calls).toEqual([[true], [false]]);
 });
 
-describe("a terminal's retries wait their turn (#184)", () => {
+describe("a terminal's retries wait their turn, as in the browser (#184)", () => {
   const REFUSAL = JSON.stringify({
     version: 1,
     kind: "event",
@@ -542,11 +542,12 @@ describe("a terminal's retries wait their turn (#184)", () => {
     jest.advanceTimersByTime(1);
     expect(attachments()).toHaveLength(before + 1);
   }
-  type View = ReturnType<typeof view>;
+  type View = ReturnType<typeof view> & { run: { current: string } };
   function withView(work: (opened: View) => void): void {
     jest.useFakeTimers();
     try {
-      const opened = view();
+      const run = { current: "first run" };
+      const opened = { ...view({ run: () => run.current }), run };
       opened.transport.open().catch(() => undefined);
       work(opened);
     } finally {
@@ -556,13 +557,13 @@ describe("a terminal's retries wait their turn (#184)", () => {
   /** The terminal document lost the attachment's channels. */
   const lost = ({ bridge }: View) => bridge.emit({ v: 1, type: "state", state: "reconnecting" });
 
-  test("an attachment that fails for any other reason is retried after half a second, as before", () => {
+  test("an attachment closed without a refusal backs off to ten seconds", () => {
     withView((opened) => {
       expect(attachments()).toHaveLength(1);
-      for (let failure = 0; failure < 8; failure += 1) {
+      for (const ms of [500, 1_000, 2_000, 4_000, 8_000, 10_000, 10_000, 10_000]) {
         lost(opened);
         expect(opened.transport.state).toBe("reconnecting");
-        expectWait(500);
+        expectWait(ms);
       }
     });
   });
@@ -575,15 +576,17 @@ describe("a terminal's retries wait their turn (#184)", () => {
         lost(opened);
         expectWait(ms);
       }
-      // Any other answer is the last one: half a second again.
+      // Any other answer is the last one: the cap is ten seconds again.
       lost(opened);
-      expectWait(500);
+      expectWait(10_000);
+      refuse();
+      lost(opened);
+      expectWait(300_000);
     });
   });
 
   test("the connection's news during a wait starts nothing", () => {
     withView((opened) => {
-      refuse();
       lost(opened);
       for (let tick = 0; tick < 20; tick += 1) state("ready");
       expect(attachments()).toHaveLength(1);
@@ -592,6 +595,57 @@ describe("a terminal's retries wait their turn (#184)", () => {
       lost(opened);
       for (let tick = 0; tick < 20; tick += 1) state("ready");
       expectWait(1_000);
+    });
+  });
+
+  test("a new run during a five-minute wait attaches at once, and from the shortest wait", () => {
+    withView((opened) => {
+      for (let refusal = 0; refusal < 11; refusal += 1) {
+        refuse();
+        lost(opened);
+        expectWait(Math.min(300_000, 500 * 2 ** refusal));
+      }
+      refuse();
+      lost(opened);
+      const before = attachments().length;
+      // The same run again changes nothing.
+      opened.transport.runChanged?.(opened.run.current);
+      expect(attachments()).toHaveLength(before);
+      // Restarted from another device.
+      opened.run.current = "second run";
+      opened.transport.runChanged?.(opened.run.current);
+      expect(attachments()).toHaveLength(before + 1);
+      refuse();
+      lost(opened);
+      expectWait(500);
+      // The cut-short wait started nothing of its own, and the new run's
+      // refusals climb as before.
+      for (const ms of [1_000, 2_000, 4_000, 8_000, 16_000]) {
+        refuse();
+        lost(opened);
+        expectWait(ms);
+      }
+    });
+  });
+
+  test("a refusal for the last run does not hold the new one to five minutes", () => {
+    withView((opened) => {
+      for (let refusal = 0; refusal < 6; refusal += 1) {
+        refuse();
+        lost(opened);
+        expectWait(500 * 2 ** refusal);
+      }
+      // The run changes while an attachment for the old one is in flight; the
+      // host's answer to that attachment is about the old run.
+      opened.run.current = "second run";
+      opened.transport.runChanged?.(opened.run.current);
+      refuse();
+      lost(opened);
+      expectWait(500);
+      for (const ms of [1_000, 2_000, 4_000, 8_000, 10_000]) {
+        lost(opened);
+        expectWait(ms);
+      }
     });
   });
 
@@ -632,25 +686,7 @@ describe("a terminal's retries wait their turn (#184)", () => {
       expectWait(500);
       refuse();
       lost(opened);
-      expectWait(500);
-      refuse();
-      lost(opened);
       expectWait(1_000);
-    });
-  });
-
-  test("other failures between refusals neither double nor end the refusals' wait", () => {
-    withView((opened) => {
-      for (const ms of [500, 1_000, 2_000]) {
-        refuse();
-        lost(opened);
-        expectWait(ms);
-        lost(opened);
-        expectWait(500);
-      }
-      refuse();
-      lost(opened);
-      expectWait(4_000);
     });
   });
 });

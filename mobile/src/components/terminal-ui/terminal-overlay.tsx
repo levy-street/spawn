@@ -594,6 +594,7 @@ export function TerminalOverlay({
               onTitleChange={(next) => setLastKnownTitle(session.id, next)}
               onTransport={handleTransport}
               ref={surfaceRef}
+              run={`${session.host_id} ${session.started_at}`}
               sessionId={session.id}
             />
           </View>
