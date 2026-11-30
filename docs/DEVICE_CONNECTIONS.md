@@ -183,8 +183,24 @@ rebind. A binding that was rebound once therefore ends at orphan expiry like
 any other: when its daemon then stays off the server for more than the sixty
 seconds of the orphan window, the device is told `unavailable` and builds a
 fresh peer, even if the direct path was still carrying data. Before, such a
-binding's expiry went unheard and the device kept that peer. Unsupported
-coordination APIs produce an explicit error. Each account, registered device key,
+binding's expiry went unheard and the device kept that peer.
+
+An `rtc.status` can carry a `code` from a fixed list kept in `daemon/src` and
+mirrored in the server's `ws/` package; older daemons and servers send none.
+The browser acts on three (`RTC_STATUS_CODES_ACTED_ON` in
+`web/src/lib/hostControl.ts`). `capacity`, with `failed` or `unavailable`,
+means the host has no room for another connection: a terminal that has drawn
+nothing yet and the host's Hosts row and card say "This host has no room for
+another connection right now. SPAWN D keeps trying.", and the client retries
+on its reconnect backoff, even when the answer comes during a resume or an
+ICE restart. It is the host's answer, so it is not counted as a refused offer
+and starts no take-over and no rebuild. `host_offline`, the server's own
+answer when no daemon is connected, is handled as `unavailable`.
+`daemon_update_required` asks for the host's daemon to be updated, as before.
+Any other code (`not_approved` among them), an unknown one and none are
+handled as a status without a code always was.
+
+Unsupported coordination APIs produce an explicit error. Each account, registered device key,
 and host has its own lock and connection. Registration finishes before
 connection admission; replacing a
 device key retires its connections and authenticates successors with the new key.

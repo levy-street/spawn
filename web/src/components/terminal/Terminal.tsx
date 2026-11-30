@@ -59,6 +59,7 @@ import {
 } from "@/lib/agent-notice";
 import { type Host, hosts, type Session, sessions } from "@/lib/api";
 import { cachedListItem } from "@/lib/cached-list-item";
+import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
 import { appleArrowBytes, detectAppleModifiers } from "@/lib/keyboard-chords";
 import { DirectSessionUploadError } from "@/lib/session-ctl";
 import { paneSizing } from "@/lib/terminal-grid";
@@ -1400,6 +1401,12 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
   const daemonCannotOpen = useSyncExternalStore(
     subscribeDaemon,
     () => daemonConnection?.getSnapshot().cannotOpen === true,
+    () => false,
+  );
+  // The host answered that it has no room for another connection.
+  const daemonNoRoom = useSyncExternalStore(
+    subscribeDaemon,
+    () => daemonConnection?.getSnapshot().error === HOST_FULL_MESSAGE,
     () => false,
   );
   const socket = useSessionSocket({
@@ -3801,6 +3808,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
         sharedConnectionReady={daemonReady}
         rebuilding={daemonRebuilding}
         cannotOpen={daemonCannotOpen}
+        noRoom={daemonNoRoom}
         onRetry={daemonConnection ? () => daemonConnection.retry() : undefined}
         socketState={socket.state}
         v3={socket.v3}

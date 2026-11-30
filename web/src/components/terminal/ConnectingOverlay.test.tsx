@@ -8,6 +8,7 @@
 import { afterAll, afterEach, beforeAll, expect, jest, test } from "bun:test";
 import type { ComponentProps } from "react";
 import { CANNOT_OPEN_MESSAGE, REBUILDING_MESSAGE } from "@/lib/channel-watch";
+import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
 
 class FakeNode {
   childNodes: FakeNode[] = [];
@@ -275,4 +276,16 @@ test("a host's own answer still comes first: offline, or a session it does not r
   });
   expect(notRunning.textContent).toContain("This window's session is not running on its host.");
   expect(find(notRunning, "button")).toBeNull();
+});
+
+test("a host with no room says so, never as a blocked or refused connection", async () => {
+  const full = await overlay({ noRoom: true, onRetry() {} }, 8_000);
+  expect(card(full)?.getAttribute("data-stage")).toBe("no-room");
+  expect(full.textContent).toContain(HOST_FULL_MESSAGE);
+  expect(full.textContent).not.toContain("Connection blocked");
+  expect(full.textContent).not.toContain("taking longer than usual");
+  // It is the host's answer: it comes before the count of replacements.
+  const both = await overlay({ noRoom: true, cannotOpen: true, onRetry() {} });
+  expect(both.textContent).toContain(HOST_FULL_MESSAGE);
+  expect(both.textContent).not.toContain(CANNOT_OPEN_MESSAGE);
 });

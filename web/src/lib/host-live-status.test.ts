@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { CANNOT_OPEN_MESSAGE, REBUILDING_MESSAGE } from "./channel-watch";
 import { hostLiveStatus } from "./host-live-status";
+import { HOST_FULL_MESSAGE } from "./hostControl";
 
 const dream = { name: "dream", status: "online" };
 
@@ -73,4 +74,13 @@ test("the sentence is the phone's, word for word", () => {
   expect(CANNOT_OPEN_MESSAGE).toBe(
     "SPAWN D can't open terminals on this host right now. It keeps trying.",
   );
+});
+
+test("a host with no room for another connection says so, with Retry, never as a refusal", () => {
+  expect(hostLiveStatus(dream, { state: "connecting", error: HOST_FULL_MESSAGE })).toEqual({
+    tone: "warning",
+    label: HOST_FULL_MESSAGE,
+    problem: HOST_FULL_MESSAGE,
+    reconnecting: true,
+  });
 });

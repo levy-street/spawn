@@ -143,6 +143,29 @@ const CONSUMER_REFUSALS_BEFORE_ERROR = 2;
 const CONSUMER_REFUSED_RETRY_CAP_MS = 30_000;
 export const CONSUMER_REFUSED_MESSAGE =
   "Too many SPAWN D views are open on this host. Close a few windows or tabs and this one reconnects on its own.";
+/**
+ * The `code`s of an `rtc.status` this client acts on. Daemons and servers that
+ * know codes send one from a fixed list, whose whole lives in `daemon/src`
+ * and is mirrored in `server/spawn_server/ws/`; older ones send none. Any
+ * other code (`not_approved` among them), an unknown one and none are handled
+ * exactly as a status without a code always was.
+ * - `capacity`, with `failed` or `unavailable`: the host has no room for
+ *   another connection. Its answer, not a refusal of this device and not a
+ *   fault a new connection would fix: say so (`HOST_FULL_MESSAGE`) and keep
+ *   trying on the reconnect backoff, starting no take-over and no rebuild.
+ * - `host_offline`: the server's own answer when no daemon is connected,
+ *   handled as `unavailable`.
+ * - `daemon_update_required`: the host's daemon must be updated first.
+ */
+export const RTC_STATUS_CODES_ACTED_ON = [
+  "capacity",
+  "host_offline",
+  "daemon_update_required",
+] as const;
+/** What the person sees while a host answers `capacity`. The phone says the
+ *  same, word for word. */
+export const HOST_FULL_MESSAGE =
+  "This host has no room for another connection right now. SPAWN D keeps trying.";
 // A request whose acknowledgement is lost may or may not have taken effect, so
 // it must never be transparently retried. Launching an application is exactly
 // that: a lost ack could still have opened a window on someone's desktop.
@@ -516,6 +539,10 @@ export class HostControlClient {
   // `failed` or `disabled` (a host that has not approved this device answers
   // so, without a reason): it retries, but it has been told no.
   private offerFailedAt = 0;
+  // The host's last answer was that it has no room for another connection
+  // (`capacity`): said (`HOST_FULL_MESSAGE`) until it answers otherwise, a
+  // peer says hello, or the connection is started again.
+  private hostFull = false;
   // The peer `startRtc` is preparing, from its start until its offer is sent
   // or it is given up (#182). Null at every other time.
   private preparing: PreparingPeer | null = null;
@@ -858,6 +885,7 @@ export class HostControlClient {
 
   connect(): void {
     this.connectionError = null;
+    this.hostFull = false;
     if (!this.stopped) return;
     this.stopped = false;
     this.signedRtcRefusal = null;
@@ -878,7 +906,7 @@ export class HostControlClient {
   }
 
   getConnectionError(): string | null {
-    return this.connectionError;
+    return this.connectionError ?? (this.hostFull ? HOST_FULL_MESSAGE : null);
   }
 
   /** When an offer was last refused (`failed` or `disabled`); 0 if never. */
@@ -1899,18 +1927,33 @@ export class HostControlClient {
         if (["resumed", "rebound", "signalling_lost", "connected"].includes(message.status)) {
           if (message.status === "resumed") {
             this.clearRtcResumeTimer();
+            this.hostFull = false;
             this.connectionWorks();
           }
           return;
         }
-        if (this.resumeInFlight && message.status === "unavailable") {
+        const failure = ["failed", "disabled", "unavailable"].includes(message.status);
+        if (
+          message.code === "capacity" &&
+          (message.status === "failed" || message.status === "unavailable")
+        ) {
+          // No room at the host: neither a refusal of this device nor a
+          // reason to give up on a peer sooner. Say so, and retry on the
+          // reconnect backoff like any failed attempt.
+          this.hostFull = true;
+          this.failRtc(message.session_id);
+          return;
+        }
+        if (failure) this.hostFull = false;
+        // The server's own answer when no daemon is connected.
+        const status = message.code === "host_offline" && failure ? "unavailable" : message.status;
+        if (this.resumeInFlight && status === "unavailable") {
           this.fallBackFromResume();
           return;
         }
-        if (message.status === "failed" || message.status === "disabled")
-          this.offerFailedAt = Date.now();
-        if (["failed", "disabled", "unavailable"].includes(message.status)) {
-          if (this.iceRestartInFlight && message.status === "unavailable") {
+        if (status === "failed" || status === "disabled") this.offerFailedAt = Date.now();
+        if (failure) {
+          if (this.iceRestartInFlight && status === "unavailable") {
             this.fallBackToFreshRtc(this.sessionId);
           } else {
             this.failRtc(message.session_id);
@@ -2464,6 +2507,7 @@ export class HostControlClient {
     }
     if (message.type === "hello" && message.protocol === HOST_CONTROL_PROTOCOL) {
       this.helloReceived = true;
+      this.hostFull = false;
       this.clearConnectDeadline();
       this.connectionWorks();
       // Parsed before `ready` so no subscriber can observe a ready client with

@@ -6,6 +6,7 @@ import { REFUSAL_DETAIL } from "@/components/terminal/ConnectionChip";
 import type { SocketState } from "@/components/terminal/useSessionSocket";
 import { Button } from "@/components/ui/button";
 import { CANNOT_OPEN_MESSAGE, REBUILDING_MESSAGE } from "@/lib/channel-watch";
+import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
 import type { SignedRtcRefusalReason } from "@/lib/signed-rtc-trust";
 import { cn } from "@/lib/utils";
 
@@ -23,6 +24,7 @@ type Stage =
   | "blocked"
   | "disabled"
   | "host-offline"
+  | "no-room"
   | "dropped"
   | "cannot-open"
   | "rebuilding"
@@ -55,12 +57,14 @@ function stageFor(
   hostOffline: boolean,
   rebuilding: boolean,
   cannotOpen: boolean,
+  noRoom: boolean,
 ): Stage {
   if (refusal) return "blocked";
   if (socketState === "unauthorized") return "unauthorized";
   if (socketState === "disabled") return "disabled";
   if (socketState === "open") return !v3 || dcOpen ? "secured" : "securing";
   if (hostOffline) return "host-offline";
+  if (noRoom) return "no-room";
   if (socketState === "closed" || socketState === "error") return "dropped";
   if (cannotOpen) return "cannot-open";
   if (rebuilding) return "rebuilding";
@@ -119,6 +123,15 @@ function viewFor(
         body: slow
           ? "The link is still down. SPAWN D keeps retrying — nothing in the session is lost."
           : "The link dropped. SPAWN D is retrying automatically.",
+        icon: PlugZap,
+        tone: "text-warning",
+        ring: "ring-warning/40",
+        lines: ["flowing", "waiting"],
+      };
+    case "no-room":
+      return {
+        title: `Reconnecting${where}`,
+        body: HOST_FULL_MESSAGE,
         icon: PlugZap,
         tone: "text-warning",
         ring: "ring-warning/40",
@@ -199,6 +212,7 @@ export function ConnectingOverlay({
   sharedConnectionReady = false,
   rebuilding = false,
   cannotOpen = false,
+  noRoom = false,
   onRetry,
 }: {
   socketState: SocketState;
@@ -216,10 +230,21 @@ export function ConnectingOverlay({
   /** Three replacements of the host's connection in a row have not given it
    *  one that works (`DaemonSnapshot.cannotOpen`). */
   cannotOpen?: boolean;
+  /** The host's last answer was that it has no room for another connection. */
+  noRoom?: boolean;
   /** Replace the host's connection now: offered with `cannotOpen`. */
   onRetry?: () => void;
 }) {
-  const stage = stageFor(socketState, v3, dcOpen, refusal, hostOffline, rebuilding, cannotOpen);
+  const stage = stageFor(
+    socketState,
+    v3,
+    dcOpen,
+    refusal,
+    hostOffline,
+    rebuilding,
+    cannotOpen,
+    noRoom,
+  );
   const secured = stage === "secured";
 
   const [slow, setSlow] = useState(false);

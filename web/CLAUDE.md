@@ -162,6 +162,11 @@ from the catalogue. Every claim about spawnd survives a diff against
   does a ping or an error frame (#176). Retry, a pin change and a wake still
   try at once, without starting the wait over. A 4010 close reopens at once,
   but not twice in a row without a working connection in between.
+  The `rtc.status` codes it acts on are `RTC_STATUS_CODES_ACTED_ON` (the
+  whole list lives in `daemon/src`, mirrored in `server/spawn_server/ws/`):
+  `capacity` shows `HOST_FULL_MESSAGE` and retries on the backoff, never as a
+  refused offer, take-over or rebuild; `host_offline` is `unavailable`; any
+  other code, or none, behaves as a status without one always did.
   An owner that gives up a peer before its offer goes out says why on that
   socket, once per peer: `{"type": "rtc.abandon", "reason": …, "stage": …}`,
   the reason from `RTC_ABANDON_REASONS`, the stage that peer had reached from

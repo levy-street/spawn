@@ -16,9 +16,11 @@ import {
   CHANNEL_ROTATE_AFTER_REQUESTS,
   CONSUMER_REFUSED_MESSAGE,
   HOST_CONTROL_PROTOCOL,
+  HOST_FULL_MESSAGE,
   HostControlClient,
   RTC_ABANDON_REASONS,
   RTC_ABANDON_STAGES,
+  RTC_STATUS_CODES_ACTED_ON,
 } from "./hostControl";
 import {
   decodeEd25519PublicKeyWire,
@@ -2275,6 +2277,137 @@ describe("HostControlClient reconnect backoff", () => {
     expect(fresh.pc).not.toBe(pc);
     expect(fresh.offer.session_id).not.toBeUndefined();
     client.close();
+  });
+
+  /** The server answers the newest offer with `status`, and `code` if given. */
+  function answer(ws, offer, status: string, code?: string): void {
+    ws.receive({
+      type: "rtc.status",
+      session_id: offer.session_id,
+      status,
+      ...(code === undefined ? {} : { code }),
+      ...metadata,
+    });
+  }
+
+  /** A ready client whose socket was lost and redialled: its resume is out. */
+  async function resuming() {
+    const client = unsignedClient();
+    client.connect();
+    const { ws, pc, offer } = await acceptAndOffer();
+    const binding = { binding_nonce: "e".repeat(32), binding_generation: 4 };
+    ws.receive({
+      type: "rtc.status",
+      session_id: offer.session_id,
+      status: "connected",
+      ...binding,
+      ...metadata,
+    });
+    hello(pc);
+    ws.onclose?.({ code: 1012 });
+    delayUntilNextSocket();
+    const resumedWs = FakeWebSocket.instances.at(-1);
+    const resume = nextSent(resumedWs, "rtc.resume");
+    resumedWs.onopen?.();
+    resumedWs.receive({ type: "rtc.config", enabled: true, ice_servers: [], ...metadata });
+    await resume;
+    return { client, ws: resumedWs, offer, peers: FakePeerConnection.instances.length };
+  }
+
+  test("a host with no room says so, retries on the backoff, and is never a refusal", async () => {
+    const client = unsignedClient();
+    client.connect();
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const { ws, offer } = await acceptAndOffer();
+      answer(ws, offer, attempt % 2 === 0 ? "failed" : "unavailable", "capacity");
+      expect(client.getConnectionError()).toBe(HOST_FULL_MESSAGE);
+      // Not what a host that has not approved this device says.
+      expect(client.getOfferFailedAt()).toBe(0);
+      expect(client.getSignedRtcRefusal()).toBeNull();
+      expect(Math.abs(delayUntilNextSocket() - plainDelay(attempt))).toBeLessThanOrEqual(1);
+    }
+    // Still said while the next attempt is made, and gone when a peer says hello.
+    const { pc } = await acceptAndOffer();
+    expect(client.getConnectionError()).toBe(HOST_FULL_MESSAGE);
+    hello(pc);
+    expect(client.getState()).toBe("ready");
+    expect(client.getConnectionError()).toBeNull();
+    client.close();
+  });
+
+  test("a host with no room during a resume waits on the backoff, not a fresh offer at once", async () => {
+    const { client, ws, offer, peers } = await resuming();
+    answer(ws, offer, "unavailable", "capacity");
+    await settle();
+    expect(FakePeerConnection.instances).toHaveLength(peers);
+    expect(framesOf(ws, "rtc.offer")).toHaveLength(0);
+    expect(client.getConnectionError()).toBe(HOST_FULL_MESSAGE);
+    expect(delayUntilNextSocket()).toBeGreaterThan(0);
+    client.close();
+  });
+
+  test("host_offline is the server's word that no daemon is connected: handled as unavailable", async () => {
+    const client = unsignedClient();
+    client.connect();
+    for (const status of ["failed", "unavailable"]) {
+      const { ws, offer } = await acceptAndOffer();
+      answer(ws, offer, status, "host_offline");
+      expect(client.getOfferFailedAt()).toBe(0);
+      expect(client.getConnectionError()).toBeNull();
+      delayUntilNextSocket();
+    }
+    client.close();
+    // During a resume, as unavailable: a fresh offer at once on the same socket.
+    const resumed = await resuming();
+    answer(resumed.ws, resumed.offer, "unavailable", "host_offline");
+    await settle();
+    expect(framesOf(resumed.ws, "rtc.offer")).toHaveLength(1);
+    resumed.client.close();
+  });
+
+  test("not_approved, any other code, an unknown one and none behave exactly as before", async () => {
+    const client = unsignedClient();
+    client.connect();
+    const cases: Array<[string, string | undefined, boolean]> = [
+      ["failed", undefined, true],
+      ["failed", "not_approved", true],
+      ["failed", "a_code_from_the_future", true],
+      ["disabled", "capacity", true],
+      ["unavailable", undefined, false],
+      ["unavailable", "superseded", false],
+      ["unavailable", "a_code_from_the_future", false],
+    ];
+    for (const [attempt, [status, code, refused]] of cases.entries()) {
+      const { ws, offer } = await acceptAndOffer();
+      const before = client.getOfferFailedAt();
+      answer(ws, offer, status, code);
+      if (refused) expect(client.getOfferFailedAt()).toBeGreaterThanOrEqual(Math.max(1, before));
+      else expect(client.getOfferFailedAt()).toBe(before);
+      expect(client.getConnectionError()).toBeNull();
+      expect(Math.abs(delayUntilNextSocket() - plainDelay(attempt))).toBeLessThanOrEqual(1);
+    }
+    // And daemon_update_required still stops with its own message.
+    const { ws, offer } = await acceptAndOffer();
+    answer(ws, offer, "failed", "daemon_update_required");
+    expect(client.getState()).toBe("error");
+    expect(client.getConnectionError()).toBe(
+      "Update SPAWN D on this host to share its connection.",
+    );
+    const sockets = FakeWebSocket.instances.length;
+    jest.advanceTimersByTime(60_000);
+    expect(FakeWebSocket.instances).toHaveLength(sockets);
+    client.close();
+  });
+
+  test("the codes acted on are named in one list", () => {
+    expect([...RTC_STATUS_CODES_ACTED_ON]).toEqual([
+      "capacity",
+      "host_offline",
+      "daemon_update_required",
+    ]);
+    expect(HOST_FULL_MESSAGE).toBe(
+      "This host has no room for another connection right now. SPAWN D keeps trying.",
+    );
   });
 
   test("one 4010 reopens at once; a second in a row waits its turn", async () => {

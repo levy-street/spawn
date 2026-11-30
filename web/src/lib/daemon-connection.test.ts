@@ -9,7 +9,7 @@ import {
   STUCK_LEAD_MS,
   stuckBound,
 } from "./daemon-connection";
-import type { HostControlClient, HostControlState } from "./hostControl";
+import { HOST_FULL_MESSAGE, type HostControlClient, type HostControlState } from "./hostControl";
 
 class Bus {
   static instances = new Set<Bus>();
@@ -1630,6 +1630,31 @@ test("Retry replaces a connection that reads as ready, at once, and the text sta
   expect(root.retryCalls).toBe(1);
   expect(storedRow()?.count).toBe(4);
   expect(follower.getSnapshot().cannotOpen).toBe(true);
+});
+
+test("a host with no room for another connection is its answer: no take-over, no rebuild, nothing in the row", async () => {
+  jest.useFakeTimers();
+  Root.reaches = "open";
+  tab();
+  tab();
+  await within(() => roots.length === 1, 1_000);
+  // As HostControlClient reports a `capacity` answer: its text to show while
+  // it retries on its own backoff, never a refused offer.
+  const full = setInterval(() => {
+    roots[0].error = HOST_FULL_MESSAGE;
+    roots[0].setState("connecting");
+    roots[0].setState("open");
+  }, 2_000);
+  await advance(20 * 60_000, 500);
+  clearInterval(full);
+  expect(roots).toHaveLength(1);
+  expect(roots[0].rebuilds).toBe(0);
+  expect(storedRow()).toBeNull();
+  for (const each of connections) {
+    expect(each.getSnapshot().error).toBe(HOST_FULL_MESSAGE);
+    expect(each.getSnapshot().offerFailedAt).toBeUndefined();
+    expect(each.getSnapshot().refusal).toBeNull();
+  }
 });
 
 // Chrome runs the timers of a tab hidden for more than five minutes about once
