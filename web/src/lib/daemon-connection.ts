@@ -78,6 +78,20 @@ export const ROW_ENDS_AFTER_WORKING_MS = 5 * 60_000;
 // the person is told, with Retry (`DaemonSnapshot.cannotOpen`). The slow
 // attempts carry on at the bound for as long as the rules above allow them.
 export const CANNOT_OPEN_AFTER_REPLACEMENTS = 3;
+// Nothing else ever ages a connection (#184), and Chrome (from M153) refuses
+// a new data channel once the labels and protocols of the channels a peer
+// still holds pass 1 MiB, about 8,700 channels at this app's label size. So
+// the owner retires its own peer, by the same road as a rebuild, once it has
+// created this many channels on it or it has been ready this long, at a quiet
+// moment: no channel on it has carried data either way for `RETIRE_QUIET_MS`.
+// With no quiet moment it retires anyway at the second pair of limits. A
+// retirement is not a failure: it is not counted in the row, and it waits
+// while the row has a replacement for failure in it.
+export const RETIRE_AFTER_CHANNELS = 4_000;
+export const RETIRE_AFTER_READY_MS = 20 * 60 * 60_000;
+export const RETIRE_QUIET_MS = 30_000;
+export const RETIRE_ANYWAY_AFTER_CHANNELS = 6_000;
+export const RETIRE_ANYWAY_AFTER_READY_MS = 24 * 60 * 60_000;
 // How recent the server's word that the host is online must be to count.
 const HOST_CONFIRMED_MS = 75_000;
 // An offer refused this recently (a device the host has not approved, say) is
@@ -187,6 +201,12 @@ export class SharedDaemonConnection implements DaemonConnection {
   private answeredAt = 0;
   private troubleAt = 0;
   private readySince = 0;
+  // Owner only, for the peer of `peerGeneration`: the channels created on it,
+  // when it first became ready, and when a channel on it last carried data.
+  private peerGeneration: string | null = null;
+  private channelsCreated = 0;
+  private peerReadyAt = 0;
+  private trafficAt = 0;
   private scheduler = new DaemonSendScheduler();
   private heartbeat: ReturnType<typeof setInterval>;
   private closed = false;
@@ -254,6 +274,7 @@ export class SharedDaemonConnection implements DaemonConnection {
           if (now - (this.leases.get(entry.tab) ?? 0) > VIEW_LEASE_MS) this.closeOwned(id);
         }
         this.endRowIfWorking(now);
+        this.retireIfOld(now);
         if (this.stuck(now)) this.takeOver();
       }
     }, this.timing.heartbeatMs);
@@ -409,7 +430,11 @@ export class SharedDaemonConnection implements DaemonConnection {
     this.rebuilding = false;
     this.watch = new ChannelOpenWatch(
       {
-        openProbe: (label) => root.createDeviceChannel(label),
+        openProbe: (label) => {
+          const probe = root.createDeviceChannel(label);
+          this.channelsCreated += 1;
+          return probe;
+        },
         ready: () => root.getState() === "ready",
         ping: (timeoutMs) => root.ping({ timeoutMs }),
         mayRebuild: () => this.root === root && this.replacementDue(Date.now()),
@@ -545,6 +570,33 @@ export class SharedDaemonConnection implements DaemonConnection {
     return count;
   }
 
+  /** Owner only: replace a working peer before it is old (`RETIRE_*`). */
+  private retireIfOld(now: number): void {
+    const root = this.root;
+    if (!root || root.getState() !== "ready" || !this.peerReadyAt) return;
+    // A replacement for failure is under way, or its row has not ended: the
+    // retirement waits rather than replace the connection outside the bound.
+    if (this.rebuilding || this.takingOver || this.readTakeovers(now).count) return;
+    const created = this.channelsCreated;
+    const readyFor = now - this.peerReadyAt;
+    const quiet = now - Math.max(this.trafficAt, this.peerReadyAt) >= RETIRE_QUIET_MS;
+    const old = created >= RETIRE_AFTER_CHANNELS || readyFor >= RETIRE_AFTER_READY_MS;
+    const overdue =
+      created >= RETIRE_ANYWAY_AFTER_CHANNELS || readyFor >= RETIRE_ANYWAY_AFTER_READY_MS;
+    if (!(old && quiet) && !overdue) return;
+    const byChannels = quiet
+      ? created >= RETIRE_AFTER_CHANNELS
+      : created >= RETIRE_ANYWAY_AFTER_CHANNELS;
+    const limit = byChannels
+      ? `${created.toLocaleString("en-US")} channels created on it`
+      : `ready for ${Math.floor(readyFor / 3_600_000)} hours`;
+    if (!root.rebuildPeer()) return;
+    console.warn(
+      `SPAWN D: host ${root.hostId}: retiring its connection before it is old (${limit}` +
+        `${quiet ? ", at a quiet moment" : ", with no quiet moment"}); making a new connection.`,
+    );
+  }
+
   /** Owner only: end the row once the connection has demonstrably worked for
    *  `ROW_ENDS_AFTER_WORKING_MS` since its last action. */
   private endRowIfWorking(now: number): void {
@@ -616,6 +668,15 @@ export class SharedDaemonConnection implements DaemonConnection {
       this.rebuilding = false;
     if (root.getState() !== "ready") this.readySince = 0;
     else if (!this.readySince) this.readySince = Date.now();
+    // A new peer starts its age and its count of channels from nothing; one
+    // that ICE recovery kept (the same generation) keeps both.
+    if (root.getConnectionGeneration() !== this.peerGeneration) {
+      this.peerGeneration = root.getConnectionGeneration();
+      this.channelsCreated = 0;
+      this.peerReadyAt = 0;
+      this.trafficAt = 0;
+    }
+    if (root.getState() === "ready" && !this.peerReadyAt) this.peerReadyAt = Date.now();
     const row = this.readTakeovers(Date.now());
     const cannotOpen = row.count >= CANNOT_OPEN_AFTER_REPLACEMENTS && this.answeredAt <= row.at;
     const offerFailedAt = root.getOfferFailedAt();
@@ -776,6 +837,7 @@ export class SharedDaemonConnection implements DaemonConnection {
         return;
       try {
         const dc = root.createDeviceChannel(message.label);
+        this.channelsCreated += 1;
         const entry: OwnedChannel = {
           channel: dc,
           tab: message.from,
@@ -795,6 +857,7 @@ export class SharedDaemonConnection implements DaemonConnection {
             (typeof data !== "string" && !(data instanceof ArrayBuffer))
           )
             return;
+          this.trafficAt = Date.now();
           if (!entry.heard) {
             entry.heard = true;
             this.watch?.answered(id);
@@ -860,6 +923,7 @@ export class SharedDaemonConnection implements DaemonConnection {
         return;
       }
       entry.sendSequence = message.sequence;
+      this.trafficAt = Date.now();
       try {
         this.scheduler.enqueue(entry.channel, message.data, () =>
           this.reply(entry, id, { type: "channel-ack", sequence: message.sequence }),

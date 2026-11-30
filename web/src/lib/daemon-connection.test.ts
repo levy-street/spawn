@@ -3,6 +3,11 @@ import { CHANNEL_WATCH_TIMING, type ChannelWatchTiming } from "./channel-watch";
 import { DaemonSendScheduler, RemoteDaemonChannel } from "./daemon-channel";
 import {
   type DaemonSnapshot,
+  RETIRE_AFTER_CHANNELS,
+  RETIRE_AFTER_READY_MS,
+  RETIRE_ANYWAY_AFTER_CHANNELS,
+  RETIRE_ANYWAY_AFTER_READY_MS,
+  RETIRE_QUIET_MS,
   ROW_ENDS_AFTER_WORKING_MS,
   SharedDaemonConnection,
   STUCK_LEAD_CAP_MS,
@@ -1655,6 +1660,118 @@ test("a host with no room for another connection is its answer: no take-over, no
     expect(each.getSnapshot().offerFailedAt).toBeUndefined();
     expect(each.getSnapshot().refusal).toBeNull();
   }
+});
+
+// Retiring a connection before it is old (#184, #186).
+/** Open and close terminal channels from `tab` until the owner has created
+ *  `total` on the peer, as views opening and closing over a long day do. */
+async function spendUntil(tab: SharedDaemonConnection, root: Root, total: number) {
+  while (root.asked.length < total) {
+    const batch = Math.min(200, total - root.asked.length);
+    const views = Array.from({ length: batch }, () => tab.createChannel(label("pty")));
+    for (let turn = 0; turn < 6; turn++) await Promise.resolve();
+    for (const view of views) view.close();
+    for (let turn = 0; turn < 6; turn++) await Promise.resolve();
+  }
+  expect(root.asked.length).toBe(total);
+}
+/** A terminal whose shell keeps printing: data on one of the peer's channels
+ *  every few seconds. */
+async function busyShell(tab: SharedDaemonConnection, root: Root) {
+  const view = tab.createChannel(label("pty"));
+  await within(() => view.readyState === "open", 1_000);
+  const channel = root.channels.at(-1)!;
+  const printing = setInterval(() => channel.onmessage?.({ data: "output" }), 5_000);
+  return () => clearInterval(printing);
+}
+
+test("a peer that has created 4,000 channels is retired once, at a quiet moment, and it is no failure", async () => {
+  const { follower, root } = await readyPair();
+  const seen: DaemonSnapshot[] = [];
+  follower.subscribe(() => seen.push(follower.getSnapshot()));
+  const before = root.generation;
+  await spendUntil(follower, root, RETIRE_AFTER_CHANNELS - 1);
+  await advance(RETIRE_QUIET_MS + 5_000, 500);
+  expect(root.rebuilds).toBe(0);
+  await spendUntil(follower, root, RETIRE_AFTER_CHANNELS);
+  await advance(2_500, 500);
+  expect(root.rebuilds).toBe(1);
+  expect(String(warn.mock.calls.at(-1)?.[0])).toBe(
+    "SPAWN D: host host-under-test: retiring its connection before it is old " +
+      "(4,000 channels created on it, at a quiet moment); making a new connection.",
+  );
+  // Views open again on the new peer, as after any rebuild.
+  await within(
+    () => follower.getSnapshot().state === "ready" && follower.getSnapshot().generation !== before,
+    1_000,
+  );
+  root.daemon = speaks;
+  const heard = heardOn(follower.createChannel(label("ctl")));
+  await within(() => heard.length === 1, 1_000);
+  // Not counted, not told, not shown as a rebuild; and the new peer starts
+  // its count from nothing.
+  expect(storedRow()).toBeNull();
+  expect(seen.some((snapshot) => snapshot.cannotOpen || snapshot.rebuilding)).toBe(false);
+  await advance(10 * 60_000, 500);
+  expect(root.rebuilds).toBe(1);
+  expect(warn).toHaveBeenCalledTimes(1);
+});
+
+test("with no quiet moment a peer waits for one past 4,000 channels, and is retired anyway at 6,000", async () => {
+  const { follower, root } = await readyPair();
+  const stop = await busyShell(follower, root);
+  await spendUntil(follower, root, RETIRE_AFTER_CHANNELS + 500);
+  await advance(10 * 60_000, 500);
+  expect(root.rebuilds).toBe(0);
+  await spendUntil(follower, root, RETIRE_ANYWAY_AFTER_CHANNELS - 1);
+  await advance(10_000, 500);
+  expect(root.rebuilds).toBe(0);
+  await spendUntil(follower, root, RETIRE_ANYWAY_AFTER_CHANNELS);
+  await advance(2_500, 500);
+  expect(root.rebuilds).toBe(1);
+  expect(String(warn.mock.calls.at(-1)?.[0])).toContain(
+    "(6,000 channels created on it, with no quiet moment)",
+  );
+  stop();
+});
+
+test("a peer ready for 20 hours is retired at a quiet moment; one never quiet, at 24", async () => {
+  const quiet = await readyPair();
+  await advance(RETIRE_AFTER_READY_MS - 60_000, 5_000);
+  expect(quiet.root.rebuilds).toBe(0);
+  await advance(65_000, 5_000);
+  expect(quiet.root.rebuilds).toBe(1);
+  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(ready for 20 hours, at a quiet moment)");
+  for (const connection of connections.splice(0)) connection.close();
+  roots.length = 0;
+  warn.mockClear();
+
+  const busy = await readyPair();
+  const stop = await busyShell(busy.follower, busy.root);
+  await advance(RETIRE_ANYWAY_AFTER_READY_MS - 60_000, 5_000);
+  expect(busy.root.rebuilds).toBe(0);
+  await advance(65_000, 5_000);
+  expect(busy.root.rebuilds).toBe(1);
+  expect(String(warn.mock.calls.at(-1)?.[0])).toContain(
+    "(ready for 24 hours, with no quiet moment)",
+  );
+  expect(storedRow()).toBeNull();
+  stop();
+});
+
+test("a peer is not retired while the row has a replacement for failure in it", async () => {
+  const { follower, root } = await readyPair();
+  // A rebuild a moment ago, by this tab or another: the row has not ended.
+  const row = `1:${Date.now()}`;
+  localStorage.setItem(ROW, row);
+  await spendUntil(follower, root, RETIRE_ANYWAY_AFTER_CHANNELS);
+  await advance(RETIRE_QUIET_MS + 60_000, 500);
+  expect(root.rebuilds).toBe(0);
+  // Once the row reads as none (here it ages out), the retirement goes ahead,
+  // and adds nothing to the row.
+  await advance(20 * 60_000, 500);
+  expect(root.rebuilds).toBe(1);
+  expect(localStorage.getItem(ROW)).toBe(row);
 });
 
 // Chrome runs the timers of a tab hidden for more than five minutes about once

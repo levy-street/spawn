@@ -174,6 +174,19 @@ replaces the connection at once, even one that reads as ready. The slow
 attempts go on at the bound for as long as the rules above allow them, and
 the text goes the moment a channel is answered.
 
+Nothing else ever ages a connection, and Chrome refuses a new data channel
+once the labels and protocols of the channels a peer still holds pass 1 MiB,
+about 8,700 channels at this app's label size (#184). So the browser's owner
+tab retires its own peer, by the same road as a rebuild, once it has created
+4,000 channels on it or the peer has been ready for 20 hours, at a quiet
+moment: no channel on it has carried data either way for 30 seconds. With no
+quiet moment it retires the peer anyway at 6,000 channels or 24 hours. A
+retirement is not a failure: it is not counted in the row, shows neither
+replacement text, and waits while the row has a replacement for failure in
+it. It logs one console line naming the host and the limit reached, and views
+attach again as after any rebuild. The phone needs no such rule: it gives its
+connection up whenever the app leaves the foreground.
+
 `signalling_lost` and `rebound` describe the daemon's control socket to the
 server, not the peer, which survives both by design; clients do not act on
 them. They act on the `unavailable` that ends a binding whose daemon did not
