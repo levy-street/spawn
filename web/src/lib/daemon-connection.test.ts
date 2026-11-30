@@ -3,7 +3,9 @@ import { CHANNEL_WATCH_TIMING, type ChannelWatchTiming } from "./channel-watch";
 import { DaemonSendScheduler, RemoteDaemonChannel } from "./daemon-channel";
 import {
   type DaemonSnapshot,
+  ROW_ENDS_AFTER_WORKING_MS,
   SharedDaemonConnection,
+  STUCK_LEAD_CAP_MS,
   STUCK_LEAD_MS,
   stuckBound,
 } from "./daemon-connection";
@@ -810,7 +812,7 @@ test("a reattach burst bigger than an old daemon's accept queue is slow, not a w
   await within(() => reattached.every((heard) => heard.length === 1));
   expect(root.probes()).toHaveLength(2);
   // ... and once it has passed, the probes find the acceptor alive.
-  await advance(T.rebuildBackoffMs);
+  await advance(stuckBound(1));
   const later = burst();
   await within(() => later.every((heard) => heard.length === 1));
   await advance(2 * WEDGE_TO_REBUILD);
@@ -884,9 +886,10 @@ test("a terminal's channel that cannot be created while a probe's could be: rebu
   const rebuiltAt = performance.now();
   await within(() => follower.getSnapshot().state === "ready", 1_000);
   // The fresh peer has the same fault: every open is closed at once, as
-  // before, and nothing else happens until the backoff has passed.
+  // before, and nothing else happens until the bound for a second
+  // replacement in a row has passed.
   root.cannotCreate = "terminals";
-  while (performance.now() - rebuiltAt < T.rebuildBackoffMs - 1_000) {
+  while (performance.now() - rebuiltAt < stuckBound(1) - 1_000) {
     const view = follower.createChannel(label("ctl"));
     await within(() => view.readyState === "closed", 1_000);
     await advance(500);
@@ -1315,9 +1318,15 @@ test("two tabs on a link that never comes up pass the lead at a falling rate, ne
   expect(gaps.length).toBeLessThanOrEqual(7);
   for (const [n, gap] of gaps.entries()) expect(gap).toBeGreaterThanOrEqual(stuckBound(n));
   expect(roots.slice(0, -1).every((root) => root.closed)).toBe(true);
-  // A link that works ends the row, and a working link is left alone.
+  // A link that works is left alone, and once it has worked for five
+  // minutes, a channel answered on it, the row ends.
   const count = roots.length;
-  roots[count - 1].setState("ready");
+  const working = roots[count - 1];
+  working.daemon = speaks;
+  working.setState("ready");
+  await within(() => connections.every((each) => each.getSnapshot().state === "ready"), 1_000);
+  const heard = heardOn(connections[0].createChannel(label("ctl")));
+  await within(() => heard.length === 1, 1_000);
   await advance(30 * 60_000, 500);
   expect(roots).toHaveLength(count);
   expect(localStorage.getItem("spawn.daemon.takeover:account:host")).toBeNull();
@@ -1406,6 +1415,165 @@ test("a link whose offers the host keeps refusing is not taken over; one gone qu
   const quiet = performance.now();
   await within(() => roots.length === 2, 60_000);
   expect(performance.now() - quiet).toBeGreaterThanOrEqual(STUCK_LEAD_MS);
+});
+
+// One row for every replacement of a host's connection that is not working:
+// take-overs, the watch's rebuilds and a person's Retry (#186).
+const ROW = "spawn.daemon.takeover:account:host";
+function storedRow(): { count: number; at: number } | null {
+  const stored = localStorage.getItem(ROW);
+  if (stored === null) return null;
+  const [count, at] = stored.split(":").map(Number);
+  return { count, at };
+}
+/** Open terminal channels from `tab` until `until` holds or `ms` pass, as a
+ *  view does that keeps retrying; each one is closed at once on a peer that
+ *  cannot create channels. */
+async function keepOpening(tab: SharedDaemonConnection, ms: number, until = () => false) {
+  const end = Date.now() + ms;
+  while (Date.now() < end && !until()) {
+    if (tab.getSnapshot().state === "ready") tab.createChannel(label("ctl"));
+    await advance(2_000, 500);
+  }
+}
+
+test("a rebuild, the owner then starting its link afresh, and a rebuild again are paced as one row", async () => {
+  jest.useFakeTimers();
+  // The owner judges its own link; the waiting tab hears nothing from the server.
+  tab();
+  const waiting = tab(unheard);
+  await within(() => waiting.getSnapshot().state === "ready", 1_000);
+  const first = roots[0];
+  first.daemon = speaks;
+  // The peer cannot create a channel while ready: rebuilt at once, the first
+  // in the row; and its replacement never comes up.
+  first.cannotCreate = "ready";
+  first.readyAfterRebuild = false;
+  waiting.createChannel(label("ctl"));
+  await advance(10, 1);
+  expect(first.rebuilds).toBe(1);
+  const rebuilt = storedRow();
+  expect(rebuilt?.count).toBe(1);
+  // The owner starts a new connection itself, but only once the bound for a
+  // second in a row has passed since the rebuild, not thirty seconds after.
+  await within(() => roots.length === 2, stuckBound(1) + 5_000);
+  expect(Date.now() - (rebuilt?.at ?? 0)).toBeGreaterThanOrEqual(stuckBound(1));
+  const restarted = storedRow();
+  expect(restarted?.count).toBe(2);
+  // The new connection, under a new watch, cannot create channels either:
+  // its first rebuild is the third in the row, and waits for it.
+  const second = roots[1];
+  await within(() => waiting.getSnapshot().generation === second.generation, 1_000);
+  second.daemon = speaks;
+  second.cannotCreate = "ready";
+  await keepOpening(waiting, stuckBound(2) - 3_000);
+  expect(second.rebuilds).toBe(0);
+  await keepOpening(waiting, 10_000, () => second.rebuilds > 0);
+  expect(second.rebuilds).toBe(1);
+  expect(Date.now() - (restarted?.at ?? 0)).toBeGreaterThanOrEqual(stuckBound(2));
+  expect(storedRow()?.count).toBe(3);
+  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(3 in a row)");
+});
+
+test("a waiting tab's take-over right after the owner's rebuild waits the bound the rebuild set", async () => {
+  jest.useFakeTimers();
+  // Only the waiting tab hears the server say the host is online.
+  tab(unheard);
+  const waiting = tab();
+  await within(() => waiting.getSnapshot().state === "ready", 1_000);
+  const first = roots[0];
+  first.cannotCreate = "ready";
+  first.readyAfterRebuild = false;
+  waiting.createChannel(label("ctl"));
+  await advance(10, 1);
+  expect(first.rebuilds).toBe(1);
+  const rebuiltAt = storedRow()?.at ?? 0;
+  await advance(stuckBound(1) - 3_000, 500);
+  expect(roots).toHaveLength(1);
+  await within(() => roots.length === 2, 6_000);
+  expect(Date.now() - rebuiltAt).toBeGreaterThanOrEqual(stuckBound(1));
+  expect(storedRow()?.count).toBe(2);
+});
+
+test("rebuilds for a fault each new peer has back off by the row: one, two, four, eight, then ten minutes", async () => {
+  const { follower, root } = await readyPair();
+  root.daemon = speaks;
+  // Every peer, the replacements too, cannot create a terminal's channel.
+  const rebuildPeer = root.rebuildPeer.bind(root);
+  const rebuiltAt: number[] = [];
+  root.rebuildPeer = () => {
+    const rebuilt = rebuildPeer();
+    if (rebuilt) rebuiltAt.push(Date.now());
+    root.cannotCreate = "terminals";
+    return rebuilt;
+  };
+  root.cannotCreate = "terminals";
+  await keepOpening(follower, 40 * 60_000);
+  const gaps = rebuiltAt.slice(1).map((at, n) => at - rebuiltAt[n]);
+  expect(gaps.length).toBeGreaterThanOrEqual(5);
+  for (const [n, gap] of gaps.entries()) {
+    expect(gap).toBeGreaterThanOrEqual(stuckBound(n + 1));
+    expect(gap).toBeLessThan(stuckBound(n + 1) + 3_000);
+  }
+  expect(gaps.slice(4).every((gap) => gap >= STUCK_LEAD_CAP_MS)).toBe(true);
+});
+
+test("the row ends after five working minutes: not on becoming ready, and a suspicion starts them again", async () => {
+  const { follower, root } = await readyPair();
+  root.daemon = speaks;
+  root.cannotCreate = "ready";
+  follower.createChannel(label("ctl"));
+  await within(() => root.rebuilds === 1, 1_000);
+  await within(() => follower.getSnapshot().state === "ready", 1_000);
+  // Ready and quiet for longer than five minutes, but no channel has been
+  // answered on it: that says nothing about whether one opens.
+  await advance(ROW_ENDS_AFTER_WORKING_MS + 30_000, 500);
+  expect(storedRow()?.count).toBe(1);
+  // A slow session: its channel is suspected after ten seconds, and the
+  // probe is answered at once, which stands the watch down.
+  root.daemon = (dc) => {
+    if (dc.label.startsWith("spawn.host.ctl/")) speaks(dc);
+  };
+  follower.createChannel(label("ctl"));
+  await within(() => root.probes().length === 1);
+  await advance(ROW_ENDS_AFTER_WORKING_MS - 5_000, 500);
+  expect(storedRow()?.count).toBe(1);
+  await advance(10_000, 500);
+  expect(storedRow()).toBeNull();
+  expect(root.rebuilds).toBe(1);
+});
+
+test("a row a tab on older page code wrote is honoured, and what this one writes it can read", async () => {
+  const { follower, root } = await readyPair();
+  // Two take-overs in a row by a tab on older page code, the last one just
+  // now, in the format it writes.
+  localStorage.setItem(ROW, `2:${Date.now()}`);
+  const writtenAt = Date.now();
+  root.daemon = speaks;
+  root.cannotCreate = "ready";
+  await keepOpening(follower, stuckBound(2) - 3_000);
+  expect(root.rebuilds).toBe(0);
+  await keepOpening(follower, 10_000, () => root.rebuilds > 0);
+  expect(root.rebuilds).toBe(1);
+  expect(Date.now() - writtenAt).toBeGreaterThanOrEqual(stuckBound(2));
+  expect(localStorage.getItem(ROW)).toMatch(/^3:\d+$/);
+});
+
+test("a person's Retry is never held back by the bound, and counts in the row", async () => {
+  const { follower, root } = await readyPair();
+  // Three replacements in a row, the last just now: the next would wait four minutes.
+  localStorage.setItem(ROW, `3:${Date.now()}`);
+  const asked = Date.now();
+  follower.retry();
+  await advance(10, 1);
+  expect(root.retryCalls).toBe(1);
+  expect(storedRow()?.count).toBe(4);
+  expect((storedRow()?.at ?? 0) - asked).toBeLessThanOrEqual(2);
+  // An approval retry that finds nothing refused is not one.
+  follower.retry(true);
+  await advance(10, 1);
+  expect(root.retryCalls).toBe(1);
+  expect(storedRow()?.count).toBe(4);
 });
 
 // Chrome runs the timers of a tab hidden for more than five minutes about once

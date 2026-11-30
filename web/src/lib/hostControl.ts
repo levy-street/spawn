@@ -2066,7 +2066,12 @@ export class HostControlClient {
     pc.onconnectionstatechange = () => {
       if (this.sessionId !== sessionId || this.pc !== pc) return;
       if (pc.connectionState === "connected") {
-        this.connectionWorks();
+        // Connected alone shows nothing works: a peer can connect while its
+        // daemon never says hello, and its deadline then redialled about
+        // every fifteen seconds for ever. A peer whose daemon has already
+        // said hello and that connects again (an ICE restart, which brings
+        // no new hello) has shown it.
+        if (this.helloReceived) this.connectionWorks();
         if (
           this.options.deviceConnection &&
           this.capabilities.size &&
@@ -3031,9 +3036,10 @@ export class HostControlClient {
 
   /**
    * Evidence that the connection works: the daemon's hello, a resume the
-   * server confirmed, or the peer reaching connected. Only this restarts the
-   * reconnect backoff. A deliberate restart (Retry, a pin change, a wake) may
-   * still try at once, but leaves the schedule where it was.
+   * server confirmed, or a peer that has said hello connecting again. A peer
+   * merely reaching connected is not. Only this restarts the reconnect
+   * backoff. A deliberate restart (Retry, a pin change, a wake) may still try
+   * at once, but leaves the schedule where it was.
    */
   private connectionWorks(): void {
     this.reconnectAttempt = 0;

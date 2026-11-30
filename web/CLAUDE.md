@@ -135,17 +135,26 @@ from the catalogue. Every claim about spawnd survives a diff against
   `lib/channel-watch.ts` probes a peer whose daemon-first channels go
   unanswered and has `HostControlClient.rebuildPeer` replace it, and replaces
   one on which the browser cannot create a channel while it is ready at once,
-  without a probe (#184), under the same backoff. A link that an
+  without a probe (#184). A link that an
   owner of any page-code age keeps announcing without it ever becoming usable
   gets a fresh attempt from a visible tab (`stuck` in `lib/daemon-connection.ts`):
   a waiting tab takes the lock, the owner replaces its own connection. Only on
-  the server's recent word that the host is online, and with a backoff every
-  tab shares. A snapshot whose owner's name does not end in its term comes from
+  the server's recent word that the host is online. A snapshot whose owner's
+  name does not end in its term comes from
   a deposed tab on page code from before #101 and is never followed.
+  Those rebuilds and take-overs, and Retry, count in one row in local storage
+  (`spawn.daemon.takeover:<key>`, `<count>:<when>`, the format older page code
+  shares) and wait on one bound, `stuckBound(count)` after the row's last
+  action: 30 s doubling to 10 minutes; Retry never waits. A new owner, root or
+  watch inherits it. The row ends only after five minutes of a ready
+  connection on which a daemon-first channel was answered since its last
+  action, with no suspicion since; becoming ready does not end it.
   The owner's signalling socket (`/ws/host`, in `lib/hostControl.ts`) waits
   longer after each failed attempt, up to 30 seconds, and starts the wait
   over only once the connection has worked: the daemon's hello, a resume the
-  server confirmed, or the peer connecting. Being accepted proves nothing —
+  server confirmed, or a peer that has said hello connecting again after an
+  ICE restart. A peer merely connecting is not enough, and being accepted
+  proves nothing —
   the server sends `rtc.config` at once, daemon or no daemon — and neither
   does a ping or an error frame (#176). Retry, a pin change and a wake still
   try at once, without starting the wait over. A 4010 close reopens at once,

@@ -70,10 +70,11 @@ sees a stuck link takes the lock, as from a silent owner, whatever page code
 the owner runs. An owner that sees its own keeps the lock and replaces its
 connection, under the same term with the epoch moved on; giving the lock up
 would hand it to the tab that has waited longest, as likely as not a hidden
-one on older page code. Each take-over in a row doubles the wait, to at most
-ten minutes. Every tab reads the row from local storage and writes it under a
-lock of its own, so one tab acts per wait; it ends when the link becomes
-ready, and a row twenty minutes old counts as none. Where local storage cannot
+one on older page code. A take-over counts in the browser's one row of
+replacements (below) and waits on its bound: thirty seconds after the row's
+last action, doubling with each one in a row, to at most ten minutes. Every
+tab reads the row from local storage and writes a take-over under a lock of
+its own, so one tab acts per wait. Where local storage cannot
 be used, the term and the row stay with the tab, and each tab backs off on its
 own. A host the server calls offline, a network down for everyone (the host
 list stops refreshing) and a machine that slept (the sleep is not counted)
@@ -127,11 +128,14 @@ included, would pass 1 MiB with the new one's), so the holder replaces the
 peer at once (within the backoff below), without a probe, whose shorter label
 could still fit. That goes for a terminal's channels, a tool's and a probe's
 alike, in the browser's owner tab and in the phone's host worker; a creation
-refused because the peer is not ready says nothing. One proof at a time;
-rebuilds for these reasons are at least thirty seconds apart, each one in a
-run doubling that to at most five minutes, and a run ends only when the
-replacement has gone five minutes without a suspicion: views reattaching and
-being answered after a rebuild say nothing about whether the fault returns. Each rebuild logs one
+refused because the peer is not ready says nothing. One proof at a time. In
+the browser a rebuild counts in the one row of replacements (below) and waits
+on its bound, which a new owner tab or a new connection inherits: thirty
+seconds after the row's last action, doubling with each replacement in a row,
+to at most ten minutes. The phone's worker keeps a run of its own: rebuilds at
+least thirty seconds apart, each one in a run doubling that to at most five
+minutes, the run ending once the replacement has gone five minutes without a
+suspicion. Each rebuild logs one
 line naming the host and what each step found (how long it waited, or that a
 channel could not be created), and nothing a terminal carries: the browser
 console, the phone's device log. The phone's terminal Diagnostics sheet shows
@@ -144,6 +148,21 @@ current daemon its hello also makes the daemon publish one content-free
 `rtc.status connected` for the device's binding through the server; nothing
 else about the watch reaches the server beyond the rebuild's `rtc.close` and
 offer.
+
+The browser counts every replacement of a host's connection that is not
+working in one row: a take-over, the owner tab's rebuild, and Retry (which a
+pin change that alters a host's approval also sends). The row is kept in local
+storage as `<count>:<when>`, the format tabs on older page code read and write
+too, so a new owner tab, a new connection and a new watch inherit it instead
+of starting from nothing, and a rebuild followed by a take-over, or the
+reverse, is paced as two in a row. Each replacement waits thirty seconds after
+the row's last action, doubling with each one in a row, to at most ten
+minutes; Retry never waits, and counts. The row ends when the connection has
+demonstrably worked for five minutes: ready, a channel the daemon speaks on
+first answered since the row's last action, and no suspicion or replacement
+since. Becoming ready is not enough, since a peer can be ready while no
+channel opens on it, though a tab still open on older page code ends the row
+whenever the link becomes ready. A row twenty minutes old counts as none.
 
 `signalling_lost` and `rebound` describe the daemon's control socket to the
 server, not the peer, which survives both by design; clients do not act on

@@ -2130,15 +2130,69 @@ describe("HostControlClient reconnect backoff", () => {
     client.close();
   });
 
-  test("the peer reaching connected restarts the schedule", async () => {
+  test("a peer reaching connected restarts the schedule only once its daemon has said hello", async () => {
     const client = unsignedClient();
     client.connect();
     await refuseOffers(3);
+    // Connected, and no hello: nothing shows the connection works.
     const { pc } = await acceptAndOffer();
     pc.connectionState = "connected";
     pc.onconnectionstatechange?.();
     pc.channel.onclose?.();
+    expect(Math.abs(delayUntilNextSocket() - plainDelay(3))).toBeLessThanOrEqual(1);
+
+    // A peer that said hello, then lost its socket twice (the peer kept),
+    // and connects again after an ICE restart, which brings no new hello:
+    // that peer works, and the schedule starts over.
+    const second = await acceptAndOffer();
+    hello(second.pc);
+    for (let lost = 0; lost < 2; lost += 1) {
+      FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
+      expect(Math.abs(delayUntilNextSocket() - plainDelay(lost))).toBeLessThanOrEqual(1);
+    }
+    second.pc.connectionState = "disconnected";
+    second.pc.onconnectionstatechange?.();
+    second.pc.connectionState = "connected";
+    second.pc.onconnectionstatechange?.();
+    FakeWebSocket.instances.at(-1).onclose?.({ code: 1006 });
     expect(Math.abs(delayUntilNextSocket() - plainDelay(0))).toBeLessThanOrEqual(1);
+    client.close();
+  });
+
+  test("a device's peer that connects and never says hello does not restart the schedule: the redials spread out to the cap", async () => {
+    // Every peer now has a deadline (15 s). When connecting restarted the
+    // schedule, such a host was redialled about every 15 s for ever.
+    const signed = await signedRtcTrust();
+    const client = new HostControlClient(hostId, {
+      deviceConnection: true,
+      reconnectRandom: () => 0.5,
+      resolveSignedRtcTrust: async () => ({ mode: "signed", capability: signed.trust }),
+    });
+    client.connect();
+    const waits: number[] = [];
+    for (let attempt = 0; attempt < 9; attempt += 1) {
+      const ws = FakeWebSocket.instances.at(-1);
+      const offered = nextSent(ws, "rtc.offer");
+      ws.onopen?.();
+      ws.receive({
+        type: "rtc.config",
+        enabled: true,
+        ice_servers: [],
+        ice_transport_policy: "all",
+        ...v2,
+      });
+      await offered;
+      const pc = FakePeerConnection.instances.at(-1);
+      pc.connectionState = "connected";
+      pc.onconnectionstatechange?.();
+      expect(client.getState()).not.toBe("ready");
+      // Given up at its deadline; the next socket after the schedule's wait.
+      waits.push(delayUntilNextSocket() - 15_000);
+    }
+    expect(waits.map((wait, attempt) => Math.abs(wait - plainDelay(attempt)) <= 1)).toEqual(
+      Array(9).fill(true),
+    );
+    expect(Math.max(...waits)).toBeGreaterThanOrEqual(29_999);
     client.close();
   });
 
