@@ -1141,6 +1141,117 @@ async def test_register_reconciles_success_and_previous_binary_failure(client):
         assert host.update_error == "restarted on the previous binary"
 
 
+async def _register_on(host_id: str, user_id: str, daemon_tree: str | None) -> None:
+    payload: dict[str, Any] = {"type": "register", "self_update": True}
+    if daemon_tree is not None:
+        payload["daemon_tree"] = daemon_tree
+    ws = FakeDaemonWebSocket()
+    ws.queue_text(payload)
+    ws.queue_disconnect()
+    await daemon_ws(ws, token=auth.issue_daemon_token(host_id, user_id))  # type: ignore[arg-type]
+
+
+async def _update_fields(
+    host_id: str,
+) -> tuple[str | None, str | None, str | None, datetime | None]:
+    async with get_sessionmaker()() as session:
+        host = await session.get(Host, host_id)
+        assert host is not None
+        requested_at = host.update_requested_at
+        if requested_at is not None and requested_at.tzinfo is None:
+            # SQLite returns the stored UTC time without its zone.
+            requested_at = requested_at.replace(tzinfo=UTC)
+        return host.update_state, host.update_tree, host.update_error, requested_at
+
+
+async def test_register_on_the_offered_tree_settles_an_update_already_marked_failed(client):
+    """Issue #191: the release's own server restart makes every daemon
+    reconnect, so a daemon still downloading registers once on its old tree
+    and the update is marked failed. When the download finishes it registers
+    on the tree it was offered: that settles the update, whatever the row says.
+    """
+    user_id, _ = await _signup(client, "ws-daemon-update-late@example.com")
+    host_id = await _create_host(user_id)
+    old_tree, offered_tree = "a" * 40, "b" * 40
+    await _register_on(host_id, user_id, old_tree)
+    async with get_sessionmaker()() as session:
+        host = await session.get(Host, host_id)
+        assert host is not None
+        host.update_state = "updating"
+        host.update_tree = offered_tree
+        host.update_requested_at = datetime.now(UTC)
+        await session.commit()
+
+    await _register_on(host_id, user_id, old_tree)
+    state, tree, error, requested_at = await _update_fields(host_id)
+    assert (state, tree, error) == ("failed", offered_tree, "restarted on the previous binary")
+    assert requested_at is not None
+
+    await _register_on(host_id, user_id, offered_tree)
+    assert await _update_fields(host_id) == (None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("state", "error"),
+    [
+        # The earlier attempt was still running when the next offer arrived.
+        ("failed", "precondition: busy"),
+        # The release-offer task cleared an interrupted update for a retry and
+        # kept the attempted tree and the offer time.
+        (None, None),
+    ],
+)
+async def test_register_on_the_offered_tree_settles_whatever_the_state_says(client, state, error):
+    user_id, _ = await _signup(client, "ws-daemon-update-settled@example.com")
+    host_id = await _create_host(user_id)
+    offered_tree = "b" * 40
+    async with get_sessionmaker()() as session:
+        host = await session.get(Host, host_id)
+        assert host is not None
+        host.update_state = state
+        host.update_tree = offered_tree
+        host.update_error = error
+        host.update_requested_at = datetime.now(UTC) - timedelta(hours=2)
+        await session.commit()
+
+    await _register_on(host_id, user_id, offered_tree)
+    assert await _update_fields(host_id) == (None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("update_tree", "error", "daemon_tree"),
+    [
+        # A failure for tree X, the daemon registering on tree Y: still failed
+        # for X, in the words it was stored with.
+        ("b" * 40, "restarted on the previous binary", "a" * 40),
+        ("b" * 40, "verify: checksum mismatch", "a" * 40),
+        ("b" * 40, "verify: checksum mismatch", "c" * 40),
+        # A daemon that reports no tree matches nothing.
+        ("b" * 40, "restarted on the previous binary", None),
+        # A row that names no tree is left as it is, whatever registers.
+        (None, "update request could not be delivered", "a" * 40),
+        (None, "update request could not be delivered", None),
+    ],
+)
+async def test_register_on_another_tree_keeps_a_failed_update(
+    client, update_tree, error, daemon_tree
+):
+    user_id, _ = await _signup(client, "ws-daemon-update-kept@example.com")
+    host_id = await _create_host(user_id)
+    requested_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    async with get_sessionmaker()() as session:
+        host = await session.get(Host, host_id)
+        assert host is not None
+        host.update_state = "failed"
+        host.update_tree = update_tree
+        host.update_error = error
+        host.update_requested_at = requested_at
+        await session.commit()
+
+    await _register_on(host_id, user_id, daemon_tree)
+    assert await _update_fields(host_id) == ("failed", update_tree, error, requested_at)
+
+
 async def test_register_ratchets_account_chain_support(client):
     """Mesh R9: chain capability is set by an advertising daemon and never
     lowered by an older build reconnecting — the per-host endorsement path

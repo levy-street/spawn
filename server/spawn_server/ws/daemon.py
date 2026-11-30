@@ -327,19 +327,22 @@ async def _prepare_host_activation(
     if current.daemon_connection_id is not None and current.daemon_connection_id != connection_id:
         values["last_disconnect_at"] = _utcnow()
         values["last_disconnect_reason"] = "superseded"
-    if current.update_state == "updating":
-        if daemon_tree is not None and daemon_tree == current.update_tree:
-            values.update(
-                update_state=None,
-                update_tree=None,
-                update_error=None,
-                update_requested_at=None,
-            )
-        else:
-            values.update(
-                update_state="failed",
-                update_error="restarted on the previous binary",
-            )
+    if daemon_tree is not None and daemon_tree == current.update_tree:
+        # The daemon runs the tree it was offered, so the update is settled
+        # whatever the row says (#191): a daemon still downloading reconnects
+        # on its old tree when the release restarts the server, which marks
+        # the update failed below, and then registers on the new tree.
+        values.update(
+            update_state=None,
+            update_tree=None,
+            update_error=None,
+            update_requested_at=None,
+        )
+    elif current.update_state == "updating":
+        values.update(
+            update_state="failed",
+            update_error="restarted on the previous binary",
+        )
     for field in ("os", "arch", "version"):
         value = registration.get(field)
         if isinstance(value, str) and value:

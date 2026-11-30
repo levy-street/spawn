@@ -163,6 +163,14 @@ arrived. The task tries that one failure again (issue #170, below). Any other
 failure for a release is not offered to the host again until its owner chooses
 Try again or a newer release is published.
 
+A daemon that registers on the tree its row names (`update_tree`) settles the
+update whatever the row says: the activation write clears the state, its text,
+the tree and the offer time. A daemon still downloading when the release's own
+server restart made it reconnect registers once on its old build, which marks
+the update failed, and then on the new build, which clears it (#191). A
+registration on any other tree marks an update in progress as failed and
+leaves every other row as it is.
+
 On a poll that makes no release pass, the task looks for an interrupted
 update to try again. It does so only for a host whose row says exactly: failed,
 "restarted on the previous binary", for the active release's tree, owned by
@@ -170,9 +178,9 @@ the connection the daemon is on now; whose last offer (`update_requested_at`,
 which every offer sets) is at least an hour old; and whose daemon is still
 behind that release, can update itself and has no mismatched worker pair, with
 automatic updates on. The owner check means only that this connection now owns
-the row. Registration stamps its own connection on the row and leaves a failed
-row's update fields alone, so a failure recorded on any earlier connection is
-tried again too. That connection must have been seen by the task's polls for
+the row. Registration stamps its own connection on the row and, from a daemon
+on any tree but the one the row names, leaves a failed row's update fields
+alone, so a failure recorded on any earlier connection is tried again too. That connection must have been seen by the task's polls for
 sixteen minutes without a break. The task keeps those first-seen times itself,
 in memory, so a connection that drops and returns starts again. An earlier
 attempt on the machine can take about fifteen and a half minutes of the
