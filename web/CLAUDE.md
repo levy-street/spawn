@@ -133,7 +133,8 @@ from the catalogue. Every claim about spawnd survives a diff against
   channels only. Never create a peer or signaling websocket in a terminal.
   The owner treats a peer as ready only while a child channel can open on it:
   `lib/channel-watch.ts` probes a peer whose daemon-first channels go
-  unanswered and has `HostControlClient.rebuildPeer` replace it. A link that an
+  unanswered, or on which the browser cannot create a channel while it is
+  ready, and has `HostControlClient.rebuildPeer` replace it. A link that an
   owner of any page-code age keeps announcing without it ever becoming usable
   gets a fresh attempt from a visible tab (`stuck` in `lib/daemon-connection.ts`):
   a waiting tab takes the lock, the owner replaces its own connection. Only on

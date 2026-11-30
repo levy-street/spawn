@@ -362,6 +362,7 @@ export class SharedDaemonConnection implements DaemonConnection {
     this.watch = new ChannelOpenWatch(
       {
         openProbe: (label) => root.createDeviceChannel(label),
+        ready: () => root.getState() === "ready",
         ping: (timeoutMs) => root.ping({ timeoutMs }),
         rebuild: () => {
           if (this.root !== root) return false;
@@ -723,6 +724,10 @@ export class SharedDaemonConnection implements DaemonConnection {
         dc.onerror = closedByDaemon;
       } catch {
         this.post({ type: "channel-closed", channel: id, to: message.from, owner: this.leader });
+        // Ready, yet the browser would not create the channel (#184): nothing
+        // new can open on this peer, and the daemon never hears of it. The
+        // watch weighs that, after the asking tab has its answer.
+        if (root.getState() === "ready") this.watch?.creationFailed();
       }
       return;
     }
