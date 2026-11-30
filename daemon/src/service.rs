@@ -89,6 +89,8 @@ fn launch_bin(config_dir: &Path) -> Result<PathBuf> {
 /// Local, non-roaming state for one account instance. Windows deliberately
 /// keeps live PIDs, launch records, helpers, and endpoints out of `%APPDATA%`.
 pub fn instance_state_path(config_dir: &Path) -> Result<PathBuf> {
+    #[cfg(all(windows, test))]
+    use test_local_data as dirs;
     #[cfg(windows)]
     let base = dirs::data_local_dir()
         .context("cannot resolve the local application data directory")?
@@ -131,9 +133,21 @@ pub fn instance_log_dir(config_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Purge only this instance's non-roaming Windows state and logs. Ordinary
-/// disconnect never calls this; exorcise/reset do so after manager/workers.
+/// Purge only this instance's non-roaming Windows state and logs, and its
+/// support log on every platform. Ordinary disconnect never calls this;
+/// exorcise/reset do so after manager/workers.
 pub fn purge_local_instance_data(config_dir: &Path) -> Result<()> {
+    let support_config = config_dir.to_owned();
+    crate::support_store::cleanup_after(
+        || purge_runtime_data(config_dir),
+        move || crate::support_store::remove(&support_config),
+    )
+}
+
+fn purge_runtime_data(config_dir: &Path) -> Result<()> {
+    // On Windows the whole log directory goes below as well; elsewhere the
+    // support folder is the one thing spawnd writes under it.
+    crate::support_log::remove(config_dir)?;
     #[cfg(windows)]
     {
         for path in [
@@ -147,8 +161,6 @@ pub fn purge_local_instance_data(config_dir: &Path) -> Result<()> {
             }
         }
     }
-    #[cfg(not(windows))]
-    let _ = config_dir;
     Ok(())
 }
 
@@ -1156,6 +1168,21 @@ pub fn relaunch_after_update(config_dir: &Path) -> Result<()> {
     {
         let _ = config_dir;
         bail!("Windows update relaunch requested on a non-Windows host")
+    }
+}
+
+#[cfg(all(windows, test))]
+pub(super) mod test_local_data {
+    use std::path::PathBuf;
+
+    tokio::task_local! {
+        pub(crate) static ROOT: PathBuf;
+    }
+
+    pub(super) fn data_local_dir() -> Option<PathBuf> {
+        ROOT.try_with(Clone::clone)
+            .ok()
+            .or_else(dirs::data_local_dir)
     }
 }
 

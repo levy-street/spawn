@@ -49,6 +49,8 @@
     pty: null,
     ctl: null,
     rtcSessionId: null,
+    /** Host mode: the session of native's latest `connect`, kept or not. */
+    connectRtcSessionId: null,
     bindingNonce: null,
     bindingGeneration: null,
     /** Host mode has no binding generation; the sent offer arms its candidates. */

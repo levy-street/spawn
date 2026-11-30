@@ -119,7 +119,7 @@
         dc.onmessage = ({ data }) => {
           if (!item.heard) {
             item.heard = true;
-            api.channelWatch?.answered(dc.label);
+            api.channelWatch?.answered(dc.label, true);
           }
           const pendingBytes =
             typeof data === "string" ? sizeOf(data) : (data.byteLength ?? data.size);
@@ -166,6 +166,11 @@
       }
     } catch {
       detach(id);
+      // Connected, yet the WebView would not create the channel (#184): this
+      // peer cannot open what it is asked for, and the daemon never hears of
+      // it. The watch replaces the peer, within its limits, once the view has
+      // its answer.
+      api.channelWatch?.creationFailed();
     }
   }
 

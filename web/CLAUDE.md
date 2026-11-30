@@ -131,16 +131,78 @@ from the catalogue. Every claim about spawnd survives a diff against
   `lib/daemon-connection.ts` shares it across tabs with
   Web Locks and BroadcastChannel; terminal hooks and host/file consumers own
   channels only. Never create a peer or signaling websocket in a terminal.
+  A host tool's next channel (`HostControlClient` on a shared connection)
+  after a failed or lost one opens only from its wait, 0.5 s doubling to 30 s
+  (2 s doubling for one refused twice), never on a snapshot notice; only a
+  connection generation it has not tried opens one at once.
   The owner treats a peer as ready only while a child channel can open on it:
   `lib/channel-watch.ts` probes a peer whose daemon-first channels go
-  unanswered and has `HostControlClient.rebuildPeer` replace it. A link that an
+  unanswered and has `HostControlClient.rebuildPeer` replace it, and replaces
+  one on which the browser cannot create a channel while it is ready at once,
+  without a probe (#184). A link that an
   owner of any page-code age keeps announcing without it ever becoming usable
   gets a fresh attempt from a visible tab (`stuck` in `lib/daemon-connection.ts`):
   a waiting tab takes the lock, the owner replaces its own connection. Only on
-  the server's recent word that the host is online, and with a backoff every
-  tab shares. A snapshot whose owner's name does not end in its term comes from
+  the server's recent word that the host is online. A snapshot whose owner's
+  name does not end in its term comes from
   a deposed tab on page code from before #101 and is never followed.
+  Those rebuilds and take-overs count in one row in local storage
+  (`spawn.daemon.takeover:<key>`, `<count>:<when>`, the format older page code
+  shares), which a new owner, root or watch inherits. A rebuild is due
+  `stuckBound(count - 1)` after the row's last action (at once, then 30 s
+  doubling to 10 minutes); a take-over as `stuck` says. Retry and host
+  approval changes are not counted and never wait. The tab that wrote the row
+  keeps its own copy (`ownRow`, 20 minutes), because older page code deletes
+  the stored row whenever its link becomes ready. The row ends only after five
+  minutes of a ready connection on which a daemon-first channel was answered
+  since its last action, with no suspicion since; becoming ready does not end
+  it. At three
+  in a row with nothing answered since the last, the snapshot carries
+  `cannotOpen` (on a ready link only after trouble since it came up) and the
+  terminal overlay and host status show `CANNOT_OPEN_MESSAGE` with Retry
+  until a channel is answered or the row is twenty minutes old. A tab that
+  loses the lead forgets its own copy of the row. The owner
+  also retires a working peer before it is old (`RETIRE_*`: 4,000 channels
+  created or 20 hours ready, at 30 quiet seconds; anyway at 6,000 or 24
+  hours), outside the row and never while the row has a failure in it.
+  The owner's signalling socket (`/ws/host`, in `lib/hostControl.ts`) waits
+  longer after each failed attempt, up to 30 seconds, and starts the wait
+  over only once the connection has worked: the daemon's hello, a resume the
+  server confirmed, or a peer that has said hello connecting again after an
+  ICE restart. A peer merely connecting is not enough, and being accepted
+  proves nothing —
+  the server sends `rtc.config` at once, daemon or no daemon — and neither
+  does a ping or an error frame (#176). Retry, a pin change and a wake still
+  try at once, without starting the wait over. A 4010 close reopens at once,
+  but not twice in a row without a working connection in between.
+  The `rtc.status` codes it acts on are `RTC_STATUS_CODES_ACTED_ON` (the
+  whole list lives in `daemon/src`, mirrored in `server/spawn_server/ws/`):
+  `capacity` shows `HOST_FULL_MESSAGE` and retries on the backoff, never as a
+  refused offer, take-over or rebuild, until another answer, a hello or a
+  socket that closes or fails; `host_offline` is `unavailable`; any other
+  code, or none, behaves as a status without one always did.
+  An owner that gives up a peer before its offer goes out says why on that
+  socket, once per peer: `{"type": "rtc.abandon", "reason": …, "stage": …}`,
+  the reason from `RTC_ABANDON_REASONS`, the stage that peer had reached from
+  `RTC_ABANDON_STAGES`, and nothing else (#182). The server's lists in
+  `ws/host.py` must match them; `lib/hostControl.test.ts` compares the two.
+  The account's endorsements an offer carries come from
+  `lib/carried-endorsements.ts`, whose fetch React Query never pauses or
+  retries, and which fails a request still unanswered after 10 seconds: with
+  the app's `retry: 1`, a failure in a hidden tab waited for the tab to be
+  shown, and every host's next attempt waited on it; a request that never
+  answered held them the same way (#182). Any `fetchQuery` a connection waits
+  on needs the same care.
   Read `docs/DEVICE_CONNECTIONS.md` before changing attachment or control rules.
+
+## Account settings
+
+Diagnostic logs appear before account deletion when the support log route answers.
+Opening Account, returning to it, or receiving a `support-log` data event there
+refreshes the setting and collection history. A device with a registered identity can sign a change.
+The app attaches available approvals and reads the setting before signing and after saving.
+Each machine decides whether the signing device is approved. If it declines a log
+request because it did not take the setting, the collection list says so.
 
 ## Before calling a change done
 

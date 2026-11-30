@@ -6,8 +6,13 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { Text } from "@/components/ui/text";
+import { useConnectionStore } from "@/data/stores/connection";
 import { DEVICE_NOT_TRUSTED_CODE } from "@/data/trust/device-trust";
-import type { TransportError, TransportState } from "@/terminal/transport/types";
+import {
+  CANNOT_OPEN_CODE,
+  type TransportError,
+  type TransportState,
+} from "@/terminal/transport/types";
 import { borderWidth, layer, useTheme } from "@/theme";
 
 // Match the browser's first-attachment grace period. Readiness and input gates
@@ -94,6 +99,7 @@ function CompactStateGlyph({
 }
 
 export interface ConnectionStateOverlayProps {
+  notRunningNotice?: string | null;
   state: TransportState;
   error?: TransportError | null;
   hasEverBeenReady: boolean;
@@ -112,6 +118,11 @@ export interface ConnectionStateOverlayProps {
    * someone whose only problem was an approval in flight.
    */
   awaitingApproval?: boolean;
+  /** The host the terminal runs on. Where the terminal says SPAWN D cannot
+   *  open terminals on it, the host connection's own Retry is offered, the
+   *  one on the host's card. */
+  hostId?: string;
+  hostName?: string | null;
 }
 
 export function ConnectionStateOverlay({
@@ -120,11 +131,17 @@ export function ConnectionStateOverlay({
   hasEverBeenReady,
   sharedConnectionUnavailable = false,
   sharedConnectionReady = false,
+  notRunningNotice,
   onRetry,
   onDeviceTrust,
   awaitingApproval = false,
+  hostId,
+  hostName,
 }: ConnectionStateOverlayProps): React.JSX.Element | null {
   const theme = useTheme();
+  const hostRetry = useConnectionStore((current) =>
+    hostId === undefined ? null : (current.hostRetries[hostId] ?? null),
+  );
   const transient =
     !hasEverBeenReady &&
     !error &&
@@ -150,6 +167,15 @@ export function ConnectionStateOverlay({
   const retryable = state === "failed" || state === "closed" || error?.retryable === true;
   const compact = hasEverBeenReady || openingOnReadyHost;
   const paused = compact && sharedConnectionUnavailable && !untrusted;
+  // The host's connection, not this terminal, is what is not working: the
+  // terminal's own Retry cannot help, the host's can (the browser offers it
+  // here too).
+  const offerHostRetry =
+    hostRetry !== null &&
+    sharedConnectionUnavailable &&
+    !paused &&
+    !notRunningNotice &&
+    error?.code === CANNOT_OPEN_CODE;
 
   return (
     <View
@@ -182,18 +208,25 @@ export function ConnectionStateOverlay({
         {compact ? <CompactStateGlyph busy={copy.busy} state={state} /> : null}
         <View style={[styles.copy, { alignItems: compact ? "flex-start" : "center" }]}>
           <Text variant="label">
-            {paused ? "Connection paused" : awaitingApproval ? "Waiting for approval" : copy.title}
+            {notRunningNotice ??
+              (paused
+                ? "Connection paused"
+                : awaitingApproval
+                  ? "Waiting for approval"
+                  : copy.title)}
           </Text>
           <Text
             color="mutedForeground"
             style={compact ? undefined : styles.centeredCopy}
             variant="caption"
           >
-            {paused
-              ? "Your terminal output is still available to copy."
-              : awaitingApproval
-                ? "This host has not approved this device yet. It reconnects on its own the moment it does."
-                : (error?.message ?? copy.detail)}
+            {notRunningNotice
+              ? "Choose Restart from the window menu to start it again."
+              : paused
+                ? "Your terminal output is still available to copy."
+                : awaitingApproval
+                  ? "This host has not approved this device yet. It reconnects on its own the moment it does."
+                  : (error?.message ?? copy.detail)}
           </Text>
         </View>
       </View>
@@ -205,6 +238,16 @@ export function ConnectionStateOverlay({
         ) : null}
         {retryable && !sharedConnectionUnavailable ? (
           <Button onPress={onRetry} size="sm" variant="outline">
+            Retry
+          </Button>
+        ) : null}
+        {offerHostRetry ? (
+          <Button
+            accessibilityLabel={hostName ? `Retry connection to ${hostName}` : "Retry connection"}
+            onPress={() => hostRetry?.()}
+            size="sm"
+            variant="outline"
+          >
             Retry
           </Button>
         ) : null}

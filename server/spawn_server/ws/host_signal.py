@@ -45,6 +45,32 @@ HOST_RTC_STATUS_ALLOWLIST = frozenset(
         "resumed",
     }
 )
+# Why a daemon sent a `failed` or an `unavailable`: the same fixed list as
+# `RTC_STATUS_CODES` in `daemon/src/rtc.rs`, which a test reads to keep the two
+# the same. A daemon's `rtc.status` is relayed with its `code` only when the
+# code is one of these; anything else is dropped.
+DAEMON_RTC_STATUS_CODES = frozenset(
+    {
+        "not_approved",
+        "capacity",
+        "never_connected",
+        "disconnected",
+        "ice_failed",
+        "acceptor_ended",
+        "streams_failed",
+        "pending_full",
+        "superseded",
+        "session_ended",
+        "daemon_stopping",
+        "bad_offer",
+        "other",
+    }
+)
+# The codes on the statuses the server answers an offer with itself: no daemon
+# connected for the host (the one code only the server uses), and a binding cap
+# reached (the daemon's word for having no room).
+RTC_STATUS_CODE_HOST_OFFLINE = "host_offline"
+RTC_STATUS_CODE_CAPACITY = "capacity"
 HOST_OWNER_REVOKED_EVENT = "host.owner_revoked"
 BROWSER_PINS_CHANGED_EVENT = "host.browser_pins_changed"
 

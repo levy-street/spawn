@@ -61,6 +61,15 @@ scripts/, docs/   build helpers and app-specific notes
   version — a server that requires a different one refuses the socket with a
   `protocol.required` frame, which is what routes into the update path. Read
   "The wire protocols" in `docs/RELEASE.md` before changing one.
+  `ReconnectingSocket` (`data/realtime/socket.ts`) waits longer after each
+  failed attempt and starts the wait over only on a frame its caller names as
+  proof the socket is useful (`provesUseful`), never because it opened (#176):
+  for the host and session signalling sockets a resume the server confirmed or
+  the daemon's word that its peer connected, for alerts the server's keepalive
+  (sent only after 25 seconds open) or any event. A 4010 close reopens at
+  once, but not twice in a row without a useful socket in between. Opening on
+  the owner's request (`connect`, `hardReconnect`) is still immediate. The
+  host transport's own reconnect budget (`terminal/transport/`) is separate.
 - Tests colocate in the nearest `__tests__/` directory (jest).
 - `e2e/NATIVE_ACCEPTANCE.md` describes the GitHub-hosted iOS simulator and Android
   emulator acceptance job. Its controller and RTC observation hook enter only a
@@ -140,6 +149,40 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   channels through the native bridge. `worker/worker-channel-watch.js` is the
   browser's `channel-watch.ts` rule for the host worker's peer; when it finds
   one on which no channel opens, native `host-transport.ts` replaces the peer.
+  Those replacements make one row, kept by the watch for the life of the worker
+  document, so it outlasts every peer and signalling socket: the first goes at
+  once, the second waits 30 seconds after it and each further one twice the
+  wait before, up to ten minutes, and the row ends only once a peer has worked
+  (a channel heard opening, nothing wrong since) for five minutes. Each request
+  tells native how many the row holds; native adds no pacing of its own.
+  Running out of quick reconnects no longer fails a host connection that has
+  been ready: after three minutes of them it tries once every five minutes
+  while the app is in the foreground and the server lists the host as online.
+  Retry (the host card's, or an empty terminal's) tries at once; so, in place
+  of the waiting attempt and only in the foreground for a host listed online,
+  do the host being listed online again, a network change and a reconfirmed
+  approval. A first connection that was never answered still fails after 25
+  seconds, a host tool's own channel that cannot be restored still fails, and
+  what always failed at once still does: the signalling socket failing or the
+  server signing this device out, a configuration, answer or hello that fails
+  verification, a device the host has not approved, a host or server that must
+  be updated, and any error the worker reports as not retryable. At the third
+  replacement in a row, and when the three minutes
+  are spent, the host card (with Retry) and a terminal that has drawn nothing
+  yet say "SPAWN D can't open terminals on this host right now. It keeps
+  trying." (`CANNOT_OPEN_MESSAGE`, the browser's words). Ready does not end
+  it: the worker's `connection-works`, sent once per peer when the daemon
+  first speaks on one of its channels, does (`on("working")`). The
+  `rtc.status` codes the phone acts on are `RTC_STATUS_CODES` in
+  `transport/types.ts`: `capacity` (with `failed` or `unavailable`) is no
+  room, never a refusal and never a replacement; the phone retries on its
+  reconnect backoff with the patience it has after `unavailable` (three
+  minutes for a connection that has been ready, then an attempt every five
+  minutes) and says "This host has no room for another connection right now.
+  SPAWN D keeps trying." A first connection answered that way gets its 25
+  seconds, then an attempt every five minutes, instead of failing.
+  `host_offline` is `unavailable`; any other code, or none, means what it
+  always did.
   Rebuild `worker.html` and `worker-html.ts` with
   `node src/terminal/worker/build-worker.mjs` after worker source edits, and after
   edits to a web module the worker shares: `sharedModules` in that script lists
@@ -187,6 +230,15 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   The interrupted-upload case holds its source after the first transmitted chunk
   until measured background retirement; releasing that source must not resume the
   old upload. A slow OS transition cannot accidentally complete the test upload.
+
+## Account settings
+
+Diagnostic logs appear before account deletion when the support log route answers.
+Opening Account, returning to it, or receiving a `support-log` data event there
+refreshes the setting and collection history. A device with a registered identity can sign a change.
+The app attaches available approvals and reads the setting before signing and after saving.
+Each machine decides whether the signing device is approved. If it declines a log
+request because it did not take the setting, the collection list says so.
 
 ## Before calling a change done
 

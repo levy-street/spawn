@@ -30,7 +30,7 @@ use crate::proto::{
     Outbound, SessionCreate,
 };
 use crate::pty::{self, WsOutbound};
-use crate::rtc::{HostRtcSignal, RtcAnswerSigner, RtcSessions};
+use crate::rtc::{HostRtcSignal, RtcAnswerSigner, RtcCode, RtcSessions};
 use crate::sessions::{SessionLifecycleSnapshot, SessionRegistry};
 use crate::worker_backend;
 use crate::ws::{self, WsInbound};
@@ -341,6 +341,7 @@ struct LiveCredentialSnapshot {
     /// Token, host signing key, trust domain, and browser pins are owned as one
     /// indivisible loaded record. No live code reloads individual fields.
     record: StoredCreds,
+    support_trust: Arc<crate::support::Trust>,
     revision: CredentialRevision,
     generation: u64,
     record_id: Uuid,
@@ -394,8 +395,10 @@ impl LiveCredentialSnapshot {
                 "stored credentials have no revisioned whole-record generation; run `spawnd login` again"
             )
         })?;
+        let support_trust = Arc::new(crate::support::Trust::from_record(&record));
         Ok(Self {
             record,
+            support_trust,
             revision,
             generation,
             record_id,
@@ -435,7 +438,35 @@ enum ServeOutcome {
 
 struct SessionEnd {
     result: Result<()>,
-    stable: bool,
+    registered_for: Option<Duration>,
+}
+
+#[derive(Default)]
+struct RevokedLoginBackoff {
+    credential_generation: u64,
+    refusals: usize,
+}
+
+impl RevokedLoginBackoff {
+    fn after_session(
+        &mut self,
+        generation: u64,
+        registered_for: Option<Duration>,
+        refusal: Option<ws::AuthRefusal>,
+    ) -> Option<Duration> {
+        // The credential monitor already interrupts the sleep on a new generation.
+        if generation != self.credential_generation || registered_for.is_some() {
+            self.credential_generation = generation;
+            self.refusals = 0;
+        }
+        if refusal != Some(ws::AuthRefusal::Revoked) {
+            return None;
+        }
+        const MINUTES: [u64; 4] = [1, 5, 30, 60];
+        let delay = Duration::from_secs(MINUTES[self.refusals] * 60);
+        self.refusals = (self.refusals + 1).min(MINUTES.len() - 1);
+        Some(delay)
+    }
 }
 
 enum ActiveSessionEvent {
@@ -446,32 +477,68 @@ enum ActiveSessionEvent {
 async fn wait_for_credential_change(
     active: &LiveCredentialSnapshot,
     loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
 ) -> Result<LiveCredentialSnapshot> {
-    wait_for_credential_change_with(active, CREDENTIAL_RELOAD_INTERVAL, loader).await
+    wait_for_credential_change_with(active, CREDENTIAL_RELOAD_INTERVAL, loader, support).await
 }
 
 async fn credential_change_now(
     active: &LiveCredentialSnapshot,
     loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
 ) -> Result<Option<LiveCredentialSnapshot>> {
-    credential_change_now_with(active, loader).await
+    credential_change_now_with(active, loader, support).await
+}
+
+// A competing wake can cancel the monitor while its backend read is in flight.
+// Finish that read before a state-file lock or fsync can use up its deadline.
+async fn pending_credential_change(
+    active: &LiveCredentialSnapshot,
+    loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
+) -> Option<Result<LiveCredentialSnapshot>> {
+    loader.pending.as_ref()?;
+    credential_change_now(active, loader, support)
+        .await
+        .transpose()
 }
 
 async fn credential_change_now_with(
     active: &LiveCredentialSnapshot,
     loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
 ) -> Result<Option<LiveCredentialSnapshot>> {
-    let record = loader
+    let observed = loader
         .load()
         .await
-        .context("reloading credentials before websocket admission")?;
-    active.classify_reload(record)
+        .context("reloading credentials before websocket admission")
+        .and_then(|record| active.classify_reload(record));
+    deliver_credential_observation(active, support, &observed);
+    observed
+}
+
+fn deliver_credential_observation(
+    active: &LiveCredentialSnapshot,
+    support: Option<&crate::support::Collector>,
+    observed: &Result<Option<LiveCredentialSnapshot>>,
+) {
+    let Some(support) = support else {
+        return;
+    };
+    match observed {
+        Ok(Some(next)) if next.support_trust != active.support_trust => {
+            support.trust(Arc::clone(&next.support_trust), None, None)
+        }
+        Err(_) => support.fence(),
+        _ => {} // Unchanged credentials are observations, not support inputs.
+    }
 }
 
 async fn wait_for_credential_change_with(
     active: &LiveCredentialSnapshot,
     poll_interval: Duration,
     loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
 ) -> Result<LiveCredentialSnapshot> {
     let start = tokio::time::Instant::now() + poll_interval;
     let mut ticker = tokio::time::interval_at(start, poll_interval);
@@ -484,11 +551,13 @@ async fn wait_for_credential_change_with(
             _ = ticker.tick() => {}
             _ = credentials_touched_notify().notified() => {}
         }
-        let record = loader
+        let observed = loader
             .load()
             .await
-            .context("reloading the complete credential record")?;
-        if let Some(next) = active.classify_reload(record)? {
+            .context("reloading the complete credential record")
+            .and_then(|record| active.classify_reload(record));
+        deliver_credential_observation(active, support, &observed);
+        if let Some(next) = observed? {
             return Ok(next);
         }
     }
@@ -512,6 +581,7 @@ fn exec_into(path: &Path) -> std::io::Error {
         command.arg0(argv0);
     }
     command.args(argv);
+    crate::support_log::flush_before_exit();
     command.exec()
 }
 
@@ -606,8 +676,11 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
     // wired into clap), then the URL we logged in against.
     let server_url = config::server_url_for_instance(server_cli, stored.server_url.as_deref())?;
     let ws_url = config::ws_url(&server_url)?;
-    let mut live_credentials = LiveCredentialSnapshot::initial(stored, &server_url)?;
+    let live_credentials = LiveCredentialSnapshot::initial(stored, &server_url)?;
 
+    // The actor processes inputs lazily as they arrive; startup opens no support storage.
+    // Its delivery queue already exists, so early trust/withdrawal is retained.
+    let support = crate::support::Collector::start(config_dir.clone(), server_url.to_string());
     let registry = SessionRegistry::new();
     #[cfg(windows)]
     crate::service::instance_state_dir(&config_dir)?;
@@ -624,18 +697,20 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
     let rtc_sessions = RtcSessions::new();
     let state_registry = registry.clone();
     let state_rtc_sessions = rtc_sessions.clone();
+    let heartbeat_store = Arc::clone(&state_store);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await;
         loop {
             interval.tick().await;
-            // Sessions and the RTC peer cap, for `spawnd status`. Written
-            // here, on the daemon's own clock and off the offer path: peers
-            // keep opening and closing through a server outage, and the
-            // state file write is an fsync.
-            state_store.heartbeat(
+            // Sessions, the RTC peer cap and what the peers have come to,
+            // for `spawnd status`. Written here, on the daemon's own clock
+            // and off the offer path: peers keep opening and closing through
+            // a server outage, and the state file write is an fsync.
+            heartbeat_store.rtc_heartbeat(
                 state_registry.ids().len(),
-                Some(state_rtc_sessions.admission_gauge().await),
+                state_rtc_sessions.admission_gauge().await,
+                state_rtc_sessions.outcomes().await,
             );
         }
     });
@@ -663,6 +738,30 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
             memory,
         ));
     }
+    supervise_connections(
+        server_url,
+        ws_url,
+        live_credentials,
+        credential_loader,
+        registry,
+        rtc_sessions,
+        state_store,
+        support,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_connections(
+    server_url: url::Url,
+    ws_url: url::Url,
+    mut live_credentials: LiveCredentialSnapshot,
+    mut credential_loader: CredentialLoader,
+    registry: SessionRegistry,
+    rtc_sessions: RtcSessions,
+    state_store: Arc<crate::state::StateStore>,
+    support: Option<crate::support::Collector>,
+) -> Result<()> {
     // Process-lifetime monotonic floor for the account deny-list (device mesh
     // §3). Owned here — above the per-connection loop — so a reconnect cannot
     // reset it: a key revoked on one control connection stays revoked on every
@@ -688,20 +787,26 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
     let mut supersession_count = 0_u8;
     let mut supersession_logged = false;
     let mut unauthorized_logged = false;
+    let mut revoked_login = RevokedLoginBackoff::default();
 
-    'supervisor: loop {
+    loop {
         // A session close or backoff timer can become ready in the same
         // scheduler turn as a credential write. Never let that select race
         // carry the stale snapshot into another socket: reread the whole
         // record through the hard-deadline loader before every attempt.
-        let immediate_reload =
-            match credential_change_now(&live_credentials, &mut credential_loader).await {
-                Ok(reload) => reload,
-                Err(error) => {
-                    rtc_sessions.invalidate_trust_and_close_all().await;
-                    return Err(error);
-                }
-            };
+        let immediate_reload = match credential_change_now(
+            &live_credentials,
+            &mut credential_loader,
+            support.as_ref(),
+        )
+        .await
+        {
+            Ok(reload) => reload,
+            Err(error) => {
+                rtc_sessions.invalidate_trust_and_close_all().await;
+                return Err(error);
+            }
+        };
         if let Some(next) = immediate_reload {
             // The prior socket-end branch may have won over a simultaneously
             // ready reload. Its ordinary close cannot authorize an offer that
@@ -719,6 +824,7 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
                 &rtc_sessions,
                 &mut credential_loader,
                 &mut daemon_revoked,
+                support.as_ref(),
             );
             tokio::pin!(session_fut);
 
@@ -735,7 +841,7 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
                 }
             }
         }?;
-        let res = match outcome {
+        let ended = match outcome {
             ServeOutcome::CredentialsChanged(next) => {
                 tracing::info!(
                     generation = next.generation,
@@ -746,25 +852,34 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
                 continue;
             }
             ServeOutcome::SessionEnded(ended) => {
-                if ended.stable {
+                if ended
+                    .registered_for
+                    .is_some_and(|age| age >= Duration::from_secs(60))
+                {
                     attempt = 0;
                     unauthorized_logged = false;
                 } else {
                     attempt = attempt.saturating_add(1);
                 }
-                ended.result
+                ended
             }
         };
-        if let Err(error) = &res {
+        let res = ended.result;
+        let refusal = res.as_ref().err().and_then(ws::auth_refusal);
+        let revoked_delay =
+            revoked_login.after_session(live_credentials.generation, ended.registered_for, refusal);
+        let (kind, detail) = if let Err(error) = &res {
             let class = ws::failure_class(error);
             let (kind, default_detail) = crate::state::connection_error_class(class);
-            let detail = ws::auth_refusal(error)
+            let detail = refusal
                 .map(ws::AuthRefusal::as_str)
                 .unwrap_or(default_detail);
-            crate::state::active_disconnected(kind, detail, registry.ids().len());
+            (kind, detail)
         } else {
-            crate::state::active_disconnected("protocol", "socket_closed", registry.ids().len());
-        }
+            ("protocol", "socket_closed")
+        };
+        let revoked_deadline =
+            state_store.disconnected(kind, detail, registry.ids().len(), revoked_delay);
         let protocol_required = matches!(&res, Err(error) if ws::is_protocol_required(error));
         let reconnect_now = res.as_ref().err().and_then(ws::close_disposition)
             == Some(ws::CloseDisposition::ImmediateReconnect);
@@ -817,9 +932,19 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
                 Some(ws::CloseDisposition::Unauthorized) => {
                     if !unauthorized_logged {
                         unauthorized_logged = true;
-                        tracing::error!(class = "unauthorized", "token expired — run spawnd login");
+                        if refusal == Some(ws::AuthRefusal::Revoked) {
+                            tracing::error!(
+                                class = "unauthorized",
+                                "the server revoked this machine's token — see spawnd status"
+                            );
+                        } else {
+                            tracing::error!(
+                                class = "unauthorized",
+                                "token expired — run spawnd login"
+                            );
+                        }
                     }
-                    Duration::from_secs(60)
+                    revoked_delay.unwrap_or(Duration::from_secs(60))
                 }
                 Some(ws::CloseDisposition::Superseded) => {
                     let now = Instant::now();
@@ -872,43 +997,84 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
         if reconnect_now {
             attempt = 0;
         }
-        let reloaded = {
-            let sleep_fut = tokio::time::sleep(delay);
-            let reload_fut = wait_for_credential_change(&live_credentials, &mut credential_loader);
-            tokio::pin!(sleep_fut);
-            tokio::pin!(reload_fut);
-            tokio::select! {
-                _ = &mut sleep_fut => None,
-                reloaded = &mut reload_fut => Some(reloaded),
-                _ = sighup_signal() => {
-                    attempt = 0;
-                    None
-                }
-                r = tokio::signal::ctrl_c() => {
-                    r.context("ctrl-c handler")?;
-                    tracing::info!("Ctrl-C received; exiting (session workers are preserved)");
-                    return Ok(());
-                }
-                _ = shutdown_signal() => {
-                    tracing::info!("graceful service shutdown requested; exiting (session workers are preserved)");
-                    return Ok(());
-                }
+        match wait_for_retry(
+            revoked_deadline,
+            delay,
+            &live_credentials,
+            &mut credential_loader,
+            support.as_ref(),
+            &rtc_sessions,
+            sighup_signal(),
+            async { state_store.clear_pending_retry() },
+        )
+        .await?
+        {
+            RetryWake::Timer => {}
+            RetryWake::Reconnect => attempt = 0,
+            RetryWake::Shutdown => return Ok(()),
+            RetryWake::Credentials(reloaded) => {
+                live_credentials = reloaded?;
+                attempt = 0;
             }
-        };
-        if let Some(reloaded) = reloaded {
-            let reloaded = match reloaded {
-                Ok(reloaded) => reloaded,
-                Err(error) => {
-                    rtc_sessions.invalidate_trust_and_close_all().await;
-                    return Err(error);
-                }
-            };
-            rtc_sessions.invalidate_trust_and_close_all().await;
-            live_credentials = reloaded;
-            attempt = 0;
-            continue 'supervisor;
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryWake<T> {
+    Timer,
+    Reconnect,
+    Credentials(T),
+    Shutdown,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_retry(
+    revoked_deadline: Option<tokio::time::Instant>,
+    delay: Duration,
+    active: &LiveCredentialSnapshot,
+    loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
+    rtc_sessions: &RtcSessions,
+    reconnect: impl Future<Output = ()>,
+    clear_pending_retry: impl Future<Output = ()>,
+) -> Result<RetryWake<Result<LiveCredentialSnapshot>>> {
+    let sleep = match revoked_deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline),
+        None => tokio::time::sleep(delay),
+    };
+    let mut wake = tokio::select! {
+        _ = sleep => RetryWake::Timer,
+        reloaded = wait_for_credential_change(active, loader, support) => RetryWake::Credentials(reloaded),
+        _ = reconnect => RetryWake::Reconnect,
+        r = tokio::signal::ctrl_c() => {
+            r.context("ctrl-c handler")?;
+            tracing::info!("Ctrl-C received; exiting (session workers are preserved)");
+            RetryWake::Shutdown
+        }
+        _ = shutdown_signal() => {
+            tracing::info!("graceful service shutdown requested; exiting (session workers are preserved)");
+            RetryWake::Shutdown
+        }
+    };
+    if revoked_deadline.is_some() {
+        match wake {
+            RetryWake::Timer | RetryWake::Reconnect => {
+                if let Some(reload) = pending_credential_change(active, loader, support).await {
+                    wake = RetryWake::Credentials(reload);
+                }
+            }
+            RetryWake::Shutdown => drop(loader.pending.take()),
+            RetryWake::Credentials(_) => {}
+        }
+    }
+    if matches!(wake, RetryWake::Credentials(_)) {
+        rtc_sessions.invalidate_trust_and_close_all().await;
+    }
+    if revoked_deadline.is_some() {
+        clear_pending_retry.await;
+    }
+    Ok(wake)
 }
 
 fn reconnect_notify() -> &'static tokio::sync::Notify {
@@ -952,8 +1118,9 @@ async fn serve_one_connection(
     rtc_sessions: &RtcSessions,
     loader: &mut CredentialLoader,
     daemon_revoked: &mut RevocationSet,
+    support: Option<&crate::support::Collector>,
 ) -> Result<ServeOutcome> {
-    serve_one_connection_with_loader(
+    let outcome = serve_one_connection_with_loader(
         live_credentials,
         ws_url,
         registry,
@@ -961,8 +1128,20 @@ async fn serve_one_connection(
         CREDENTIAL_RELOAD_INTERVAL,
         loader,
         daemon_revoked,
+        support,
     )
-    .await
+    .await?;
+    // Only a revoked login adds a retry deadline write. Other closes keep
+    // their disposition and leave the monitor read for the supervisor.
+    let revoked = matches!(&outcome, ServeOutcome::SessionEnded(ended)
+        if ended.result.as_ref().err().and_then(ws::auth_refusal) == Some(ws::AuthRefusal::Revoked));
+    if revoked {
+        if let Some(reload) = pending_credential_change(live_credentials, loader, support).await {
+            rtc_sessions.invalidate_trust_and_close_all().await;
+            return Ok(ServeOutcome::CredentialsChanged(Box::new(reload?)));
+        }
+    }
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,11 +1153,13 @@ async fn serve_one_connection_with_loader(
     poll_interval: Duration,
     loader: &mut CredentialLoader,
     daemon_revoked: &mut RevocationSet,
+    support: Option<&crate::support::Collector>,
 ) -> Result<ServeOutcome> {
+    let _support_teardown = crate::support::Fence::connection(support);
     // Keep this boundary self-contained as well as guarding it in `run`: a
     // caller cannot open a websocket from a snapshot that was already stale
     // when the connection operation began.
-    match credential_change_now_with(live_credentials, loader).await {
+    match credential_change_now_with(live_credentials, loader, support).await {
         Ok(Some(next)) => {
             rtc_sessions.invalidate_trust_and_close_all().await;
             return Ok(ServeOutcome::CredentialsChanged(Box::new(next)));
@@ -1000,14 +1181,15 @@ async fn serve_one_connection_with_loader(
         Reloaded(Result<Box<LiveCredentialSnapshot>>),
     }
     let connect_outcome = {
-        let reload_fut = wait_for_credential_change_with(live_credentials, poll_interval, loader);
+        let reload_fut =
+            wait_for_credential_change_with(live_credentials, poll_interval, loader, support);
         tokio::pin!(reload_fut);
         tokio::select! {
             connected = ws::connect(ws_url, token) => match connected {
                 Ok(stream) => ConnectOutcome::Connected(stream),
                 Err(error) => return Ok(ServeOutcome::SessionEnded(SessionEnd {
                     result: Err(error),
-                    stable: false,
+                    registered_for: None,
                 })),
             },
             reloaded = &mut reload_fut => ConnectOutcome::Reloaded(reloaded.map(Box::new)),
@@ -1032,7 +1214,7 @@ async fn serve_one_connection_with_loader(
     // registering the host, installing sinks, or accepting any control/RTC
     // frame; a stale handshake is dropped without becoming an admitted daemon
     // session.
-    match credential_change_now_with(live_credentials, loader).await {
+    match credential_change_now_with(live_credentials, loader, support).await {
         Ok(Some(next)) => {
             drop(stream);
             rtc_sessions.invalidate_trust_and_close_all().await;
@@ -1120,6 +1302,7 @@ async fn serve_one_connection_with_loader(
         spec: crate::host_metrics::sampler().spec(),
         supports_account_chains: true,
         supports_device_connections: true,
+        supports_support_log: true,
     };
     let register_json = serde_json::to_string(&register)?;
     out_tx
@@ -1178,6 +1361,9 @@ async fn serve_one_connection_with_loader(
     // kernel/tungstenite layer. Scoped so `dispatch_fut`'s borrow of
     // `out_tx` releases before we drop it below.
     let dispatch_result = {
+        if let Some(support) = support {
+            support.trust(Arc::clone(&live_credentials.support_trust), None, None);
+        }
         let dispatch_fut = dispatch_loop(
             &mut in_rx,
             registry,
@@ -1187,6 +1373,7 @@ async fn serve_one_connection_with_loader(
             daemon_revoked,
             Arc::clone(&registered_at),
             registered_bindings,
+            support,
         );
         tokio::pin!(dispatch_fut);
         tokio::select! {
@@ -1210,7 +1397,8 @@ async fn serve_one_connection_with_loader(
                 tracing::info!("heartbeat task ended; ending session");
                 ActiveSessionEvent::SessionEnded(Ok(()))
             }
-            reloaded = wait_for_credential_change_with(live_credentials, poll_interval, loader) => {
+            reloaded = wait_for_credential_change_with(live_credentials, poll_interval, loader, support) => {
+                if let Some(support) = support { support.fence(); }
                 ActiveSessionEvent::CredentialReload(reloaded.map(Box::new))
             }
             _ = sighup_signal() => {
@@ -1222,6 +1410,9 @@ async fn serve_one_connection_with_loader(
         }
     };
 
+    if let Some(support) = support {
+        support.fence();
+    }
     // Tear down this session. A trust reload stops and joins inbound WebSocket
     // work before peer/sink cleanup so a hard loader failure cannot retain a
     // stale control transport. It then gives the write half one bounded close
@@ -1266,11 +1457,14 @@ async fn serve_one_connection_with_loader(
     drop(heartbeat_task);
     match dispatch_result {
         ActiveSessionEvent::SessionEnded(result) => {
-            let stable = registered_at
+            let registered_for = registered_at
                 .lock()
                 .expect("registered timestamp lock")
-                .is_some_and(|registered| registered.elapsed() >= Duration::from_secs(60));
-            Ok(ServeOutcome::SessionEnded(SessionEnd { result, stable }))
+                .map(|registered| registered.elapsed());
+            Ok(ServeOutcome::SessionEnded(SessionEnd {
+                result,
+                registered_for,
+            }))
         }
         ActiveSessionEvent::CredentialReload(result) => {
             Ok(ServeOutcome::CredentialsChanged(result?))
@@ -1578,6 +1772,7 @@ fn claimed_offer_fingerprint(envelope: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn refuse_rtc_offer(
     out_tx: &mpsc::Sender<WsOutbound>,
+    rtc_sessions: &RtcSessions,
     signal_id: &str,
     binding_nonce: Option<&String>,
     scope_type: Option<&String>,
@@ -1585,12 +1780,14 @@ fn refuse_rtc_offer(
     protocol: Option<&String>,
     protocol_version: Option<u16>,
     message: &str,
+    code: RtcCode,
 ) {
     // Without the nonce the relay cannot bind the status to the offer, so
     // there is nobody to tell.
     let Some(nonce) = binding_nonce else {
         return;
     };
+    rtc_sessions.note_refused(code);
     let frame = Outbound::RtcStatus {
         session_id: signal_id.to_string(),
         binding_nonce: Some(nonce.clone()),
@@ -1600,9 +1797,32 @@ fn refuse_rtc_offer(
         protocol_version,
         status: "failed".to_string(),
         message: Some(message.to_string()),
+        code: Some(code.as_str().to_owned()),
     };
     if let Ok(text) = serde_json::to_string(&frame) {
         let _ = out_tx.try_send(WsOutbound::json(text));
+    }
+}
+
+/// The code for a signed offer no pin and no chain admitted. Only a verdict
+/// on the offering device is `not_approved`. A host that cannot read its own
+/// identity refuses every signed offer for its own fault (`other`), and an
+/// envelope whose claimed sender cannot be read names no device to judge
+/// (`bad_offer`). The verifier says only that it refused, not why, so an
+/// envelope whose sender reads but that is otherwise malformed, too large, or
+/// of an algorithm or version this daemon does not accept is still
+/// `not_approved`.
+fn unadmitted_offer_code(record: &StoredCreds, claimed_sender: Option<&str>) -> RtcCode {
+    let host_key = creds::host_identity(record)
+        .ok()
+        .flatten()
+        .and_then(|identity| public_key_from_wire(&identity.public_key).ok());
+    if host_key.is_none() {
+        RtcCode::Other
+    } else if claimed_sender.is_none() {
+        RtcCode::BadOffer
+    } else {
+        RtcCode::NotApproved
     }
 }
 
@@ -1767,6 +1987,84 @@ fn short_key(key: &ed25519_dalek::VerifyingKey) -> String {
         .collect()
 }
 
+#[cfg(test)]
+pub(crate) fn support_test_connection_admission(revoked: &RevocationSet) -> bool {
+    use base64::Engine;
+    use spawnd::signed_signal_wire::{sign_rtc_signal_wire, RtcProtocol};
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let host = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let key = spawnd::signed_signal::public_key_to_wire(&signer.verifying_key());
+    let mut record = StoredCreds::default();
+    record.host_private_key_seed =
+        Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([5; 32]));
+    let pin = creds::browser_pin_from_approval(
+        &Uuid::from_bytes([2; 16]).to_string(),
+        "ed25519",
+        &key,
+        &creds::browser_key_fingerprint(&key).unwrap(),
+    )
+    .unwrap();
+    creds::merge_browser_pin(&mut record, pin).unwrap();
+    let offer = SignedSignalTranscript::new(
+        SignalKind::Offer,
+        2,
+        Uuid::from_bytes([3; 16]).to_string(),
+        ScopeType::Session,
+        Uuid::from_bytes([4; 16]).to_string(),
+        SenderRole::Browser,
+        host.verifying_key().to_bytes(),
+        "v=0\r\n",
+    )
+    .unwrap();
+    let wire = sign_rtc_signal_wire(&signer, RtcProtocol::Session, &offer).unwrap();
+    verify_signed_rtc_offer_admitted(&wire, &record, None, revoked, &[]).is_some()
+}
+
+/// Support uses the same direct-pin/chain rule as connection admission, with
+/// verified device attribution. Keep the connection path above unchanged.
+pub(crate) fn admitted_device(
+    signer: &ed25519_dalek::VerifyingKey,
+    pins: &[creds::BrowserPin],
+    account_id: Option<&[u8; 16]>,
+    revoked: &RevocationSet,
+    carried: &[CarriedEndorsement],
+    device: Option<Uuid>,
+) -> bool {
+    if let Some(pin) = pins
+        .iter()
+        .find(|pin| public_key_from_wire(pin.public_key()).ok().as_ref() == Some(signer))
+    {
+        return !revoked.contains(&signer.to_bytes())
+            && device.is_none_or(|id| id == pin.device_id());
+    }
+    let Some(account_id) = account_id else {
+        return false;
+    };
+    if carried.is_empty() || carried.len() > MAX_CARRIED_ENDORSEMENTS {
+        return false;
+    }
+    let anchors: Vec<_> = pins
+        .iter()
+        .filter_map(|pin| public_key_from_wire(pin.public_key()).ok())
+        .collect();
+    let mut edges = parse_carried_endorsements(carried);
+    if let Some(device) = device {
+        edges.retain(|edge| {
+            edge.transcript.endorsed_public_key != signer.to_bytes()
+                || edge.transcript.endorsed_device_id == *device.as_bytes()
+        });
+    }
+    find_valid_chain(
+        account_id,
+        &anchors,
+        revoked,
+        signer,
+        &edges,
+        DEFAULT_MAX_CHAIN_EDGES,
+    )
+    .is_ok()
+}
+
 /// Build the deny-list from the wire keys the server delivers. Malformed keys
 /// are skipped (they can never be a valid connecting key anyway).
 fn revocation_set_from_wire(keys: Option<&[String]>) -> RevocationSet {
@@ -1907,6 +2205,7 @@ async fn dispatch_loop(
     daemon_revoked: &mut RevocationSet,
     registered_at: Arc<StdMutex<Option<Instant>>>,
     registered_bindings: std::collections::HashSet<String>,
+    support: Option<&crate::support::Collector>,
 ) -> Result<()> {
     let mut rtc_tasks: HashMap<String, mpsc::UnboundedSender<RtcSignalJob>> = HashMap::new();
     // This host's account, as canonical UUID bytes. Used to scope carried
@@ -1939,13 +2238,17 @@ async fn dispatch_loop(
             }
             WsInbound::Json(frame) => match *frame {
                 Inbound::Registered {
+                    support: update,
+                    browser_device_ids,
+                    revoked_browser_keys,
                     host_id,
                     access_token,
                     account_id,
                     browser_pins,
-                    browser_device_ids,
-                    revoked_browser_keys,
                 } => {
+                    if let Some(support) = support {
+                        support.update(&update);
+                    }
                     if host_id != live_credentials.host_id {
                         return Err(anyhow!("server registered daemon as an unexpected host"));
                     }
@@ -2009,9 +2312,13 @@ async fn dispatch_loop(
                 Inbound::HostBrowserPins {
                     account_id,
                     browser_pins,
+                    support: update,
                     browser_device_ids,
                     revoked_browser_keys,
                 } => {
+                    if let Some(support) = support {
+                        support.update(&update);
+                    }
                     // Pushed when the set changes, so endorsing OR revoking a
                     // device takes effect immediately instead of waiting for the
                     // daemon to happen to reconnect -- which could be hours.
@@ -2042,6 +2349,19 @@ async fn dispatch_loop(
                             "revocation update: closing live RTC sessions for re-admission"
                         );
                         rtc_sessions.invalidate_trust_and_close_all().await;
+                    }
+                }
+                Inbound::HostSupportLogConsent { support: update } => {
+                    if let Some(support) = support {
+                        support.update(&update);
+                    }
+                }
+                Inbound::SupportLogCollect {
+                    request_id,
+                    since_seconds,
+                } => {
+                    if let Some(support) = support {
+                        support.collect(request_id, since_seconds);
                     }
                 }
                 Inbound::Error { code, frame_type } => {
@@ -2176,6 +2496,7 @@ async fn dispatch_loop(
                                     );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2183,11 +2504,13 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         "The offer did not describe the session it was routed to.",
+                                        RtcCode::BadOffer,
                                     );
                                     continue;
                                 }
                                 None => {
-                                    match claimed_offer_fingerprint(envelope) {
+                                    let claimed = claimed_offer_fingerprint(envelope);
+                                    match &claimed {
                                         Some(fingerprint) => tracing::warn!(
                                             claimed_browser_fingerprint = %fingerprint,
                                             "refusing an RTC offer from a browser this host has \
@@ -2199,8 +2522,13 @@ async fn dispatch_loop(
                                             "rejecting signed RTC offer that no local pin verified"
                                         ),
                                     }
+                                    let code = unadmitted_offer_code(
+                                        &live_credentials.record,
+                                        claimed.as_deref(),
+                                    );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2208,6 +2536,7 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         RTC_REFUSED_UNPINNED_BROWSER,
+                                        code,
                                     );
                                     continue;
                                 }
@@ -2225,6 +2554,7 @@ async fn dispatch_loop(
                                     );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2232,6 +2562,7 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         "This host cannot sign an RTC answer right now.",
+                                        RtcCode::Other,
                                     );
                                     continue;
                                 }
@@ -2255,6 +2586,7 @@ async fn dispatch_loop(
                                 );
                                 refuse_rtc_offer(
                                     out_tx,
+                                    rtc_sessions,
                                     &signal_id,
                                     binding_nonce.as_ref(),
                                     scope_type.as_ref(),
@@ -2262,6 +2594,7 @@ async fn dispatch_loop(
                                     protocol.as_ref(),
                                     protocol_version,
                                     "This host requires signed RTC signalling.",
+                                    RtcCode::NotApproved,
                                 );
                                 continue;
                             }
@@ -3780,6 +4113,17 @@ async fn handle_session_create(
     rtc_sessions: &RtcSessions,
     out_tx: &mpsc::Sender<WsOutbound>,
 ) {
+    let gate = registry.worker_gate(create.session_id);
+    let _change = gate.write().await;
+    launch_session(create, registry, rtc_sessions, out_tx).await;
+}
+
+async fn launch_session(
+    create: SessionCreate,
+    registry: &SessionRegistry,
+    rtc_sessions: &RtcSessions,
+    out_tx: &mpsc::Sender<WsOutbound>,
+) {
     let session_id = create.session_id;
     tracing::info!(%session_id, "session.create");
 
@@ -4431,6 +4775,435 @@ mod tests {
     use futures_util::SinkExt;
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio_tungstenite::tungstenite::http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue};
+
+    #[test]
+    fn revoked_login_backoff_tracks_registration_and_credential_generation() {
+        use ws::AuthRefusal::{Expired, Revoked};
+        let mut backoff = RevokedLoginBackoff::default();
+        for (generation, registered_for, refusal, expected_seconds) in [
+            (1, None, Some(Revoked), Some(60)),
+            (1, None, Some(Revoked), Some(300)),
+            (1, None, Some(Revoked), Some(1800)),
+            (1, None, Some(Revoked), Some(3600)),
+            (1, None, Some(Expired), None),
+            (1, None, Some(Revoked), Some(3600)),
+            (1, Some(Duration::ZERO), None, None),
+            (1, None, Some(Revoked), Some(60)),
+            (1, None, Some(Revoked), Some(300)),
+            (2, None, Some(Revoked), Some(60)),
+            (2, Some(Duration::from_secs(1)), Some(Revoked), Some(60)),
+        ] {
+            assert_eq!(
+                backoff.after_session(generation, registered_for, refusal),
+                expected_seconds.map(Duration::from_secs),
+            );
+        }
+    }
+
+    fn controlled_credential_loader(
+    ) -> (CredentialLoader, std_mpsc::Receiver<CredentialLoadRequest>) {
+        let (requests, reads) = std_mpsc::sync_channel(1);
+        let loader = CredentialLoader {
+            requests: Some(requests),
+            pending: None,
+            load_deadline: CREDENTIAL_LOAD_DEADLINE,
+            failed: false,
+        };
+        (loader, reads)
+    }
+
+    async fn check_revoked_retry(expected: RetryWake<u64>) {
+        use crate::state::{parse_rfc3339_seconds, read_path, StateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = StateStore::at_path(path.clone(), "", None);
+        let last_error = || read_path(&path).unwrap().unwrap().last_error.unwrap();
+        let hour = Duration::from_secs(3600);
+        let start = tokio::time::Instant::now();
+        let deadline = store.disconnected("auth", "token_revoked", 0, Some(hour));
+        let error = last_error();
+        let refused_at = parse_rfc3339_seconds(&error.at).unwrap();
+        let advertised = parse_rfc3339_seconds(error.next_attempt_at.as_ref().unwrap()).unwrap();
+        assert_eq!(advertised, refused_at + 3600);
+
+        // Charge time between recording the deadline and entering the select,
+        // as would happen with a slow heartbeat write.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let origin =
+            url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let host = Uuid::new_v4();
+        let record = |generation| {
+            credential_record(
+                generation,
+                generation.into(),
+                "token",
+                host,
+                origin.as_str(),
+                1,
+                &[],
+            )
+        };
+        let active = LiveCredentialSnapshot::initial(record(1), &origin).unwrap();
+        // Answer the real monitor's read in memory, at a chosen clock tick.
+        let (mut loader, reads) = controlled_credential_loader();
+        let reply = |request: CredentialLoadRequest, generation| {
+            assert!(request
+                .reply
+                .send(CredentialLoadReply::Loaded(record(generation)))
+                .is_ok());
+        };
+        let elapsed = match expected {
+            RetryWake::Timer => hour,
+            _ => Duration::from_secs(15),
+        };
+        let slow_write = CREDENTIAL_LOAD_DEADLINE + Duration::from_secs(1);
+        let reconnect = tokio::sync::Notify::new();
+        let rtc = RtcSessions::new();
+        let epoch = rtc.trust_epoch_for_test();
+        let mut wait = Box::pin(wait_for_retry(
+            deadline,
+            hour,
+            &active,
+            &mut loader,
+            None,
+            &rtc,
+            reconnect.notified(),
+            async {
+                assert_eq!(start.elapsed(), elapsed);
+                assert_eq!(
+                    rtc.trust_epoch_for_test(),
+                    epoch + u64::from(matches!(expected, RetryWake::Credentials(_)))
+                );
+                tokio::time::advance(slow_write).await;
+                store.clear_pending_retry();
+            },
+        ));
+
+        // Start the monitor close enough to the wake for its read to be timely.
+        tokio::time::advance(
+            elapsed - start.elapsed() - CREDENTIAL_RELOAD_INTERVAL - Duration::from_secs(1),
+        )
+        .await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(CREDENTIAL_RELOAD_INTERVAL).await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        let pending = reads.try_recv().unwrap();
+        assert_eq!(last_error().next_attempt_at, error.next_attempt_at);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        if expected == RetryWake::Timer {
+            assert_eq!(refused_at + start.elapsed().as_secs() as i64, advertised);
+        }
+        match expected {
+            RetryWake::Credentials(next) => reply(pending, next),
+            RetryWake::Timer | RetryWake::Reconnect => {
+                if expected == RetryWake::Reconnect {
+                    reconnect.notify_one();
+                }
+                // Let the timer/signal win, then queue the unchanged reply.
+                assert!(futures_util::poll!(&mut wait).is_pending());
+                reply(pending, active.generation);
+            }
+            RetryWake::Shutdown => unreachable!(),
+        }
+        let active = match (wait.await.unwrap(), expected) {
+            (RetryWake::Timer, RetryWake::Timer) | (RetryWake::Reconnect, RetryWake::Reconnect) => {
+                active
+            }
+            (RetryWake::Credentials(Ok(next)), RetryWake::Credentials(generation)) => {
+                assert_eq!(next.generation, generation);
+                next
+            }
+            _ => panic!("unexpected retry wake"),
+        };
+        assert_eq!(start.elapsed(), elapsed + slow_write);
+        assert!(last_error().next_attempt_at.is_none());
+
+        let ws_url = config::ws_url(&origin).unwrap();
+        let registry = SessionRegistry::new();
+        let mut revoked = RevocationSet::new();
+        let connect = async {
+            assert!(credential_change_now(&active, &mut loader, None)
+                .await
+                .unwrap()
+                .is_none());
+            serve_one_connection(
+                &active,
+                &ws_url,
+                &registry,
+                &rtc,
+                &mut loader,
+                &mut revoked,
+                None,
+            )
+            .await
+        };
+        tokio::pin!(connect);
+        // Both the supervisor and the socket admission check read afresh after the write.
+        assert!(futures_util::poll!(&mut connect).is_pending());
+        reply(reads.try_recv().unwrap(), active.generation);
+        assert!(futures_util::poll!(&mut connect).is_pending());
+        reply(reads.try_recv().unwrap(), active.generation);
+        // The handshake below is real loopback I/O. Whenever the runtime would
+        // park, the paused clock jumps to the next timer, finished I/O or not,
+        // so a handshake the kernel completes a moment late (macOS) loses to
+        // the attempt's own deadlines: the monitor read this test never
+        // answers fails it. Tokio does not auto-advance while a blocking task
+        // runs, so park one (as `support::tests::freeze_time` does): no
+        // deadline moves until the listener accepts. Dropping `_frozen` lets
+        // it go, on a panic too; after 30 s it lets go by itself and the
+        // clock moves again.
+        let (_frozen, parked) = std_mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _ = parked.recv_timeout(Duration::from_secs(30));
+        });
+        tokio::select! {
+            _ = &mut connect => panic!("supervisor exited before connecting"),
+            accepted = listener.accept() => { accepted.unwrap(); }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoked_retry_starts_at_its_advertised_time() {
+        check_revoked_retry(RetryWake::Timer).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_credentials_interrupt_the_hourly_retry() {
+        check_revoked_retry(RetryWake::Credentials(2)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_signal_interrupts_the_hourly_retry() {
+        check_revoked_retry(RetryWake::Reconnect).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum PendingRead {
+        Changed,
+        Invalid,
+        Failed,
+    }
+
+    async fn check_trust_before_retry_write(read: PendingRead, reconnect: bool) {
+        let origin = config::server_url(None).unwrap();
+        let host = Uuid::new_v4();
+        let record = |generation: u64| {
+            credential_record(
+                generation,
+                generation.into(),
+                "token",
+                host,
+                origin.as_str(),
+                1,
+                &[],
+            )
+        };
+        let active = LiveCredentialSnapshot::initial(record(1), &origin).unwrap();
+        let (mut loader, reads) = controlled_credential_loader();
+        let rtc = RtcSessions::new();
+        let epoch = rtc.trust_epoch_for_test();
+        let delay = CREDENTIAL_RELOAD_INTERVAL * 2;
+        let signal = tokio::sync::Notify::new();
+        let (release, blocked_write) = oneshot::channel();
+        let mut wait = Box::pin(wait_for_retry(
+            Some(tokio::time::Instant::now() + delay),
+            delay,
+            &active,
+            &mut loader,
+            None,
+            &rtc,
+            signal.notified(),
+            async {
+                assert_eq!(rtc.trust_epoch_for_test(), epoch + 1);
+                blocked_write.await.unwrap();
+            },
+        ));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(CREDENTIAL_RELOAD_INTERVAL).await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        let pending = reads.try_recv().unwrap();
+        if reconnect {
+            signal.notify_one();
+        } else {
+            tokio::time::advance(CREDENTIAL_RELOAD_INTERVAL).await;
+        }
+        // Commit to the timer or signal before the monitor can see the reply.
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert_eq!(rtc.trust_epoch_for_test(), epoch);
+        let reply = match read {
+            PendingRead::Changed => CredentialLoadReply::Loaded(record(2)),
+            PendingRead::Invalid => {
+                let mut invalid = record(2);
+                invalid.access_token = None;
+                CredentialLoadReply::Loaded(invalid)
+            }
+            PendingRead::Failed => CredentialLoadReply::Failed,
+        };
+        assert!(pending.reply.send(reply).is_ok());
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert_eq!(rtc.trust_epoch_for_test(), epoch + 1);
+        release.send(()).unwrap();
+        match (wait.await.unwrap(), read) {
+            (RetryWake::Credentials(Ok(next)), PendingRead::Changed) => {
+                assert_eq!(next.generation, 2)
+            }
+            (RetryWake::Credentials(Err(_)), PendingRead::Invalid | PendingRead::Failed) => {}
+            _ => panic!("unexpected credential result"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_credentials_invalidate_trust_before_retry_write() {
+        check_trust_before_retry_write(PendingRead::Changed, false).await;
+        check_trust_before_retry_write(PendingRead::Changed, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_credentials_invalidate_trust_before_retry_write() {
+        check_trust_before_retry_write(PendingRead::Invalid, false).await;
+        check_trust_before_retry_write(PendingRead::Invalid, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_credential_read_invalidates_trust_before_retry_write() {
+        check_trust_before_retry_write(PendingRead::Failed, false).await;
+        check_trust_before_retry_write(PendingRead::Failed, true).await;
+    }
+
+    async fn check_close_with_changed_credentials(code: u16) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::handshake::server::{Callback, Request};
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = Arc::new(crate::state::StateStore::at_path(path.clone(), "", None));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let origin =
+            url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let ws_url = config::ws_url(&origin).unwrap();
+        let host = Uuid::new_v4();
+        let record = credential_record(1, 1, "first", host, origin.as_str(), 1, &[]);
+        let next = credential_record(2, 2, "second", host, origin.as_str(), 1, &[]);
+        let active = LiveCredentialSnapshot::initial(record.clone(), &origin).unwrap();
+        let registered = Arc::new(AtomicBool::new(false));
+        let monitor_registered = Arc::clone(&registered);
+        let (pending, read_started) = oneshot::channel();
+        let mut pending = Some(pending);
+        let (release, closed) = std_mpsc::channel();
+        let loader = CredentialLoader::start(HANDSHAKE_LIVENESS, move || {
+            if !monitor_registered.load(Ordering::Acquire) {
+                return Ok(record.clone());
+            }
+            if let Some(pending) = pending.take() {
+                pending.send(()).unwrap();
+                closed.recv()?;
+            }
+            Ok(next.clone())
+        })
+        .unwrap();
+        let rtc = RtcSessions::new();
+        let epoch = rtc.trust_epoch_for_test();
+        let registry = SessionRegistry::new();
+        assert!(registry.claim_discovery());
+        const BLOCKED: &str = "test_no_installation";
+        let supervisor = Box::pin(crate::update::FIXED_CAPABILITY.scope(
+            || crate::update::Capability {
+                self_update: false,
+                blocked: Some(BLOCKED),
+            },
+            supervise_connections(
+                origin,
+                ws_url,
+                active,
+                loader,
+                registry,
+                rtc.clone(),
+                store,
+                None,
+            ),
+        ));
+        let (retried, retry_seen) = oneshot::channel();
+        let peer = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(tcp, SelectDaemonSubprotocol)
+                .await
+                .unwrap();
+            let frame = socket.next().await.unwrap().unwrap();
+            let register: serde_json::Value =
+                serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(register["type"], "register");
+            assert_eq!(register["self_update"], false);
+            assert_eq!(register["self_update_blocked"], BLOCKED);
+            registered.store(true, Ordering::Release);
+            read_started.await.unwrap();
+            socket
+                .close(Some(CloseFrame {
+                    code: code.into(),
+                    reason: "".into(),
+                }))
+                .await
+                .unwrap();
+            // The read stays pending until socket teardown, so the close wins
+            // even if both sides run on a single executor thread.
+            let _ = socket.get_mut().read_to_end(&mut Vec::new()).await;
+            release.send(()).unwrap();
+            if code != 4002 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                #[allow(clippy::result_large_err)]
+                let check_token = |request: &Request, response| {
+                    assert_eq!(request.headers()["Authorization"], "Bearer second");
+                    SelectDaemonSubprotocol.on_request(request, response)
+                };
+                let socket = tokio_tungstenite::accept_hdr_async(tcp, check_token)
+                    .await
+                    .unwrap();
+                assert!(retried.send(socket).is_ok());
+            }
+        };
+        let check = async {
+            if code == 4002 {
+                assert_eq!(
+                    supervisor.await.unwrap_err().to_string(),
+                    "server rejected this daemon as a client bug (close 4002)"
+                );
+            } else {
+                tokio::select! {
+                    result = supervisor => panic!("ordinary close ended the supervisor: {result:?}"),
+                    retry = retry_seen => drop(retry.unwrap()),
+                }
+            }
+        };
+        tokio::time::timeout(HANDSHAKE_LIVENESS, async { tokio::join!(peer, check) })
+            .await
+            .unwrap();
+        let mut files = std::fs::read_dir(dir.path()).unwrap();
+        assert_eq!(files.next().unwrap().unwrap().path(), path);
+        assert!(files.next().is_none());
+        let state = crate::state::read_path(&path).unwrap().unwrap();
+        assert!(!state.connected);
+        let error = state.last_error.unwrap();
+        assert_eq!(error.kind, "http");
+        assert_eq!(error.detail, "websocket_handshake");
+        assert!(error.next_attempt_at.is_none());
+        assert_eq!(rtc.trust_epoch_for_test(), epoch + u64::from(code != 4002));
+    }
+
+    #[tokio::test]
+    async fn close_4002_records_disconnect_and_exits_with_a_changed_read_pending() {
+        check_close_with_changed_credentials(4002).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_close_records_disconnect_and_reconnects_with_a_changed_read_pending() {
+        check_close_with_changed_credentials(1000).await;
+    }
 
     /// A program that hangs past a capture's timeout is stopped with
     /// everything it started: its process group goes whole.
@@ -5181,6 +5954,7 @@ mod tests {
             &mut revoked,
             Arc::new(StdMutex::new(None)),
             std::collections::HashSet::new(),
+            None,
         );
         let exercise = async move {
             in_tx
@@ -5513,6 +6287,7 @@ mod tests {
             &mut revoked,
             Arc::new(StdMutex::new(None)),
             std::collections::HashSet::new(),
+            None,
         );
         let exercise = async move {
             in_tx
@@ -5613,6 +6388,24 @@ mod tests {
         let offer_wire = sign_rtc_signal_wire(&browser_key, RtcProtocol::Session, &offer).unwrap();
 
         // The daemon verifies the offer against its host identity + pins.
+        let carried = vec![
+            CarriedEndorsement {
+                account_id: Uuid::nil().to_string(),
+                endorser_public_key: String::new(),
+                endorsed_public_key: String::new(),
+                endorsed_device_id: Uuid::nil().to_string(),
+                signature: String::new(),
+            };
+            MAX_CARRIED_ENDORSEMENTS + 1
+        ];
+        assert!(verify_signed_rtc_offer_admitted(
+            &offer_wire,
+            &record,
+            None,
+            &RevocationSet::new(),
+            &carried
+        )
+        .is_some());
         let verified = verify_signed_rtc_offer(&offer_wire, &record).expect("offer verifies");
         assert_eq!(verified.transcript().session_id(), session_id);
         assert_eq!(verified.transcript().sdp(), "v=0\r\no=browser\r\n");
@@ -5646,6 +6439,289 @@ mod tests {
         let stranger_wire =
             sign_rtc_signal_wire(&stranger, RtcProtocol::Session, &stranger_offer).unwrap();
         assert!(verify_signed_rtc_offer(&stranger_wire, &record).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hanging_support_upload_does_not_hold_up_dispatch_pings() {
+        crate::support::tests::bounded(async {
+            let _clock = crate::support::tests::freeze_time();
+            let tmp = crate::support_log::capture::private_tempdir();
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (trust, consent) = crate::support::tests::fixture();
+            let record = credential_record(
+                1,
+                4,
+                "test-token",
+                Uuid::from_bytes([3; 16]),
+                &origin,
+                5,
+                &[],
+            );
+            crate::support_store::apply(tmp.path(), Some(consent), &trust, 1000).unwrap();
+            let live = LiveCredentialSnapshot::initial(record, &url::Url::parse(&origin).unwrap())
+                .unwrap();
+            let support =
+                crate::support::tests::test_collector(tmp.path().to_owned(), trust, origin).await;
+            crate::support::tests::settled(&support).await;
+            let registry = SessionRegistry::new();
+            let rtc = RtcSessions::new();
+            let mut revoked = RevocationSet::new();
+            let (in_tx, mut in_rx) = mpsc::channel(4);
+            let (out_tx, mut out_rx) = mpsc::channel(4);
+            let dispatch = dispatch_loop(
+                &mut in_rx,
+                &registry,
+                &rtc,
+                &out_tx,
+                &live,
+                &mut revoked,
+                Arc::new(StdMutex::new(None)),
+                HashSet::new(),
+                Some(&support),
+            );
+            let exercise = async {
+                in_tx
+                    .send(WsInbound::Json(Box::new(Inbound::SupportLogCollect {
+                        request_id: Uuid::new_v4(),
+                        since_seconds: 60,
+                    })))
+                    .await
+                    .unwrap();
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let (headers, _) = crate::support::tests::receive_request(&mut connection).await;
+                assert!(headers
+                    .to_lowercase()
+                    .contains("content-type: application/x-ndjson"));
+                // The listener deliberately never sends an HTTP response.
+                in_tx
+                    .send(WsInbound::Json(Box::new(Inbound::HostPing {
+                        request_id: "during-upload".into(),
+                    })))
+                    .await
+                    .unwrap();
+                let pong = crate::support::tests::bounded(out_rx.recv()).await.unwrap();
+                let value: serde_json::Value = serde_json::from_str(pong.as_str()).unwrap();
+                assert_eq!(value["type"], "host.pong");
+                assert_eq!(value["request_id"], "during-upload");
+                drop(in_tx);
+                drop(connection);
+            };
+            let (result, ()) = tokio::join!(dispatch, exercise);
+            result.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn support_collection_completes_across_unchanged_credential_monitor_ticks() {
+        crate::support::tests::bounded(async {
+            use tokio::io::AsyncWriteExt;
+            let tmp = crate::support_log::capture::private_tempdir();
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (trust, consent) = crate::support::tests::fixture();
+            crate::support_store::apply(tmp.path(), Some(consent), &trust, 1000).unwrap();
+            let record = credential_record(1, 4, "test-token", Uuid::from_bytes([3; 16]), &origin, 5, &[]);
+            let live = LiveCredentialSnapshot::initial(record.clone(), &url::Url::parse(&origin).unwrap()).unwrap();
+            let support = crate::support::tests::test_collector(tmp.path().to_owned(), trust, origin).await;
+            crate::support::tests::settled(&support).await;
+            let ticks = Arc::new(tokio::sync::Notify::new());
+            let observed = Arc::clone(&ticks);
+            let mut polls = 0;
+            let mut loader = CredentialLoader::start(CREDENTIAL_LOAD_DEADLINE, move || {
+                polls += 1;
+                if polls == 3 { observed.notify_one(); }
+                Ok(record.clone())
+            }).unwrap();
+            let monitor = wait_for_credential_change_with(&live, CREDENTIAL_RELOAD_INTERVAL, &mut loader, Some(&support));
+            let exercise = async {
+                let done = crate::support::tests::collection(&support, 60);
+                let (mut socket, _) = listener.accept().await.unwrap();
+                crate::support::tests::receive_request(&mut socket).await;
+                ticks.notified().await;
+                socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+                done.await.unwrap();
+                let receipts = crate::support_store::recent(&tmp.path().join("support")).unwrap();
+                assert_eq!(receipts.last().unwrap().outcome, crate::support_store::Outcome::Sent);
+                assert_eq!(receipts.iter().filter(|r| r.outcome == crate::support_store::Outcome::Started).count(), 1);
+            };
+            tokio::select! { result = monitor => panic!("unchanged monitor returned: {}", result.is_ok()), _ = exercise => {} }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn support_stuck_io_does_not_block_dispatch() {
+        crate::support::tests::bounded(async {
+            let tmp = crate::support_log::capture::private_tempdir();
+            let (trust, _) = crate::support::tests::fixture();
+            let support =
+                crate::support::tests::test_collector(tmp.path().to_owned(), trust, String::new())
+                    .await;
+            crate::support::tests::settled(&support).await;
+            let release = crate::support::tests::stall_io(&support).await;
+            let record = credential_record(
+                1,
+                1,
+                "test-token",
+                Uuid::from_u128(1),
+                "https://example.invalid",
+                5,
+                &[],
+            );
+            let live = LiveCredentialSnapshot::initial(
+                record,
+                &url::Url::parse("https://example.invalid").unwrap(),
+            )
+            .unwrap();
+            let (input, mut rx) = mpsc::channel(4);
+            let (output, mut responses) = mpsc::channel(4);
+            let registry = SessionRegistry::new();
+            let rtc = RtcSessions::new();
+            let mut revoked = RevocationSet::new();
+            let dispatch = dispatch_loop(
+                &mut rx,
+                &registry,
+                &rtc,
+                &output,
+                &live,
+                &mut revoked,
+                Arc::new(StdMutex::new(None)),
+                HashSet::new(),
+                Some(&support),
+            );
+            let exercise = async {
+                input
+                    .send(WsInbound::Json(Box::new(Inbound::HostPing {
+                        request_id: "test".into(),
+                    })))
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_str(
+                    crate::support::tests::bounded(responses.recv())
+                        .await
+                        .unwrap()
+                        .as_str(),
+                )
+                .unwrap();
+                assert_eq!(value["type"], "host.pong");
+                drop(input);
+            };
+            let (result, ()) = tokio::join!(dispatch, exercise);
+            result.unwrap();
+            drop(release);
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn malformed_support_registration_installs_session_sinks_and_keeps_frame_order() {
+        let Some(root) = std::env::var_os("SPAWN_TEST_REGISTRATION_ROOT") else {
+            let tmp = crate::support_log::capture::private_tempdir();
+            let output = crate::support::tests::bounded(
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "run::tests::malformed_support_registration_installs_session_sinks_and_keeps_frame_order", "--nocapture"])
+                    .env("SPAWN_TEST_REGISTRATION_ROOT", tmp.path())
+                    .env("SPAWN_CONFIG_DIR", tmp.path().join("config"))
+                    .env("SPAWN_INSTALL_ROOT", tmp.path().join("install"))
+                    .env("XDG_CONFIG_HOME", tmp.path().join("settings"))
+                    .env("XDG_STATE_HOME", tmp.path().join("state"))
+                    .env("SPAWND_NO_PERMISSION_PRIME", "1")
+                    .kill_on_drop(true).output()
+            ).await.unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let config = crate::config::config_dir().unwrap();
+        for path in [
+            config.clone(),
+            crate::platform::default_config_base().unwrap(),
+            crate::install::layout_for_instance(&config)
+                .unwrap()
+                .root()
+                .to_owned(),
+            crate::service::instance_state_path(&config).unwrap(),
+            crate::support_log::support_dir(&config).unwrap(),
+        ] {
+            assert!(
+                path.starts_with(&root) && path != root,
+                "registration path escapes test root"
+            );
+        }
+        assert_eq!(std::env::var("SPAWND_NO_PERMISSION_PRIME").unwrap(), "1");
+        crate::support::tests::bounded(async {
+            let (_, consent) = crate::support::tests::fixture();
+            let edge = CarriedEndorsement { account_id: consent.account_id.clone(), endorser_public_key: consent.signer_public_key.clone(), endorsed_public_key: consent.signer_public_key.clone(), endorsed_device_id: consent.signer_device_id.clone(), signature: consent.signature.clone() };
+            let mut over = consent.clone();
+            over.carried_endorsements = vec![edge; MAX_CARRIED_ENDORSEMENTS + 1];
+            let mut unknown = serde_json::to_value(&consent).unwrap();
+            unknown["unknown"] = serde_json::json!(true);
+            for extension in [serde_json::json!({}), serde_json::to_value(over).unwrap(), unknown, serde_json::json!(42)] {
+                let tmp = tempfile::tempdir_in(&root).unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+                let (trust, _) = crate::support::tests::fixture();
+                let support = crate::support::tests::test_collector(tmp.path().to_owned(), trust, String::new()).await;
+                crate::support::tests::settled(&support).await;
+                let host = Uuid::from_bytes([3; 16]);
+                let record = credential_record(1, 1, "test-token", host, "https://example.invalid", 5, &[]);
+                let live = LiveCredentialSnapshot::initial(record, &url::Url::parse("https://example.invalid").unwrap()).unwrap();
+                let registry = SessionRegistry::new();
+                let control = pty::ForwarderControl::new();
+                let session = Uuid::from_bytes([4; 16]);
+                let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+                let (outbox_tx, _outbox_rx) = mpsc::channel(1);
+                registry.insert(pty::SessionHandle::new_worker(pty::WorkerHandleParts {
+                    session_id: session, cwd: tmp.path().to_string_lossy().into_owned(), cmd_tx,
+                    lifecycle: pty::SessionLifecycle::new(tmp.path().join("unused"), Uuid::new_v4()),
+                    alive: Arc::new(std::sync::atomic::AtomicBool::new(true)), cols: 80, rows: 24, outbox_tx, control: control.clone(),
+                }));
+                control.note_foreground(session, "test").await;
+                let rtc = RtcSessions::new();
+                let mut revoked = RevocationSet::new();
+                let (input, mut rx) = mpsc::channel(8);
+                let (output, mut responses) = mpsc::channel(8);
+                let registered = Arc::new(StdMutex::new(None));
+                let dispatch = dispatch_loop(&mut rx, &registry, &rtc, &output, &live, &mut revoked, Arc::clone(&registered), HashSet::new(), Some(&support));
+                let exercise = async {
+                    for frame in [
+                        serde_json::json!({"type":"host.ping", "request_id":"before"}),
+                        serde_json::json!({"type":"registered", "host_id":host, "support_log_consent":extension}),
+                        serde_json::json!({"type":"host.support_log_consent", "consent":{}}),
+                        serde_json::json!({"type":"support_log.collect", "request_id":null, "since_seconds":{}}),
+                        serde_json::json!({"type":"host.ping", "request_id":"after"}),
+                    ] {
+                        match crate::proto::parse_inbound(&frame.to_string()) {
+                            Ok(frame) => input.send(WsInbound::Json(Box::new(frame))).await.unwrap(),
+                            Err(_) => assert_eq!(frame["type"], "support_log.collect"),
+                        }
+                    }
+                    let before: serde_json::Value = serde_json::from_str(crate::support::tests::bounded(responses.recv()).await.unwrap().as_str()).unwrap();
+                    assert_eq!(before["request_id"], "before");
+                    let mut saw_foreground = false;
+                    let mut saw_after = false;
+                    for _ in 0..2 {
+                        let response: serde_json::Value = serde_json::from_str(crate::support::tests::bounded(responses.recv()).await.unwrap().as_str()).unwrap();
+                        if response["type"] == "session.foreground" { saw_foreground = true; }
+                        else { assert_eq!(response["request_id"], "after"); saw_after = true; }
+                    }
+                    assert!(saw_foreground && saw_after);
+                    assert!(registered.try_lock().expect("test registration lock busy").is_some());
+                    drop(input);
+                };
+                let (result, ()) = tokio::join!(dispatch, exercise);
+                result.unwrap();
+            }
+        }).await;
     }
 
     #[test]
@@ -5864,7 +6940,7 @@ mod tests {
         })
         .expect("credential loader");
         let changed =
-            wait_for_credential_change_with(&active, Duration::from_millis(10), &mut loader)
+            wait_for_credential_change_with(&active, Duration::from_millis(10), &mut loader, None)
                 .await
                 .expect("bounded reload");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -5877,11 +6953,15 @@ mod tests {
             ))
         })
         .expect("failed credential loader");
-        let error =
-            wait_for_credential_change_with(&active, Duration::from_millis(10), &mut failed_loader)
-                .await
-                .err()
-                .expect("backend failure must fail closed");
+        let error = wait_for_credential_change_with(
+            &active,
+            Duration::from_millis(10),
+            &mut failed_loader,
+            None,
+        )
+        .await
+        .err()
+        .expect("backend failure must fail closed");
         let message = format!("{error:#}");
         assert!(message.contains("credential loader failed"));
         assert!(!message.contains("never-log-this-token"));
@@ -6322,6 +7402,7 @@ mod tests {
                 Duration::from_millis(5),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(connection);
             tokio::time::timeout(Duration::from_secs(1), async {
@@ -6528,7 +7609,7 @@ mod tests {
         })
         .expect("credential loader");
         let changed =
-            wait_for_credential_change_with(&active, Duration::from_millis(2), &mut ordinary)
+            wait_for_credential_change_with(&active, Duration::from_millis(2), &mut ordinary, None)
                 .await
                 .expect("ordinary polling change");
         assert_eq!(changed.generation, 2);
@@ -6612,7 +7693,7 @@ mod tests {
         let mut loader =
             CredentialLoader::start(Duration::from_millis(200), move || Ok(committed.clone()))
                 .expect("credential loader");
-        let admitted = credential_change_now_with(&active, &mut loader)
+        let admitted = credential_change_now_with(&active, &mut loader, None)
             .await
             .unwrap()
             .expect("pre-connect gate must observe committed generation");
@@ -6712,6 +7793,7 @@ mod tests {
                 Duration::from_millis(10),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(first);
             let first_auth = tokio::select! {
@@ -6742,6 +7824,7 @@ mod tests {
                 Duration::from_millis(10),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             ),
         )
         .await
@@ -6912,6 +7995,7 @@ mod tests {
             Duration::from_secs(5),
             &mut loader,
             &mut daemon_revoked,
+            None,
         );
         tokio::pin!(connection);
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -7169,6 +8253,8 @@ mod tests {
             assert_eq!(unexpected.len(), 1);
             assert_eq!(unexpected[0]["type"], "rtc.status");
             assert_eq!(unexpected[0]["status"], "failed");
+            assert_eq!(unexpected[0]["message"], RTC_REFUSED_UNPINNED_BROWSER);
+            assert_eq!(unexpected[0]["code"], "not_approved");
             assert_eq!(unexpected[0]["session_id"], server_session_id);
             observed_tx.send(()).expect("refusal observation");
             close_rx.await.expect("close request");
@@ -7206,6 +8292,7 @@ mod tests {
                 Duration::from_secs(5),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(connection);
             tokio::time::timeout(HANDSHAKE_LIVENESS, async {
@@ -7336,6 +8423,7 @@ mod tests {
                 Duration::from_millis(5),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(connection);
             tokio::time::timeout(Duration::from_secs(1), async {
@@ -7506,6 +8594,7 @@ mod tests {
                 Duration::from_millis(5),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(connection);
             tokio::time::timeout(HANDSHAKE_LIVENESS, async {
@@ -7621,6 +8710,7 @@ mod tests {
                 Duration::from_secs(5),
                 &mut loader,
                 &mut revoked,
+                None,
             ),
         )
         .await
@@ -7719,6 +8809,68 @@ mod tests {
             assert!(!marker.exists(), "server-supplied installer executed");
             assert!(!probe_marker.exists(), "server-selected tool was probed");
         }
+    }
+
+    #[tokio::test]
+    async fn a_device_cannot_read_absence_during_a_window_change() {
+        let registry = SessionRegistry::new();
+        let rtc = RtcSessions::new();
+        let temp = tempfile::tempdir().unwrap();
+        registry.finish_discovery(temp.path().to_owned());
+        rtc.bind_registered_host_id(Uuid::new_v4()).await;
+        let pc = crate::rtc::connect_terminal_pair(&rtc, &registry, temp.path()).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let create = skilled_create(temp.path().to_str().unwrap());
+        let id = create.session_id;
+        let gate = registry.worker_gate(id);
+        let hold = gate.read().await;
+        // These operations are parked at their first await, before any
+        // endpoint or registry entry exists. A queued writer excludes probes.
+        {
+            let launch = handle_session_create(create.clone(), &registry, &rtc, &tx);
+            tokio::pin!(launch);
+            assert!(futures_util::poll!(&mut launch).is_pending());
+            assert!(crate::rtc::refusal_frames(&pc, id, "pty").await.is_empty());
+        }
+        {
+            let adoption = ensure_session_attached(id, &registry, &rtc, &tx);
+            tokio::pin!(adoption);
+            assert!(futures_util::poll!(&mut adoption).is_pending());
+            assert!(crate::rtc::refusal_frames(&pc, id, "pty").await.is_empty());
+        }
+        {
+            let restart = handle_session_restart(create, &registry, &rtc, &tx);
+            tokio::pin!(restart);
+            assert!(futures_util::poll!(&mut restart).is_pending());
+            assert!(crate::rtc::refusal_frames(&pc, id, "pty").await.is_empty());
+        }
+        assert_eq!(crate::rtc::refusal_frames(&pc, id, "pty").await.len(), 1);
+        drop(hold);
+        let stalled = rtc.stall_refusal_send(id).await;
+        let refusal = crate::rtc::refusal_frames(&pc, id, "pty");
+        tokio::pin!(refusal);
+        tokio::select! {
+            _ = stalled.wait_entered() => {}
+            _ = &mut refusal => panic!("refusal closed before send"),
+        }
+        // Dispatch can acquire the lifecycle writer for both windows while the
+        // send is stalled. Park each handler at its next lock, before any action.
+        for window in [id, Uuid::new_v4()] {
+            let mut command = skilled_create(temp.path().to_str().unwrap());
+            command.session_id = window;
+            let _before_replacement = registry.lock_generation_transition(window).await;
+            let dispatch = handle_session_restart(command, &registry, &rtc, &tx);
+            tokio::pin!(dispatch);
+            assert!(futures_util::poll!(&mut dispatch).is_pending());
+            assert_eq!(registry.generation_transition_holders(window), 2);
+        }
+        assert!(
+            refusal.await.is_empty(),
+            "stalled send ends in an ordinary close"
+        );
+        rtc.close_all().await;
+        pc.close().await.unwrap();
+        assert!(rx.try_recv().is_err());
     }
 
     fn skilled_create(cwd: &str) -> SessionCreate {
@@ -8099,6 +9251,126 @@ mod tests {
         assert!(cmd_shim_command_line(&["update", "&whoami"]).is_none());
         assert!(cmd_shim_command_line(&["--version", "user supplied"]).is_none());
     }
+
+    /// A signed offer no pin or chain admitted is `not_approved` only when
+    /// the refusal is a verdict on the device: a host that cannot read its own
+    /// identity is at fault itself, and an envelope whose sender cannot be read
+    /// names no device.
+    #[test]
+    fn an_unadmitted_offer_is_not_approved_only_as_a_verdict_on_the_device() {
+        let with_identity = credential_record(
+            1,
+            1,
+            "unadmitted-offer-token",
+            Uuid::new_v4(),
+            "https://spawn.example",
+            9,
+            &[],
+        );
+        assert!(creds::host_identity(&with_identity)
+            .ok()
+            .flatten()
+            .is_some());
+        assert_eq!(
+            unadmitted_offer_code(&with_identity, Some("SHA256:claimed")),
+            RtcCode::NotApproved
+        );
+        assert_eq!(
+            unadmitted_offer_code(&with_identity, None),
+            RtcCode::BadOffer
+        );
+        let without_identity = StoredCreds::default();
+        assert!(creds::host_identity(&without_identity)
+            .ok()
+            .flatten()
+            .is_none());
+        assert_eq!(
+            unadmitted_offer_code(&without_identity, Some("SHA256:claimed")),
+            RtcCode::Other
+        );
+        assert_eq!(
+            unadmitted_offer_code(&without_identity, None),
+            RtcCode::Other
+        );
+    }
+
+    /// Each refusal at the door says why in a code from the fixed list,
+    /// beside the message it always had, and is counted under it; without a
+    /// nonce nobody can be told, and nothing is sent or counted.
+    #[tokio::test]
+    async fn a_refused_offer_says_why_in_a_code() {
+        let rtc_sessions = RtcSessions::new();
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let nonce = "a".repeat(32);
+        let scope_type = "host".to_owned();
+        let protocol = "spawn.host.ctl".to_owned();
+        let scope_id = Uuid::new_v4();
+        let sites = [
+            (
+                "The offer did not describe the session it was routed to.",
+                RtcCode::BadOffer,
+                "bad_offer",
+            ),
+            (
+                RTC_REFUSED_UNPINNED_BROWSER,
+                RtcCode::NotApproved,
+                "not_approved",
+            ),
+            (
+                "This host cannot sign an RTC answer right now.",
+                RtcCode::Other,
+                "other",
+            ),
+            (
+                "This host requires signed RTC signalling.",
+                RtcCode::NotApproved,
+                "not_approved",
+            ),
+        ];
+        for (message, code, word) in sites {
+            refuse_rtc_offer(
+                &out_tx,
+                &rtc_sessions,
+                "refused-offer",
+                Some(&nonce),
+                Some(&scope_type),
+                Some(scope_id),
+                Some(&protocol),
+                Some(1),
+                message,
+                code,
+            );
+            let frame = out_rx.try_recv().expect("the refusal is sent");
+            let value: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+            assert_eq!(value["type"], "rtc.status");
+            assert_eq!(value["session_id"], "refused-offer");
+            assert_eq!(value["binding_nonce"], nonce);
+            assert_eq!(value["status"], "failed");
+            assert_eq!(value["message"], message);
+            assert_eq!(value["code"], word);
+        }
+        refuse_rtc_offer(
+            &out_tx,
+            &rtc_sessions,
+            "no-nonce",
+            None,
+            Some(&scope_type),
+            Some(scope_id),
+            Some(&protocol),
+            Some(1),
+            RTC_REFUSED_UNPINNED_BROWSER,
+            RtcCode::NotApproved,
+        );
+        assert!(out_rx.try_recv().is_err());
+        assert_eq!(
+            rtc_sessions.outcomes().await.refused,
+            BTreeMap::from([
+                ("bad_offer".to_owned(), 1),
+                ("not_approved".to_owned(), 2),
+                ("other".to_owned(), 1),
+            ])
+        );
+    }
 }
 
 async fn handle_session_restart(
@@ -8108,6 +9380,8 @@ async fn handle_session_restart(
     out_tx: &mpsc::Sender<WsOutbound>,
 ) {
     let session_id = create.session_id;
+    let gate = registry.worker_gate(session_id);
+    let _change = gate.write().await;
     let daemon_pid = std::process::id();
     tracing::info!(daemon_pid, %session_id, "session.restart");
 
@@ -8188,7 +9462,7 @@ async fn handle_session_restart(
         return;
     }
     tracing::info!(daemon_pid, %session_id, phase = "launching_replacement", "session restart progress");
-    handle_session_create(create, registry, rtc_sessions, out_tx).await;
+    launch_session(create, registry, rtc_sessions, out_tx).await;
     // The replacement is registered (or its failure is on the wire): a device
     // re-offering on this word is not refused for a session that is gone.
     if let Some(announcements) = announcements {
@@ -8351,7 +9625,7 @@ async fn send_spawn_failed_exit(session_id: Uuid, out_tx: &mpsc::Sender<WsOutbou
     }
 }
 
-async fn spawn_exit_forwarder(
+pub(crate) async fn spawn_exit_forwarder(
     session_id: Uuid,
     generation: u64,
     exit_rx: tokio::sync::oneshot::Receiver<pty::ExitReason>,
@@ -8489,6 +9763,8 @@ async fn ensure_session_attached(
     }
     // Serialize lazy adoption: snapshot bursts and stdin dispatch racing here
     // would double-connect and displace each other's worker connections.
+    let gate = registry.worker_gate(session_id);
+    let _change = gate.write().await;
     let _guard = registry.lock_attach().await;
     if registry.contains(session_id) {
         return AttachOutcome::Attached;
@@ -8516,7 +9792,11 @@ async fn rediscover_existing_sessions(
     rtc_sessions: &RtcSessions,
     out_tx: &mpsc::Sender<WsOutbound>,
 ) {
-    for session_id in worker_backend::discover_ids() {
+    let Ok(dir) = worker_backend::worker_dir() else {
+        return;
+    };
+    use spawnd::sessiond::endpoint;
+    for session_id in endpoint::discover_ids(&dir, &endpoint::config_root_tag()) {
         if registry.contains(session_id) {
             continue;
         }
@@ -8528,4 +9808,5 @@ async fn rediscover_existing_sessions(
             }
         }
     }
+    registry.finish_discovery(dir);
 }

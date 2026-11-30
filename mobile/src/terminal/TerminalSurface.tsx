@@ -59,13 +59,18 @@ export interface TerminalSurfaceHandle {
   takeControl(): void;
 }
 
-export interface TerminalSurfaceProps extends Omit<SessionTransportOptions, "bridge" | "theme"> {
+export interface TerminalSurfaceProps
+  extends Omit<SessionTransportOptions, "bridge" | "theme" | "attachResultListener" | "run"> {
   style?: StyleProp<ViewStyle>;
+  /** Which run of the session this is. A new one ends a long wait the host's
+   *  word that it does not run the last one began. */
+  run?: string;
   /** Whether this surface's first ready counts as opening the session and
    *  takes its display lease. True for a terminal someone opened; false for
    *  one mounted because its window moved to another host — a reconnect,
    *  which never takes control. Read at mount. */
   claimDisplay?: boolean;
+  onAttachResult?(notRunning: boolean): void;
   onTransport?(transport: SessionTransport): void;
   onStateChange?(state: TransportState): void;
   onError?(error: TransportError): void;
@@ -106,9 +111,11 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
       initialSize,
       fontSize,
       hostId,
+      run = "",
       style,
       claimDisplay = true,
       onTransport,
+      onAttachResult,
       onStateChange,
       onError,
       onDiagnostic,
@@ -130,10 +137,13 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
     const workerLoaded = useRef(false);
     const retiredForBackground = useRef(false);
     const claimsOnOpen = useRef(claimDisplay);
+    const currentRun = useRef(run);
+    currentRun.current = run;
     const selectionSequence = useRef(0);
     const selectionWaiters = useRef(new Map<string, SelectionWaiter>());
     const callbacks = useRef({
       onTransport,
+      onAttachResult,
       onStateChange,
       onError,
       onDiagnostic,
@@ -148,6 +158,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
     });
     callbacks.current = {
       onTransport,
+      onAttachResult,
       onStateChange,
       onError,
       onDiagnostic,
@@ -166,6 +177,8 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
         createSessionTransport({
           sessionId,
           hostIdentityPublicKey,
+          attachResultListener: () => callbacks.current.onAttachResult,
+          run: () => currentRun.current,
           initialSize: { cols: initialSize.cols, rows: initialSize.rows },
           theme: initialTheme.current,
           bridge,
@@ -254,6 +267,8 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
         if (reason === "interface-change") transport.networkChanged?.();
       });
     }, [transport]);
+
+    useEffect(() => transport.runChanged?.(run), [run, transport]);
 
     const openTransport = useCallback((): void => {
       void transport.open().catch((error: unknown) => {

@@ -102,7 +102,23 @@
       });
       return;
     }
-    const dc = api.state.pc.createDataChannel(`spawn.host.ctl/${id}`, { ordered: true });
+    let dc;
+    try {
+      dc = api.state.pc.createDataChannel(`spawn.host.ctl/${id}`, { ordered: true });
+    } catch {
+      post(id, {
+        type: "error",
+        code: "host_consumer_open",
+        message: "Host tool channel could not open.",
+        retryable: false,
+      });
+      // Ready, yet the WebView would not create the channel (#184): the
+      // watch replaces the peer, within its limits, once the tool has its
+      // answer. Only this call says that; anything else that throws in here
+      // is the tool's own failure, not the peer's.
+      api.channelWatch?.creationFailed();
+      return;
+    }
     const entry = {
       dc,
       queue: [],
@@ -173,7 +189,7 @@
     api.channelWatch?.opened(dc.label);
     dc.onmessage = ({ data }) => {
       if (consumers.get(id) !== entry) return;
-      api.channelWatch?.answered(dc.label);
+      api.channelWatch?.answered(dc.label, true);
       protocol.receiveHostCtl(data);
     };
     dc.onclose = dc.onerror = () => {

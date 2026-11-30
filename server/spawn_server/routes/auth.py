@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +21,7 @@ from ..ws.broker import get_broker
 from .account_recovery import send_verification_email
 
 router = APIRouter(prefix="/api", tags=["auth"])
+log = logging.getLogger(__name__)
 
 
 def _set_session_cookie(response: Response, token: str) -> None:
@@ -184,7 +188,9 @@ async def sign_out_everywhere(
 @router.post("/account/delete", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_account(
     body: schemas.AccountDeleteRequest,
+    request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user: User = Depends(auth.current_user),
     session: AsyncSession = Depends(get_session),
 ) -> None:
@@ -234,20 +240,34 @@ async def delete_account(
         .scalars()
         .all()
     )
-    await session.execute(delete(HostKeyClaim).where(HostKeyClaim.owner_user_id == user.id))
-    await session.execute(delete(User).where(User.id == user.id))
-    await session.commit()
+    from ..support_log_files import get_store
+    from ..support_log_retention import account_file_ids, start_file_cleanup
 
-    for host_id in host_ids:
-        try:
-            daemon = get_broker().get_daemon_for_host(host_id)
-            if daemon is not None:
-                await daemon.close()
-        except Exception:
-            pass
+    owner = user.id
+    store = get_store(request.app)
+    file_ids = await account_file_ids(session, owner) if store is not None else ()
+    await session.execute(delete(HostKeyClaim).where(HostKeyClaim.owner_user_id == owner))
+    await session.execute(delete(User).where(User.id == owner))
+    await session.commit()
 
     response.delete_cookie(
         "spawn_session",
         samesite="lax",
         secure=get_settings().public_url.startswith("https://"),
     )
+    if file_ids:
+        background_tasks.add_task(start_file_cleanup, store, file_ids)
+    if host_ids:
+        background_tasks.add_task(_close_daemon_sockets, host_ids)
+
+
+async def _close_daemon_sockets(host_ids: Sequence[str]) -> None:
+    for host_id in host_ids:
+        try:
+            daemon = get_broker().get_daemon_for_host(host_id)
+            if daemon is not None:
+                await asyncio.wait_for(
+                    daemon.websocket.close(code=4001, reason="host revoked"), timeout=1.0
+                )
+        except Exception:
+            log.debug("Could not close daemon socket after account deletion", exc_info=True)

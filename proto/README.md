@@ -36,6 +36,18 @@ Daemon host-key proof during pairing uses
 [`HOST_PAIR_POSSESSION_V1.md`](HOST_PAIR_POSSESSION_V1.md) and the Rust-produced
 `host-pair-possession-v1-vectors.json` corpus.
 
+The daemon-only support sharing statement is specified in
+[`SUPPORT_LOG_CONSENT_V1.md`](SUPPORT_LOG_CONSENT_V1.md), with generated on/off and negative device-attribution
+vectors in [`support-log-consent-v1-vectors.json`](support-log-consent-v1-vectors.json).
+Regenerate with `cargo run --locked --example generate_support_log_consent_vectors`
+from `daemon/`; Rust tests consume the corpus. It adds `register.supports_support_log`,
+optional `registered.support_log_consent`, `host.support_log_consent`, and
+`support_log.collect`. These are additive, with no control-subprotocol bump.
+The daemon can verify and upload, but no server sender/storage or app signer
+exists yet, so sharing remains off. The spec defines null versus absent,
+account/device authorization, NDJSON body limits, local receipts and POST headers.
+Since that daemon release, web and phone sign the choice in Account and check the wording against `support-log-copy.json`.
+
 ## Identifiers
 
 - All IDs are UUIDv4 strings in JSON, raw 16-byte big-endian in binary frames.
@@ -337,6 +349,7 @@ Built-in agents (server-seeded, idempotent, `owner_user_id = null`):
 - **opencode** — command `opencode`, install `npm install -g opencode-ai`, yolo `OPENCODE_PERMISSION` (it has no flag; permissions are configuration)
 - **aider-sonnet** — command `aider --model claude-sonnet-4-6`, install `pipx install aider-chat || pip install --user aider-chat`, yolo `--yes-always`
 - **hermes** — command `hermes`, install `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`, yolo `--yolo`
+- **antigravity** — Google's Antigravity CLI: command `agy`, install `curl -fsSL https://antigravity.google/cli/install.sh | bash`, yolo `--dangerously-skip-permissions`
 
 There is no `shell` built-in: sessions *are* shells.
 
@@ -347,6 +360,17 @@ carrying that name is an unofficial third-party bridge, and pointing a
 built-in at one would be a supply-chain decision, not a version check. It does
 get the daemon's self-updater (`hermes update --yes`), the same treatment as
 `claude-code`.
+
+`antigravity` installs from a vendor script too — one native binary, no
+registry package — so the tools panel shows its installed `agy --version`
+with no "latest". It names its own conversations and cannot be started under
+an id a client chose, so it is launched plainly, and no host names the
+conversation of its window yet (`conv.inspect` answers for `claude-code` and
+`codex` only): a restart types `agy --continue`, the newest conversation in
+the window's folder, as Claude Code does when it has no id, and never reads
+the window's recorded id. `agy --conversation <id>` is how one would be
+resumed by name once a host can name it; that needs a daemon change.
+`agent.transcripts` answers `supported: false` for it, as for `opencode`.
 
 > spawn does not manage agent-CLI provider credentials. Each agent CLI handles
 > its own login interactively on the host (e.g. `claude /login` writes

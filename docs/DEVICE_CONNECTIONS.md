@@ -45,8 +45,14 @@ stops announcing without releasing its lock (a hung tab, or one frozen without
 its freeze event) loses it: a visible tab that hears nothing for ten seconds
 steals the lock, and the silent owner stands down and follows when it resumes.
 A tab whose own timers were suspended does not count that gap as the owner's
-silence. A connection that retires itself is rebuilt by the provider rather
-than left closed until a reload.
+silence. The owner closes the channels of a tab it has not heard from for
+twelve seconds; a waiting tab renews that lease whenever it hears the owner
+announce, at most every four seconds, and again when it is shown, so a
+background tab whose own timers run once a minute keeps its terminals open
+rather than reopening them, two channels each, over and over; a tab that is
+really gone still loses them twelve seconds after its last word. A connection
+that retires itself is rebuilt by the provider rather than left closed until
+a reload.
 
 An owner can also keep announcing while it holds nothing usable — page code
 from before a fix, or a client that lost track of its own peer — and every
@@ -64,10 +70,13 @@ sees a stuck link takes the lock, as from a silent owner, whatever page code
 the owner runs. An owner that sees its own keeps the lock and replaces its
 connection, under the same term with the epoch moved on; giving the lock up
 would hand it to the tab that has waited longest, as likely as not a hidden
-one on older page code. Each take-over in a row doubles the wait, to at most
-ten minutes. Every tab reads the row from local storage and writes it under a
-lock of its own, so one tab acts per wait; it ends when the link becomes
-ready, and a row twenty minutes old counts as none. Where local storage cannot
+one on older page code. A take-over counts in the browser's one row of
+replacements (below). It waits until the link has been stuck, and the row's
+last action is as old, for thirty seconds when the row is empty, and twice
+that for each replacement already in it: a minute after one, then two, four
+and eight minutes, to at most ten. Every
+tab reads the row from local storage and writes a take-over under a lock of
+its own, so one tab acts per wait. Where local storage cannot
 be used, the term and the row stay with the tab, and each tab backs off on its
 own. A host the server calls offline, a network down for everyone (the host
 list stops refreshing) and a machine that slept (the sleep is not counted)
@@ -112,22 +121,90 @@ an answer stands the watch down: a refusal is one — the daemon closes a
 channel it refuses at once. A host briefly unreachable loses ICE consent and
 leaves readiness, which resets the watch. A real wedge is replaced about
 thirty seconds after the first unanswered open (ten to suspect, twenty for the
-two probes), or about sixty when the root has gone silent too. One proof at a
-time; rebuilds for this reason are at least thirty seconds apart, each one in a
-run doubling that to at most five minutes, and a run ends only when the
-replacement has gone five minutes without a suspicion: views reattaching and
-being answered after a rebuild say nothing about whether the fault returns.
-Each rebuild logs one line naming the host and how long each step waited, and
-nothing a terminal carries: the browser console, the phone's device log. The
-phone's terminal Diagnostics sheet shows the reason's code and message, not
-those timings. Meanwhile a terminal that has drawn nothing yet, the browser's
-Hosts row for that host and the phone's host card all say "The connection
-stopped opening new terminals and tools. SPAWN D is making a new one." A probe
+two probes), or about sixty when the root has gone silent too. A channel the
+holder cannot create while its peer is ready is a reason too (#184): on a
+connected peer `createDataChannel` throws, for the channels the app opens, when
+it has nothing left to give a new one (in Chrome, when no stream id is free or
+when the labels and protocols of the channels it still holds, closing ones
+included, would pass 1 MiB with the new one's), so the holder replaces the
+peer at once (within the backoff below), without a probe, whose shorter label
+could still fit. That goes for a terminal's channels, a tool's and a probe's
+alike, in the browser's owner tab and in the phone's host worker; a creation
+refused because the peer is not ready says nothing. One proof at a time. A
+rebuild counts in the holder's row of replacements (below), which a new peer
+inherits: the first in a row is made at once, the second thirty seconds after
+the first, each further one twice the wait before, to at most ten minutes. For
+a fault every new peer has, the browser rebuilds at once and then 30 seconds,
+1, 2, 4 and 8 minutes apart, then every 10 minutes. Each rebuild logs one
+line naming the host and what each step found (how long it waited, or that a
+channel could not be created), and nothing a terminal carries: the browser
+console, the phone's device log. The phone's terminal Diagnostics sheet shows
+the reason's code and message, not those timings. Meanwhile a terminal that
+has drawn nothing yet, the browser's Hosts row for that host and the phone's
+host card all say "The connection stopped opening new terminals and tools.
+SPAWN D is making a new one." A probe
 is an ordinary host-control channel to a daemon that accepts it, so on a
 current daemon its hello also makes the daemon publish one content-free
 `rtc.status connected` for the device's binding through the server; nothing
 else about the watch reaches the server beyond the rebuild's `rtc.close` and
 offer.
+
+The browser counts every replacement of a host's connection that is not
+working in one row: a take-over and the owner tab's rebuild. Retry is not
+counted and never waits, and neither is a change to this browser's host
+approvals, which retries every host's connection. The row is kept in local
+storage as `<count>:<when>`, the format tabs on older page code read and write
+too, so a new owner tab, a new connection and a new watch inherit it instead
+of starting from nothing, and a rebuild followed by a take-over, or the
+reverse, is paced as two in a row. A tab still open on older page code deletes
+the stored row whenever its link becomes ready; the tab that last wrote the
+row keeps its own copy of it for twenty minutes while it leads, so that does
+not start the row again from nothing. A tab that loses the lead forgets its
+copy, since the tab that leads next reads or writes the stored row itself. The row ends when the connection has demonstrably
+worked for five minutes: ready, a channel the daemon speaks on first answered
+since the row's last action, and no suspicion or replacement since. Becoming
+ready is not enough, since a peer can be ready while no channel opens on it.
+A row twenty minutes old counts as none. On the phone the row is the host
+worker's own, kept for its worker document's life (a new WebView owner, an
+account switch or a reload starts a new one), so new peers, signalling
+sockets and a return from the background inherit it: the second replacement
+waits thirty seconds after the first, each further one twice the wait before,
+to at most ten minutes; it ends once a peer has worked for five minutes.
+Retry does not count in it.
+
+Once three replacements in a row have not given the host a connection that
+works (the row's count is three or more and no channel the daemon speaks on
+first has been answered since its last action), the browser owner's snapshot
+says so (`cannotOpen`): while the link is not ready, and on a ready link once
+something has failed on it since it came up (a channel unanswered, given up
+on or not created), since a ready link with no trouble is not known to be
+failing. A terminal that has drawn nothing yet and the
+host's Hosts row and card say "SPAWN D can't open terminals on this host right
+now. It keeps trying." with Retry, in place of "making a new one" and "taking
+longer than usual", in every tab; a tab on older page code ignores it. Retry
+replaces the connection at once, even one that reads as ready. The slow
+attempts go on at the bound while something keeps opening channels on the
+host (a terminal or a tool retrying) or, before the link is ready, while the
+rules above allow a take-over; a link that is ready with nothing opened on it
+is not tried again until something is. The text goes the moment a channel is
+answered, or when the row is twenty minutes old. From the third replacement in a row, or when a lost connection's
+three minutes of quick reconnects are spent, the phone says the same sentence
+on the host's card with Retry, and in a terminal that has drawn nothing yet.
+Its worker reports once per peer when the daemon first speaks on a channel;
+the text goes then, not on ready, Retry or a return from the background.
+
+Nothing else ever ages a connection, and Chrome refuses a new data channel
+once the labels and protocols of the channels a peer still holds pass 1 MiB,
+about 8,700 channels at this app's label size (#184). So the browser's owner
+tab retires its own peer, by the same road as a rebuild, once it has created
+4,000 channels on it or the peer has been ready for 20 hours, at a quiet
+moment: no channel on it has carried data either way for 30 seconds. With no
+quiet moment it retires the peer anyway at 6,000 channels or 24 hours. A
+retirement is not a failure: it is not counted in the row, shows neither
+replacement text, and waits while the row has a replacement for failure in
+it. It logs one console line naming the host and the limit reached, and views
+attach again as after any rebuild. The phone needs no such rule: it gives its
+connection up whenever the app leaves the foreground.
 
 `signalling_lost` and `rebound` describe the daemon's control socket to the
 server, not the peer, which survives both by design; clients do not act on
@@ -138,8 +215,29 @@ rebind. A binding that was rebound once therefore ends at orphan expiry like
 any other: when its daemon then stays off the server for more than the sixty
 seconds of the orphan window, the device is told `unavailable` and builds a
 fresh peer, even if the direct path was still carrying data. Before, such a
-binding's expiry went unheard and the device kept that peer. Unsupported
-coordination APIs produce an explicit error. Each account, registered device key,
+binding's expiry went unheard and the device kept that peer.
+
+An `rtc.status` can carry a `code` from a fixed list kept in `daemon/src` and
+mirrored in the server's `ws/` package; older daemons and servers send none.
+The browser acts on three (`RTC_STATUS_CODES_ACTED_ON` in
+`web/src/lib/hostControl.ts`). `capacity`, with `failed` or `unavailable`,
+means the host has no room for another connection: a terminal that has drawn
+nothing yet and the host's Hosts row and card say "This host has no room for
+another connection right now. SPAWN D keeps trying.", and the client retries
+on its reconnect backoff, even when the answer comes during a resume or an
+ICE restart. It is the host's answer, so it is not counted as a refused offer
+and starts no take-over and no rebuild. The text stays until the host answers
+otherwise, a peer says hello, the connection is started again, or the
+signalling socket closes or fails; the host's next `capacity` brings it back. `host_offline`, the server's own
+answer when no daemon is connected, is handled as `unavailable`.
+`daemon_update_required` asks for the host's daemon to be updated, as before.
+Any other code (`not_approved` among them), an unknown one and none are
+handled as a status without a code always was. The phone acts on the same
+codes (`RTC_STATUS_CODES` in `mobile/src/terminal/transport/types.ts`) with
+the same words; a first connection answered with no room keeps trying,
+quickly for 25 seconds, then every five minutes.
+
+Unsupported coordination APIs produce an explicit error. Each account, registered device key,
 and host has its own lock and connection. Registration finishes before
 connection admission; replacing a
 device key retires its connections and authenticates successors with the new key.
@@ -155,6 +253,12 @@ Reopening restores views. Neither backgrounding nor closing the last view
 terminates a session. Signing out, changing accounts, or revoking host trust
 retires the affected connections and pending work. Replacing the phone's signing
 key also recreates its host and terminal workers, even within the same account.
+A phone connection that has been ready is not given up when its quick
+reconnects are spent: it tries every five minutes while in the foreground and
+the host is listed online, and at once on Retry, when the host comes online,
+when the network changes or when approval is reconfirmed. A first connection
+never answered, a tool's own channel, and the failures that always ended a
+connection still fail.
 
 Each host has one reconnect state and retry action, shown where that host
 already appears rather than in an app-wide banner: its dot turns `warning` in
@@ -242,7 +346,13 @@ a host runs, so both clients keep swapping a consumer's channel for a fresh
 one while it is idle past 3,500 requests, hold new requests during the swap,
 and never send more than 4,000 on one channel. A consumer refused twice in a
 row before its hello says that too many views are open (web keeps retrying
-slowly; mobile offers Retry).
+slowly; mobile offers Retry). In the browser a tool's next channel after one
+that failed or was lost, or was refused once, waits its turn: half a second,
+doubling with each in a row to thirty seconds, starting again after a hello;
+one refused twice in a row waits two seconds, doubling to thirty, as before.
+The shared connection's frequent notices no longer open one early. Only a connection the tool has made no
+attempt on yet (a new peer, or one that left ready and came back) opens one
+at once.
 Existing session replay and host-file streaming limits
 continue to apply. SCTP still shares congestion across the peer, so bandwidth
 contention must be measured with concurrent terminal and file traffic.

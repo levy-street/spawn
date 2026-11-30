@@ -39,7 +39,7 @@ from .alerts import (
     is_shell_command,
     session_died_payload,
 )
-from .broker import DaemonConn, RtcSessionBinding, get_broker
+from .broker import RTC_BINDING_REFUSED_CAPACITY, DaemonConn, RtcSessionBinding, get_broker
 from .close_codes import (
     WS_CLOSE_CONSISTENCY,
     WS_CLOSE_CONTENT_FORBIDDEN,
@@ -49,11 +49,13 @@ from .close_codes import (
     WS_CLOSE_SUPERSEDED,
 )
 from .host_signal import (
+    DAEMON_RTC_STATUS_CODES,
     HOST_CONTROL_PROTOCOL,
     HOST_DAEMON_PRESENCE_TTL_SECONDS,
     HOST_RTC_SESSION_TTL_SECONDS,
     HOST_RTC_STATUS_ALLOWLIST,
     RTC_BINDING_ORPHAN_GRACE_SECONDS,
+    RTC_STATUS_CODE_CAPACITY,
     RTC_TERMINAL_STATUSES,
     HostOwnerRevocation,
     HostPresenceOwner,
@@ -320,6 +322,8 @@ async def _prepare_host_activation(
         # daemon clears a stale mismatch rather than inheriting it.
         "worker_mismatch": registration.get("worker_mismatch") is True,
     }
+    if "supports_support_log" in registration:
+        values["support_log_capable"] = registration["supports_support_log"]
     if current.daemon_connection_id is not None and current.daemon_connection_id != connection_id:
         values["last_disconnect_at"] = _utcnow()
         values["last_disconnect_reason"] = "superseded"
@@ -1745,7 +1749,7 @@ async def _process_host_rtc_signal(
                 return True
             await _bounded_send_text(conn, signal)
             return True
-        registered = await broker.register_rtc_session(
+        refusal = await broker.try_register_rtc_session(
             session_id,
             remote_browser,
             daemon=conn,
@@ -1757,21 +1761,21 @@ async def _process_host_rtc_signal(
             signed_signal=signed_signal,
             ttl_seconds=HOST_RTC_SESSION_TTL_SECONDS,
         )
-        if not registered:
+        if refusal is not None:
+            refused: dict[str, object] = {
+                "type": "rtc.status",
+                "session_id": session_id,
+                "scope_type": "host",
+                "scope_id": conn.host_id,
+                "protocol": HOST_CONTROL_PROTOCOL,
+                "protocol_version": protocol_version,
+                "binding_nonce": binding_nonce,
+                "status": "failed",
+            }
+            if refusal == RTC_BINDING_REFUSED_CAPACITY:
+                refused["code"] = RTC_STATUS_CODE_CAPACITY
             try:
-                await _bounded_send_text(
-                    remote_browser,
-                    {
-                        "type": "rtc.status",
-                        "session_id": session_id,
-                        "scope_type": "host",
-                        "scope_id": conn.host_id,
-                        "protocol": HOST_CONTROL_PROTOCOL,
-                        "protocol_version": protocol_version,
-                        "binding_nonce": binding_nonce,
-                        "status": "failed",
-                    },
-                )
+                await _bounded_send_text(remote_browser, refused)
             except Exception:
                 await _close_daemon_consistency_failure(conn)
                 return False
@@ -2315,6 +2319,13 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                     conn.supports_device_connections = (
                         obj.get("supports_device_connections") is True
                     )
+                    app = websocket.scope.get("app")
+                    pump = getattr(app.state, "support_log_pump", None) if app else None
+                    if pump is None:
+                        obj.pop("supports_support_log", None)
+                    else:
+                        conn.supports_support_log = obj.get("supports_support_log") is True
+                        obj["supports_support_log"] = conn.supports_support_log
                     live_bindings = _validated_live_bindings(obj.get("live_bindings"))
                     # Reserve a durable generation without touching the active
                     # database or Redis owner. Only the later CAS promotion is
@@ -2453,6 +2464,9 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                         if conn.keeps_peers_across_reconnect:
                             await _reconcile_live_bindings(conn, live_bindings)
                         await _auto_update_after_registration(conn)
+                        if conn.supports_support_log:
+                            conn.support_registration_complete = True
+                            pump.wake.set()
                     if not registration_accepted:
                         async with _bounded_host_ownership_session() as session:
                             await _mark_host_offline_if_owner(session, host.id, conn.id, generation)
@@ -3017,6 +3031,11 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                         message = obj.get("message")
                         if isinstance(message, str):
                             payload["message"] = message[:256]
+                        # Why, as one word from the fixed list; anything else
+                        # is left behind.
+                        code = obj.get("code")
+                        if isinstance(code, str) and code in DAEMON_RTC_STATUS_CODES:
+                            payload["code"] = code
                         payload.update(
                             {
                                 "scope_type": binding.scope_type,

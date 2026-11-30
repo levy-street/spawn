@@ -7,6 +7,7 @@
 //! shared `spawnd status` reported its own version and "up to date" for an
 //! instance whose daemon was a different build, refusing every new session.
 
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -36,6 +37,11 @@ struct InstanceStatus {
     /// live daemon, or from one that predates the gauge.
     #[serde(skip_serializing_if = "Option::is_none")]
     rtc_peers: Option<crate::state::RtcPeerGauge>,
+    /// The age of the oldest live peer, and the retirements and refusals
+    /// since the daemon started, by code, as the live daemon last reported
+    /// them; absent without a live daemon, or from one that predates them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rtc_outcomes: Option<crate::state::RtcPeerOutcomes>,
     /// The build this instance runs: its live daemon's, else the release it
     /// is pointed at, else — with neither — this command's own.
     version: String,
@@ -53,6 +59,11 @@ struct InstanceStatus {
     launch: String,
     /// Whether the running daemon's spawn-worker matches it.
     pair: String,
+    /// The daemon's own support log (support_log.rs), which stays on this
+    /// machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    support_log: Option<String>,
+    support_sharing: crate::support_store::SharingStatus,
 }
 
 #[derive(Debug, Serialize)]
@@ -190,6 +201,7 @@ async fn inspect_instance(dir: &Path, server_cli: Option<String>) -> Result<Inst
     let connection = connection_text(dir, heartbeat);
     let sessions = heartbeat.map_or(0, |state| state.sessions);
     let rtc_peers = build.live().and_then(|state| state.rtc_peers);
+    let rtc_outcomes = build.live().and_then(|state| state.rtc_outcomes.clone());
     let update = release_state(&server, build.tree.as_deref()).await;
     let host_key = crate::creds::host_identity(&stored)?.map(|identity| identity.fingerprint);
     let running = build.live().map(|state| RunningBuild {
@@ -208,6 +220,49 @@ async fn inspect_instance(dir: &Path, server_cli: Option<String>) -> Result<Inst
     });
     let launch = launch_text(build.live());
     let pair = pair_text(build.live());
+    let support_log = crate::support_log::current_path(dir)
+        .ok()
+        .map(|path| path.display().to_string());
+    let support_config = dir.to_owned();
+    let support_trust = crate::support::Trust::from_record(&stored);
+    // Sharing inspection only reads existing support files.
+    let support_sharing = if let Some(worker) = crate::support_io::Worker::process() {
+        worker
+            .run(
+                tokio::time::Instant::now() + crate::support_io::IO_DEADLINE,
+                move || {
+                    crate::support_log::support_dir(&support_config)
+                        .ok()
+                        .map(|path| {
+                            let mut sharing = crate::support_store::status(
+                                &support_config,
+                                &support_trust,
+                                &path,
+                            );
+                            sharing.runtime = crate::state::read(&support_config)
+                                .ok()
+                                .flatten()
+                                .filter(|state| {
+                                    crate::state::daemon_state_is_live(&support_config, state)
+                                })
+                                .and_then(|state| {
+                                    state
+                                        .support_runtime
+                                        .map(crate::support::RuntimeStatus::today)
+                                });
+                            if sharing.runtime.is_none_or(|state| state.denied.is_some()) {
+                                sharing.enabled = false;
+                            }
+                            sharing
+                        })
+                        .unwrap_or_default()
+                },
+            )
+            .await
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     Ok(InstanceStatus {
         account: dir
             .file_name()
@@ -220,6 +275,7 @@ async fn inspect_instance(dir: &Path, server_cli: Option<String>) -> Result<Inst
         service: crate::service::status(dir),
         sessions,
         rtc_peers,
+        rtc_outcomes,
         version: build.version,
         update,
         host_key,
@@ -229,6 +285,8 @@ async fn inspect_instance(dir: &Path, server_cli: Option<String>) -> Result<Inst
         release,
         launch,
         pair,
+        support_log,
+        support_sharing,
     })
 }
 
@@ -308,6 +366,15 @@ fn live_connection_text(state: &crate::state::StateFile) -> String {
         return format!("connected · {age} · last error: none");
     }
     match state.last_error.as_ref() {
+        Some(error) if error.kind == "auth" && error.detail == "token_revoked" => {
+            let mut message = String::from(
+                "The server no longer accepts this machine's login. To renew it, run spawnd login --no-run with the same --config-dir and --server options this SPAWN D instance runs with. If this machine was removed from your account, pair it again.",
+            );
+            if let Some(next) = &error.next_attempt_at {
+                let _ = write!(message, " Next attempt at {next}.");
+            }
+            message
+        }
         Some(error) if error.kind == "auth" => {
             "rejected by server (signed out) — fix with: spawnd login".into()
         }
@@ -324,7 +391,10 @@ fn format_age(connected_at: i64) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let seconds = now.saturating_sub(connected_at).max(0) as u64;
+    format_seconds(now.saturating_sub(connected_at).max(0) as u64)
+}
+
+fn format_seconds(seconds: u64) -> String {
     if seconds < 60 {
         "under 1 min".into()
     } else if seconds < 3_600 {
@@ -372,8 +442,6 @@ async fn release_state(server: &url::Url, instance_tree: Option<&str>) -> String
 }
 
 fn format_plain(output: &StatusOutput, verbose: u8) -> String {
-    use std::fmt::Write;
-
     let mut text = String::new();
     for (index, instance) in output.instances.iter().enumerate() {
         if index > 0 {
@@ -397,6 +465,22 @@ fn format_plain(output: &StatusOutput, verbose: u8) -> String {
                 text,
                 "  peers        {} of {} in use · {} closing · {} host closing",
                 peers.in_use, peers.cap, peers.closing, peers.host_closing
+            );
+        }
+        if let Some(outcomes) = &instance.rtc_outcomes {
+            let oldest = outcomes
+                .oldest_secs
+                .map_or_else(|| "none live".into(), format_seconds);
+            let _ = writeln!(text, "               oldest peer {oldest}");
+            let _ = writeln!(
+                text,
+                "               retired since start: {}",
+                counts_text(&outcomes.retired)
+            );
+            let _ = writeln!(
+                text,
+                "               refused since start: {}",
+                counts_text(&outcomes.refused)
             );
         }
         let _ = writeln!(
@@ -429,6 +513,60 @@ fn format_plain(output: &StatusOutput, verbose: u8) -> String {
         };
         let _ = writeln!(text, "  host key     {shown}");
         let _ = writeln!(text, "  browser pins {}", instance.browser_pins);
+        let sharing = &instance.support_sharing;
+        let _ = writeln!(
+            text,
+            "  sharing      {}",
+            if sharing.enabled { "on" } else { "off" }
+        );
+        if let (Some(device), Some(at)) = (sharing.signer_device_id, sharing.issued_at_ms) {
+            let _ = writeln!(
+                text,
+                "               approved by device {device} at {at} ms since Unix epoch"
+            );
+        }
+        if sharing.account_unproven {
+            let _ = writeln!(
+                text,
+                "               unavailable until a device approval proves the account"
+            );
+        }
+        if let Some(runtime) = sharing
+            .runtime
+            .filter(|r| r.denied.is_some() || r.dropped_requests > 0)
+        {
+            if let Some(reason) = runtime.denied {
+                let _ = writeln!(
+                    text,
+                    "               {}; restarting SPAWN D on this machine clears it",
+                    reason.reason()
+                );
+            }
+            let _ = writeln!(
+                text,
+                "               {} collection requests dropped today",
+                runtime.dropped_requests
+            );
+        }
+        if sharing.server_off {
+            let _ = writeln!(text, "               the server switched sharing off");
+        }
+        for receipt in &sharing.recent {
+            let outcome = serde_json::to_value(receipt.outcome).unwrap_or_default();
+            let _ = writeln!(
+                text,
+                "  collection   {} · {} · {} · {} bytes · {} lines · {} seconds",
+                receipt.time,
+                receipt.request_id,
+                outcome.as_str().unwrap_or("failed"),
+                receipt.bytes,
+                receipt.lines,
+                receipt.window
+            );
+        }
+        if let Some(path) = &instance.support_log {
+            let _ = writeln!(text, "  support log  {path} · kept on this machine");
+        }
     }
     let others = output.instances.len().saturating_sub(1);
     if others == 0 {
@@ -444,6 +582,20 @@ fn format_plain(output: &StatusOutput, verbose: u8) -> String {
     text
 }
 
+/// Counts by code, most first: `superseded 12 · disconnected 3`, or `none`.
+fn counts_text(counts: &std::collections::BTreeMap<String, u64>) -> String {
+    let mut sorted: Vec<_> = counts.iter().filter(|(_, count)| **count > 0).collect();
+    if sorted.is_empty() {
+        return "none".into();
+    }
+    sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    sorted
+        .iter()
+        .map(|(code, count)| format!("{code} {count}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn abbreviate(value: &str) -> String {
     if value.chars().count() <= 16 {
         return value.to_owned();
@@ -457,6 +609,7 @@ mod tests {
 
     fn state(version: &str, exe: Option<&str>, worker_mismatch: bool) -> crate::state::StateFile {
         crate::state::StateFile {
+            support_runtime: None,
             pid: std::process::id(),
             process_started_100ns: None,
             task_breakaway_denied: None,
@@ -468,6 +621,7 @@ mod tests {
                 kind: "auth".into(),
                 detail: "token_revoked".into(),
                 at: "2026-08-25T00:00:00Z".into(),
+                next_attempt_at: None,
             }),
             sessions: 1,
             tree: None,
@@ -481,13 +635,24 @@ mod tests {
                 host_closing: 0,
                 cap: 128,
             }),
+            rtc_outcomes: None,
         }
     }
 
     #[test]
     fn auth_heartbeat_has_the_exact_status_remedy() {
+        let remedy = "The server no longer accepts this machine's login. To renew it, run spawnd login --no-run with the same --config-dir and --server options this SPAWN D instance runs with. If this machine was removed from your account, pair it again.";
+        let mut heartbeat = state("0.1.0", None, false);
+        assert_eq!(live_connection_text(&heartbeat), remedy);
+        heartbeat.last_error.as_mut().unwrap().next_attempt_at =
+            Some("2026-08-25T00:05:00Z".into());
         assert_eq!(
-            live_connection_text(&state("0.1.0", None, false)),
+            live_connection_text(&heartbeat),
+            format!("{remedy} Next attempt at 2026-08-25T00:05:00Z.")
+        );
+        heartbeat.last_error.as_mut().unwrap().detail = "token_expired".into();
+        assert_eq!(
+            live_connection_text(&heartbeat),
             "rejected by server (signed out) — fix with: spawnd login"
         );
     }
@@ -539,6 +704,14 @@ mod tests {
                     host_closing: 2,
                     cap: 128,
                 }),
+                rtc_outcomes: Some(crate::state::RtcPeerOutcomes {
+                    oldest_secs: Some(3 * 3_600 + 5),
+                    retired: [("disconnected", 3), ("superseded", 12), ("ice_failed", 3)]
+                        .into_iter()
+                        .map(|(code, count)| (code.to_owned(), count))
+                        .collect(),
+                    refused: Default::default(),
+                }),
                 version: "0.4.2+gabc.diagnostics".into(),
                 update: "up to date".into(),
                 host_key: Some("SHA256:Yr0kQmVd12345678".into()),
@@ -564,6 +737,10 @@ mod tests {
                 }),
                 launch: "release store".into(),
                 pair: "matches".into(),
+                support_sharing: Default::default(),
+                support_log: Some(
+                    "/Users/x/.local/state/spawn/logs/3f9ac3e1/support/support.jsonl".into(),
+                ),
             }],
         };
         let plain = format_plain(&output, 0);
@@ -574,12 +751,17 @@ mod tests {
         // names what it is pointed at; the command's own build is one line
         // at the end, never mistaken for either.
         assert!(plain.contains("  sessions     2 running\n"));
-        assert!(plain.contains("  peers        5 of 128 in use · 1 closing · 2 host closing\n"));
+        assert!(plain.contains(
+            "  peers        5 of 128 in use · 1 closing · 2 host closing\n               oldest peer 3 h\n               retired since start: superseded 12 · disconnected 3 · ice_failed 3\n               refused since start: none\n  version"
+        ));
         assert!(plain.contains("  version      0.4.2+gabc.diagnostics · up to date\n"));
         assert!(plain.contains(
             "  release      0.4.2+gabc.diagnostics-1234abcd (diagnostics) · /Users/x/.local/lib/spawn/releases/0.4.2+gabc.diagnostics-1234abcd\n"
         ));
         assert!(plain.contains("  pair         matches\n"));
+        assert!(plain.contains(
+            "  support log  /Users/x/.local/state/spawn/logs/3f9ac3e1/support/support.jsonl · kept on this machine\n"
+        ));
         assert!(plain.contains("Other instances on this machine: none\n"));
         assert!(plain.ends_with(&format!(
             "This command: spawnd {}\n",
@@ -593,6 +775,15 @@ mod tests {
         assert_eq!(json["instances"][0]["rtc_peers"]["closing"], 1);
         assert_eq!(json["instances"][0]["rtc_peers"]["host_closing"], 2);
         assert_eq!(json["instances"][0]["rtc_peers"]["cap"], 128);
+        assert_eq!(json["instances"][0]["rtc_outcomes"]["oldest_secs"], 10_805);
+        assert_eq!(
+            json["instances"][0]["rtc_outcomes"]["retired"]["superseded"],
+            12
+        );
+        assert_eq!(
+            json["instances"][0]["rtc_outcomes"]["refused"],
+            serde_json::json!({})
+        );
         assert_eq!(json["instances"][0]["service"]["running"], true);
         assert_eq!(json["instances"][0]["browser_pins"], 3);
         assert_eq!(json["instances"][0]["version"], "0.4.2+gabc.diagnostics");
@@ -600,6 +791,60 @@ mod tests {
         assert_eq!(json["instances"][0]["running"]["worker_mismatch"], false);
         assert_eq!(json["instances"][0]["release"]["variant"], "diagnostics");
         assert_eq!(json["instances"][0]["launch"], "release store");
+        assert_eq!(
+            json["instances"][0]["support_log"],
+            "/Users/x/.local/state/spawn/logs/3f9ac3e1/support/support.jsonl"
+        );
+    }
+
+    #[test]
+    fn unproven_account_explains_unavailable_sharing_without_a_signer() {
+        let tmp = crate::support_log::capture::private_tempdir();
+        let (mut trust, _) = crate::support::tests::fixture();
+        trust.account = None;
+        let sharing = crate::support_store::status(tmp.path(), &trust, &tmp.path().join("support"));
+        assert!(sharing.account_unproven);
+        assert!(sharing.signer_device_id.is_none());
+        let output = StatusOutput {
+            host: "host".into(),
+            instances: vec![InstanceStatus {
+                account: "account".into(),
+                config_dir: tmp.path().display().to_string(),
+                server: "https://spawnd.dev/".into(),
+                signed_in: true,
+                connection: "connected".into(),
+                service: crate::service::ServiceStatus {
+                    installed: false,
+                    running: false,
+                    name: String::new(),
+                    manager: None,
+                    stdout_log: None,
+                    stderr_log: None,
+                },
+                sessions: 0,
+                rtc_peers: None,
+                rtc_outcomes: None,
+                version: "0.1.0".into(),
+                update: String::new(),
+                host_key: None,
+                browser_pins: 1,
+                cli_version: "0.1.0".into(),
+                running: None,
+                release: None,
+                launch: String::new(),
+                pair: String::new(),
+                support_sharing: sharing,
+                support_log: None,
+            }],
+        };
+        let plain = format_plain(&output, 0);
+        assert!(plain.contains(
+            "  sharing      off\n               unavailable until a device approval proves the account\n"
+        ));
+        // A daemon that reports no outcomes adds no line for them.
+        assert!(!plain.contains("oldest peer"));
+        assert!(!plain.contains("since start"));
+        assert!(!plain.contains("approved by device"));
     }
 
     #[test]

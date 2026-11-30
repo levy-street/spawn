@@ -3,10 +3,10 @@
 //! The central websocket remains the authenticated, content-free control and
 //! signaling plane. Raw PTY input/output and replay are endpoint-only.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice::udp_network::{EphemeralUDP, UDPNetwork};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -195,6 +196,8 @@ pub struct RtcSessions {
     /// Host peers whose transport close is still running after they left the
     /// host map. They are in no map, so they are counted.
     host_closing: Arc<AtomicUsize>,
+    /// Retirements and refusals by code, for `spawnd status`.
+    outcomes: Arc<RtcOutcomes>,
     peer_admission: RtcPeerAdmission,
     api: Arc<OnceLock<webrtc::api::API>>,
     signaling: RtcWsSender,
@@ -366,6 +369,181 @@ impl RtcSessions {
             cap: MAX_RTC_PEERS,
         }
     }
+
+    /// What the peers have come to: the age of the oldest peer connection
+    /// still live — a host peer, or a session peer of its own (a device
+    /// connection's attachments ride on their host peer's) — and the
+    /// retirements and refusals so far, by code. Read by the same timer as
+    /// the gauge; each map is held for a look.
+    pub async fn outcomes(&self) -> crate::state::RtcPeerOutcomes {
+        let oldest_host = self
+            .host_peers
+            .lock()
+            .await
+            .values()
+            .map(|peer| peer.life.born)
+            .min();
+        let oldest_session = self
+            .peers
+            .lock()
+            .await
+            .values()
+            .filter(|peer| peer.pair_channels.is_none())
+            .map(|peer| peer.life.born)
+            .min();
+        let oldest = oldest_host.into_iter().chain(oldest_session).min();
+        let (retired, refused) = self.outcomes.counts();
+        crate::state::RtcPeerOutcomes {
+            oldest_secs: oldest.map(|born| born.elapsed().as_secs()),
+            retired,
+            refused,
+        }
+    }
+
+    /// A peer the daemon retired on its own, its `unavailable` sent or held
+    /// under `code`. Counted; and one warning if it had been connected — a
+    /// connection that served and was lost, which a peer that never
+    /// connected was not — with how long it lived and, when its connect line
+    /// named the pair, whether its path was relayed.
+    fn note_retired(&self, scope: &'static str, signal_id: &str, code: RtcCode, life: &PeerLife) {
+        self.outcomes.retired[code as usize].fetch_add(1, Ordering::Relaxed);
+        if !life.connected.load(Ordering::Acquire) {
+            return;
+        }
+        let lived_secs = life.born.elapsed().as_secs();
+        let rtc_code = code.as_str();
+        match life.relayed() {
+            Some(relayed) => tracing::warn!(
+                scope,
+                signal_id,
+                rtc_code,
+                lived_secs,
+                relayed,
+                "rtc peer retired"
+            ),
+            None => tracing::warn!(scope, signal_id, rtc_code, lived_secs, "rtc peer retired"),
+        }
+    }
+
+    /// An offer or attach the daemon refused, its `failed` sent under
+    /// `code`. Counted; a refusal at the door keeps its own log line, but
+    /// one for want of room is also warned of, at most once a minute, with
+    /// how many were refused for it since: a full cap is the failure that
+    /// once went unseen for a day.
+    pub(crate) fn note_refused(&self, code: RtcCode) {
+        self.outcomes.refused[code as usize].fetch_add(1, Ordering::Relaxed);
+        if code != RtcCode::Capacity {
+            return;
+        }
+        if let Some(refused) = self.outcomes.capacity_warning_due() {
+            tracing::warn!(
+                refused,
+                "rtc offers refused for want of room: the peer cap or the host peer cap is full"
+            );
+        }
+    }
+}
+
+/// When a peer was admitted, and whether and how it has connected since:
+/// what `spawnd status` ages and a retirement's warning says. The path is the
+/// selected candidate pair its connect line already names.
+struct PeerLife {
+    born: tokio::time::Instant,
+    connected: AtomicBool,
+    /// `PATH_UNKNOWN`, `PATH_DIRECT` or `PATH_RELAYED`.
+    path: AtomicU8,
+}
+
+const PATH_UNKNOWN: u8 = 0;
+const PATH_DIRECT: u8 = 1;
+const PATH_RELAYED: u8 = 2;
+
+impl Default for PeerLife {
+    fn default() -> Self {
+        Self {
+            born: tokio::time::Instant::now(),
+            connected: AtomicBool::new(false),
+            path: AtomicU8::new(PATH_UNKNOWN),
+        }
+    }
+}
+
+impl PeerLife {
+    /// The peer connected; `relayed` is its selected pair, when there is one.
+    fn connected(&self, relayed: Option<bool>) {
+        self.connected.store(true, Ordering::Release);
+        if let Some(relayed) = relayed {
+            let path = if relayed { PATH_RELAYED } else { PATH_DIRECT };
+            self.path.store(path, Ordering::Release);
+        }
+    }
+
+    fn relayed(&self) -> Option<bool> {
+        match self.path.load(Ordering::Acquire) {
+            PATH_DIRECT => Some(false),
+            PATH_RELAYED => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The code for a peer the connect timer found not connected: one that
+    /// had connected and is between paths now lost it; one that never did
+    /// never connected.
+    fn unconnected_code(&self) -> RtcCode {
+        if self.connected.load(Ordering::Acquire) {
+            RtcCode::Disconnected
+        } else {
+            RtcCode::NeverConnected
+        }
+    }
+}
+
+/// The retirements and refusals since the daemon started, by code, and the
+/// pacing of the capacity warning.
+#[derive(Default)]
+struct RtcOutcomes {
+    retired: [AtomicU64; RTC_STATUS_CODES.len()],
+    refused: [AtomicU64; RTC_STATUS_CODES.len()],
+    /// When a capacity refusal was last warned of, and how many have been
+    /// refused for it since. A plain mutex, held for a load and a store.
+    capacity_warning: std::sync::Mutex<(Option<tokio::time::Instant>, u64)>,
+}
+
+/// The least time between two capacity warnings.
+const CAPACITY_WARNING_WINDOW: Duration = Duration::from_secs(60);
+
+impl RtcOutcomes {
+    /// Count one capacity refusal for the warning. `Some(refused)` when a
+    /// warning is due: how many were refused since the last one, this one
+    /// included.
+    fn capacity_warning_due(&self) -> Option<u64> {
+        let now = tokio::time::Instant::now();
+        let mut window = self
+            .capacity_warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (warned, refused) = &mut *window;
+        *refused = refused.saturating_add(1);
+        if warned.is_some_and(|at| now.saturating_duration_since(at) < CAPACITY_WARNING_WINDOW) {
+            return None;
+        }
+        *warned = Some(now);
+        Some(std::mem::take(refused))
+    }
+
+    /// The counts by code, codes never seen left out.
+    fn counts(&self) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+        let by_code = |counts: &[AtomicU64; RTC_STATUS_CODES.len()]| {
+            RtcCode::ALL
+                .iter()
+                .filter_map(|code| {
+                    let count = counts[*code as usize].load(Ordering::Relaxed);
+                    (count > 0).then(|| (code.as_str().to_owned(), count))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        (by_code(&self.retired), by_code(&self.refused))
+    }
 }
 
 #[derive(Default)]
@@ -402,6 +580,8 @@ impl PeerCloseCoordinator {
 enum TestEffectPoint {
     CloseAllSnapshot,
     ControlRequest,
+    RefusalSend,
+    RefusalClose,
     /// Under the admission lock, before the device's own pair is taken;
     /// keyed by the device key in hex.
     HostAdmissionTake,
@@ -471,6 +651,7 @@ struct HostRtcPeer {
     binding: HostRtcBinding,
     pair: Option<Arc<pair::PairContext>>,
     admission: AdmissionSlot,
+    life: Arc<PeerLife>,
 }
 
 /// What happens the moment a host peer leaves the host map, under the map
@@ -703,6 +884,8 @@ struct RtcPeer {
     remote_ufrags: Arc<Mutex<HashSet<String>>>,
     restart_lock: Arc<Mutex<()>>,
     admission: AdmissionSlot,
+    /// A device connection's attachment shares its host peer's.
+    life: Arc<PeerLife>,
     /// Replacement sets `active` false, closes the PC, then takes this write
     /// lock. Every callback holds a read lock while touching its backend, so
     /// `close_for_session` does not return until old-generation work has drained.
@@ -1060,6 +1243,7 @@ impl RtcSessions {
                     peer.session.session_id(),
                     "connected",
                     None,
+                    None,
                 ));
             }
         }
@@ -1070,6 +1254,7 @@ impl RtcSessions {
                     signal_id,
                     &peer.binding,
                     "connected",
+                    None,
                     None,
                 ));
             }
@@ -1163,6 +1348,12 @@ impl RtcSessions {
     }
 
     #[cfg(test)]
+    pub(crate) async fn stall_refusal_send(&self, id: Uuid) -> Arc<TestEffectGate> {
+        self.stall_effect(&id.to_string(), TestEffectPoint::RefusalSend)
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn stall_next_close_all_for_test(&self) -> Arc<TestEffectGate> {
         let gate = Arc::new(TestEffectGate::default());
         *self.slow_close_all_gate.lock().await = Some(Arc::clone(&gate));
@@ -1220,6 +1411,7 @@ impl RtcSessions {
     ) {
         let trust_epoch = self.capture_trust_epoch();
         let Some(session) = registry.binding_for(binding.session_id) else {
+            self.note_refused(RtcCode::SessionEnded);
             send_status(
                 &out_tx,
                 binding.signal_id,
@@ -1227,11 +1419,13 @@ impl RtcSessions {
                 binding.session_id,
                 "failed",
                 Some("session is not running on this daemon"),
+                RtcCode::SessionEnded,
             )
             .await;
             return;
         };
         let Some(control) = registry.control_for_binding(session) else {
+            self.note_refused(RtcCode::SessionEnded);
             send_status(
                 &out_tx,
                 binding.signal_id,
@@ -1239,6 +1433,7 @@ impl RtcSessions {
                 binding.session_id,
                 "failed",
                 Some("session backend was replaced while binding RTC"),
+                RtcCode::SessionEnded,
             )
             .await;
             return;
@@ -1276,6 +1471,8 @@ impl RtcSessions {
                 error = %e,
                 "rtc offer failure detail"
             );
+            let code = code_of(&e, RtcCode::Other);
+            self.note_refused(code);
             send_status(
                 &out_tx,
                 bound.signaling.signal_id,
@@ -1283,6 +1480,7 @@ impl RtcSessions {
                 bound.signaling.session_id,
                 "failed",
                 Some("RTC negotiation failed"),
+                code,
             )
             .await;
         }
@@ -1301,7 +1499,8 @@ impl RtcSessions {
         out_tx: mpsc::Sender<WsOutbound>,
         answer_signer: Option<RtcAnswerSigner>,
     ) -> Result<()> {
-        let remote_ufrag = ice_ufrag(&sdp).context("offer SDP has no ICE ufrag")?;
+        let remote_ufrag = ice_ufrag(&sdp)
+            .ok_or_else(|| refused(RtcCode::BadOffer, "offer SDP has no ICE ufrag"))?;
         // Its own statement: a guard made in an `if let` scrutinee lives to
         // the end of the block (edition 2021), and this one would hold the
         // peer map across a renegotiation and the answer's send.
@@ -1322,10 +1521,12 @@ impl RtcSessions {
                 offer_key,
                 restart_ufrag_is_fresh(&ufrags, &remote_ufrag),
             ) {
-                anyhow::bail!("rtc restart offer was rejected");
+                return Err(refused(RtcCode::BadOffer, "rtc restart offer was rejected"));
             }
             drop(ufrags);
-            let local_sdp = negotiate(&existing.pc, sdp).await?;
+            let local_sdp = negotiate(&existing.pc, sdp)
+                .await
+                .map_err(coded(RtcCode::BadOffer))?;
             existing.remote_ufrags.lock().await.insert(remote_ufrag);
             let (answer_sdp, answer_signed_envelope) = sign_answer(&local_sdp, &answer_signer)
                 .context("signing restarted session RTC answer")?;
@@ -1346,24 +1547,31 @@ impl RtcSessions {
             return Ok(());
         }
         if ice_restart {
-            anyhow::bail!("rtc restart refers to an unknown binding");
+            return Err(refused(
+                RtcCode::BadOffer,
+                "rtc restart refers to an unknown binding",
+            ));
         }
 
-        let admission_permit = self
-            .peer_admission
-            .try_acquire()
-            .context("rtc session admission capacity exhausted")?;
+        let admission_permit = self.peer_admission.try_acquire().ok_or_else(|| {
+            refused(
+                RtcCode::Capacity,
+                "rtc session admission capacity exhausted",
+            )
+        })?;
         warn_if_no_udp_turn(&ice_servers);
         let api = self.api.get().context("WebRTC API was not initialized")?;
         let pc = Arc::new(
             api.new_peer_connection(RTCConfiguration {
                 ice_servers: ice_servers.into_iter().map(to_webrtc_ice_server).collect(),
-                ice_transport_policy: parse_ice_transport_policy(ice_transport_policy.as_deref())?,
+                ice_transport_policy: parse_ice_transport_policy(ice_transport_policy.as_deref())
+                    .map_err(coded(RtcCode::BadOffer))?,
                 ..Default::default()
             })
             .await
             .context("creating peer connection")?,
         );
+        let life = Arc::new(PeerLife::default());
         let active = Arc::new(AtomicBool::new(true));
         let fence = Arc::new(tokio::sync::RwLock::new(()));
         let channels = Arc::new(RequiredSessionChannels::default());
@@ -1394,7 +1602,10 @@ impl RtcSessions {
             drop(_admission);
             drop(transition);
             let _ = pc.close().await;
-            anyhow::bail!("session backend was replaced during RTC negotiation");
+            return Err(refused(
+                RtcCode::SessionEnded,
+                "session backend was replaced during RTC negotiation",
+            ));
         }
 
         // Track the peer connection BEFORE SDP negotiation so every exit path
@@ -1431,6 +1642,7 @@ impl RtcSessions {
                         remote_ufrags: Arc::new(Mutex::new(HashSet::from([remote_ufrag]))),
                         restart_lock: Arc::new(Mutex::new(())),
                         admission: admission_permit,
+                        life: Arc::clone(&life),
                         fence: Arc::clone(&fence),
                     },
                 );
@@ -1484,7 +1696,7 @@ impl RtcSessions {
             control_sender_close_gate,
             out_tx.clone(),
         ));
-        self.install_reaper(&pc, binding.signaling.clone(), Arc::clone(&close));
+        self.install_reaper(&pc, binding.signaling.clone(), Arc::clone(&close), life);
 
         let local_sdp = match negotiate(&pc, sdp).await {
             Ok(local_sdp) => local_sdp,
@@ -1495,7 +1707,7 @@ impl RtcSessions {
                     &close,
                 )
                 .await;
-                return Err(e);
+                return Err(coded(RtcCode::BadOffer)(e));
             }
         };
 
@@ -1574,7 +1786,9 @@ impl RtcSessions {
         {
             tracing::warn!(signal_id = %signal.signal_id, class = "negotiation", "host rtc offer failed");
             tracing::debug!(signal_id = %signal.signal_id, %error, "host rtc offer failure detail");
-            send_host_status(&out_tx, signal.signal_id, &binding, "failed").await;
+            let code = code_of(&error, RtcCode::Other);
+            self.note_refused(code);
+            send_host_status(&out_tx, signal.signal_id, &binding, "failed", code).await;
         }
     }
 
@@ -1620,14 +1834,20 @@ impl RtcSessions {
                 Some(pair) => self.device_has_pair(pair.device_key).await,
                 None => false,
             };
-            anyhow::ensure!(device_has_pair, "rtc session admission capacity exhausted");
+            if !device_has_pair {
+                return Err(refused(
+                    RtcCode::Capacity,
+                    "rtc session admission capacity exhausted",
+                ));
+            }
         }
         warn_if_no_udp_turn(&ice_servers);
         let api = self.api.get().context("WebRTC API was not initialized")?;
         let pc = Arc::new(
             api.new_peer_connection(RTCConfiguration {
                 ice_servers: ice_servers.into_iter().map(to_webrtc_ice_server).collect(),
-                ice_transport_policy: parse_ice_transport_policy(ice_transport_policy.as_deref())?,
+                ice_transport_policy: parse_ice_transport_policy(ice_transport_policy.as_deref())
+                    .map_err(coded(RtcCode::BadOffer))?,
                 ..Default::default()
             })
             .await
@@ -1695,8 +1915,12 @@ impl RtcSessions {
             }
             self.spawn_host_closes(superseded).await;
             let _ = pc.close().await;
-            anyhow::bail!("rtc session admission capacity exhausted");
+            return Err(refused(
+                RtcCode::Capacity,
+                "rtc session admission capacity exhausted",
+            ));
         };
+        let life = Arc::new(PeerLife::default());
         let admitted = {
             let mut hosts = self.host_peers.lock().await;
             // A collision was refused above under the admission lock, which
@@ -1712,6 +1936,7 @@ impl RtcSessions {
                         binding: binding.clone(),
                         pair: admission.pair.clone(),
                         admission: admission_permit,
+                        life: Arc::clone(&life),
                     },
                 );
                 true
@@ -1726,7 +1951,10 @@ impl RtcSessions {
         self.spawn_host_closes(superseded).await;
         if !admitted {
             let _ = pc.close().await;
-            anyhow::bail!("host rtc session admission rejected");
+            return Err(refused(
+                RtcCode::Capacity,
+                "host rtc session admission rejected",
+            ));
         }
         self.forget_held_statuses(&signal_id);
 
@@ -1747,14 +1975,14 @@ impl RtcSessions {
                 None,
             );
         }
-        self.install_host_reaper(&pc, signal_id.clone());
+        self.install_host_reaper(&pc, signal_id.clone(), life);
         self.install_host_acceptor_watch(&pc, signal_id.clone());
 
         let local_sdp = match negotiate(&pc, sdp).await {
             Ok(sdp) => sdp,
             Err(error) => {
                 self.retire_host_if_same(&signal_id, &pc, None).await;
-                return Err(error);
+                return Err(coded(RtcCode::BadOffer)(error));
             }
         };
         // Sign the negotiated host answer when the offer was verified-signed;
@@ -1786,18 +2014,28 @@ impl RtcSessions {
         Ok(())
     }
 
-    fn install_host_reaper(&self, pc: &Arc<RTCPeerConnection>, signal_id: String) {
+    fn install_host_reaper(
+        &self,
+        pc: &Arc<RTCPeerConnection>,
+        signal_id: String,
+        life: Arc<PeerLife>,
+    ) {
         let weak = Arc::downgrade(pc);
         {
             let sessions = self.clone();
             let signal_id = signal_id.clone();
             let weak = weak.clone();
+            let life = Arc::clone(&life);
             tokio::spawn(async move {
                 tokio::time::sleep(RTC_CONNECT_TIMEOUT).await;
                 let Some(pc) = weak.upgrade() else { return };
                 if pc.connection_state() != RTCPeerConnectionState::Connected {
+                    let reason = RetireReason {
+                        code: life.unconnected_code(),
+                        message: "never connected",
+                    };
                     sessions
-                        .retire_host_if_same(&signal_id, &pc, Some("never connected"))
+                        .retire_host_if_same(&signal_id, &pc, Some(reason))
                         .await;
                 }
             });
@@ -1807,10 +2045,13 @@ impl RtcSessions {
             let sessions = sessions.clone();
             let signal_id = signal_id.clone();
             let weak = weak.clone();
+            let life = Arc::clone(&life);
             Box::pin(async move {
                 if state == RTCPeerConnectionState::Connected {
+                    life.connected(None);
                     if let Some(pc) = weak.upgrade() {
-                        log_selected_candidate_pair(&pc, "host", &signal_id).await;
+                        let relayed = log_selected_candidate_pair(&pc, "host", &signal_id).await;
+                        life.connected(relayed);
                     }
                 }
                 let delay = match state {
@@ -1826,9 +2067,15 @@ impl RtcSessions {
                         || pc.connection_state() == RTCPeerConnectionState::Disconnected
                     {
                         let reason = if delay.is_zero() {
-                            "failed"
+                            RetireReason {
+                                code: RtcCode::IceFailed,
+                                message: "failed",
+                            }
                         } else {
-                            "stayed disconnected"
+                            RetireReason {
+                                code: RtcCode::Disconnected,
+                                message: "stayed disconnected",
+                            }
                         };
                         sessions
                             .retire_host_if_same(&signal_id, &pc, Some(reason))
@@ -1870,8 +2117,12 @@ impl RtcSessions {
             let weak = weak.clone();
             Box::pin(async move {
                 let Some(pc) = weak.upgrade() else { return };
+                let reason = RetireReason {
+                    code: RtcCode::AcceptorEnded,
+                    message: "data channel acceptor ended",
+                };
                 if sessions
-                    .retire_host_if_same(&signal_id, &pc, Some("data channel acceptor ended"))
+                    .retire_host_if_same(&signal_id, &pc, Some(reason))
                     .await
                 {
                     tracing::info!(
@@ -1988,23 +2239,25 @@ impl RtcSessions {
         &self,
         signal_id: &str,
         pc: &Arc<RTCPeerConnection>,
-        reason: Option<&str>,
+        reason: Option<RetireReason>,
     ) -> bool {
         let Some(retired) = self.take_host_if_same(signal_id, pc).await else {
             tracing::debug!(
                 signal_id,
-                reason = ?reason,
+                reason = ?reason.map(|reason| reason.message),
                 "host rtc peer already left the map; its teardown is owned elsewhere"
             );
             return false;
         };
-        if let Some(reason) = reason {
-            tracing::debug!(signal_id, reason, "host rtc peer reaped");
+        if let Some(RetireReason { code, message }) = reason {
+            tracing::debug!(signal_id, reason = message, "host rtc peer reaped");
+            self.note_retired("host", signal_id, code, &retired.peer.life);
             self.send_or_defer_status(host_status_frame(
                 signal_id.to_string(),
                 &retired.peer.binding,
                 "unavailable",
-                Some(reason),
+                Some(message),
+                Some(code),
             ));
         }
         self.spawn_host_closes(vec![retired]).await;
@@ -2188,6 +2441,7 @@ impl RtcSessions {
         pc: &Arc<RTCPeerConnection>,
         binding: RtcSignalBinding,
         close: Arc<PeerCloseCoordinator>,
+        life: Arc<PeerLife>,
     ) {
         let weak = Arc::downgrade(pc);
 
@@ -2196,6 +2450,7 @@ impl RtcSessions {
             let binding = binding.clone();
             let weak = weak.clone();
             let close = Arc::clone(&close);
+            let life = Arc::clone(&life);
             tokio::spawn(async move {
                 tokio::time::sleep(RTC_CONNECT_TIMEOUT).await;
                 let Some(pc) = weak.upgrade() else { return };
@@ -2206,8 +2461,12 @@ impl RtcSessions {
                         "rtc peer never connected; reaping"
                     );
                     let deadline = close.initiate();
+                    let reason = RetireReason {
+                        code: life.unconnected_code(),
+                        message: "never connected",
+                    };
                     sessions
-                        .reap_session_peer(&binding, &close, deadline, "never connected")
+                        .reap_session_peer(&binding, &close, deadline, reason)
                         .await;
                 }
             });
@@ -2219,12 +2478,16 @@ impl RtcSessions {
             let binding = binding.clone();
             let weak = weak.clone();
             let close = Arc::clone(&close);
+            let life = Arc::clone(&life);
             let initiating_deadline =
                 (state == RTCPeerConnectionState::Failed).then(|| close.initiate());
             Box::pin(async move {
                 if state == RTCPeerConnectionState::Connected {
+                    life.connected(None);
                     if let Some(pc) = weak.upgrade() {
-                        log_selected_candidate_pair(&pc, "session", &binding.signal_id).await;
+                        let relayed =
+                            log_selected_candidate_pair(&pc, "session", &binding.signal_id).await;
+                        life.connected(relayed);
                     }
                 }
                 match state {
@@ -2241,8 +2504,12 @@ impl RtcSessions {
                                 signal_id = %binding.signal_id,
                                 "rtc peer failed; reaping"
                             );
+                            let reason = RetireReason {
+                                code: RtcCode::IceFailed,
+                                message: "failed",
+                            };
                             sessions
-                                .reap_session_peer(&binding, &close, deadline, "failed")
+                                .reap_session_peer(&binding, &close, deadline, reason)
                                 .await;
                         });
                     }
@@ -2257,13 +2524,12 @@ impl RtcSessions {
                                     signal_id = %binding.signal_id,
                                     "rtc peer stayed disconnected; reaping"
                                 );
+                                let reason = RetireReason {
+                                    code: RtcCode::Disconnected,
+                                    message: "stayed disconnected",
+                                };
                                 sessions
-                                    .reap_session_peer(
-                                        &binding,
-                                        &close,
-                                        deadline,
-                                        "stayed disconnected",
-                                    )
+                                    .reap_session_peer(&binding, &close, deadline, reason)
                                     .await;
                             }
                         });
@@ -2287,18 +2553,22 @@ impl RtcSessions {
         binding: &RtcSignalBinding,
         close: &Arc<PeerCloseCoordinator>,
         deadline: tokio::time::Instant,
-        reason: &str,
+        reason: RetireReason,
     ) {
         // Reapers are installed on session peers only; a pair's attachments
         // live and die with their host peer.
         debug_assert!(!pair::is_session(&binding.signal_id));
-        let announce = session_status_frame(
-            &binding.signal_id,
-            &binding.binding_nonce,
-            binding.session_id,
-            "unavailable",
-            Some(reason),
-        );
+        let announce = SessionRetirement {
+            frame: session_status_frame(
+                &binding.signal_id,
+                &binding.binding_nonce,
+                binding.session_id,
+                "unavailable",
+                Some(reason.message),
+                Some(reason.code),
+            ),
+            code: reason.code,
+        };
         self.close_if_same_until_announcing(
             &binding.signal_id,
             &binding.generation,
@@ -2317,12 +2587,13 @@ impl RtcSessions {
         signal_id: &str,
         peer: RtcPeer,
         upload_deadline: tokio::time::Instant,
-        announce: Option<Outbound>,
+        announce: Option<SessionRetirement>,
     ) -> bool {
         if !self.detach_peer(signal_id, &peer).await {
             return false;
         }
-        if let Some(frame) = announce {
+        if let Some(SessionRetirement { frame, code }) = announce {
+            self.note_retired("session", signal_id, code, &peer.life);
             self.send_or_defer_status(frame);
         }
         self.settle_detached_peer(signal_id, peer, upload_deadline)
@@ -2382,7 +2653,7 @@ impl RtcSessions {
         generation: &str,
         close: &Arc<PeerCloseCoordinator>,
         upload_deadline: tokio::time::Instant,
-        announce: Option<Outbound>,
+        announce: Option<SessionRetirement>,
     ) {
         let active_session = {
             let peers = self.peers.lock().await;
@@ -2461,6 +2732,7 @@ impl RtcSessions {
         session_id: Uuid,
         status: &str,
         message: Option<&str>,
+        code: Option<RtcCode>,
     ) -> bool {
         if status == "failed" {
             // A failed attach was silent at info level: the browser saw only
@@ -2496,12 +2768,16 @@ impl RtcSessions {
         if pair::is_session(signal_id) {
             return true;
         }
+        if let Some(code) = code {
+            self.note_refused(code);
+        }
         self.send_or_defer_status(session_status_frame(
             signal_id,
             binding_nonce,
             session_id,
             status,
             message,
+            code,
         ));
         true
     }
@@ -2638,6 +2914,7 @@ impl RtcSessions {
         let mut announcements = Vec::new();
         for (signal_id, peer, peer_deadline) in closing {
             let close = Arc::clone(&peer.close);
+            let life = Arc::clone(&peer.life);
             let announce = peer.pair_channels.is_none().then(|| {
                 session_status_frame(
                     &signal_id,
@@ -2645,13 +2922,17 @@ impl RtcSessions {
                     peer.session.session_id(),
                     "unavailable",
                     Some(reason),
+                    Some(RtcCode::SessionEnded),
                 )
             });
             if self
                 .detach_announce_settle(&signal_id, peer, peer_deadline, None)
                 .await
             {
-                announcements.extend(announce);
+                if let Some(frame) = announce {
+                    self.note_retired("session", &signal_id, RtcCode::SessionEnded, &life);
+                    announcements.push(frame);
+                }
             }
             self.remove_if_same(&signal_id, &close).await;
         }
@@ -2700,6 +2981,13 @@ impl RtcSessions {
             self.send_or_defer_status(frame);
         }
     }
+}
+
+/// The `unavailable` a session peer's retirement sends, once its close has
+/// claimed it, and the code it is counted under.
+struct SessionRetirement {
+    frame: Outbound,
+    code: RtcCode,
 }
 
 /// Statuses a session close holds back for its caller to send once the
@@ -3244,20 +3532,19 @@ where
     }
 }
 
+/// Log the pair a peer connected on, and say whether either end of it is a
+/// relay — the path a retirement's warning names. `None` with no pair.
 async fn log_selected_candidate_pair(
     pc: &Arc<RTCPeerConnection>,
     scope: &'static str,
     signal_id: &str,
-) {
-    let Some(pair) = pc
+) -> Option<bool> {
+    let pair = pc
         .sctp()
         .transport()
         .ice_transport()
         .get_selected_candidate_pair()
-        .await
-    else {
-        return;
-    };
+        .await?;
     tracing::info!(
         scope,
         signal_id,
@@ -3267,6 +3554,7 @@ async fn log_selected_candidate_pair(
         remote_protocol = %pair.remote.protocol,
         "selected RTC ICE candidate pair"
     );
+    Some([pair.local.typ, pair.remote.typ].contains(&RTCIceCandidateType::Relay))
 }
 
 fn install_ice_handler(
@@ -3358,6 +3646,7 @@ fn session_data_channel_handler(
                         session_id,
                         "failed",
                         Some("spawn.pty and spawn.ctl are both required"),
+                        Some(RtcCode::NeverConnected),
                     )
                     .await;
                 let deadline = close.initiate();
@@ -3627,6 +3916,7 @@ fn session_data_channel_handler(
                                 session_id,
                                 "failed",
                                 Some("worker replay is unavailable"),
+                                Some(RtcCode::Other),
                             )
                             .await;
                         channels.stop();
@@ -3653,6 +3943,7 @@ fn session_data_channel_handler(
                                 session_id,
                                 "failed",
                                 Some("worker replay barrier failed"),
+                                Some(RtcCode::Other),
                             )
                             .await;
                         channels.stop();
@@ -3706,6 +3997,7 @@ fn session_data_channel_handler(
                                 session_id,
                                 "failed",
                                 Some("worker live-stream barrier timed out"),
+                                Some(RtcCode::Other),
                             )
                             .await;
                         channels.stop();
@@ -3755,6 +4047,7 @@ fn session_data_channel_handler(
                             &binding_nonce,
                             session_id,
                             "connected",
+                            None,
                             None,
                         )
                         .await
@@ -5419,8 +5712,13 @@ pub(crate) async fn send_host_status(
     signal_id: String,
     binding: &HostRtcBinding,
     status: &str,
+    code: RtcCode,
 ) {
-    send_json(out_tx, host_status_frame(signal_id, binding, status, None)).await;
+    send_json(
+        out_tx,
+        host_status_frame(signal_id, binding, status, None, Some(code)),
+    )
+    .await;
 }
 
 pub(crate) fn try_send_host_status(
@@ -5429,7 +5727,7 @@ pub(crate) fn try_send_host_status(
     binding: &HostRtcBinding,
     status: &str,
 ) -> bool {
-    signaling.try_send(host_status_frame(signal_id, binding, status, None))
+    signaling.try_send(host_status_frame(signal_id, binding, status, None, None))
 }
 
 fn host_status_frame(
@@ -5437,6 +5735,7 @@ fn host_status_frame(
     binding: &HostRtcBinding,
     status: &str,
     message: Option<&str>,
+    code: Option<RtcCode>,
 ) -> Outbound {
     Outbound::RtcStatus {
         session_id: signal_id,
@@ -5447,12 +5746,144 @@ fn host_status_frame(
         protocol_version: Some(binding.protocol_version),
         status: status.to_string(),
         message: message.map(str::to_string),
+        code: code.map(|code| code.as_str().to_owned()),
     }
 }
 
 /// The binding nonce inside a peer's `"<generation>:<nonce>"` string.
 fn generation_nonce(generation: &str) -> &str {
     generation.split_once(':').map_or("", |(_, nonce)| nonce)
+}
+
+/// Why the daemon sent a `failed` or an `unavailable`: one word from this
+/// list and nothing else, on every such status it sends (`code`), and on no
+/// other status. The status keeps its meaning — `failed` an offer refused,
+/// `unavailable` a connection that is gone — and the code says which
+/// refusal, which loss. In `RtcCode`'s order. The server keeps its own copy
+/// (`DAEMON_RTC_STATUS_CODES` in `server/spawn_server/ws/host_signal.py`),
+/// relays a code only from it, and a server test reads this list to keep the
+/// two the same.
+const RTC_STATUS_CODES: [&str; 13] = [
+    "not_approved",
+    "capacity",
+    "never_connected",
+    "disconnected",
+    "ice_failed",
+    "acceptor_ended",
+    "streams_failed",
+    "pending_full",
+    "superseded",
+    "session_ended",
+    "daemon_stopping",
+    "bad_offer",
+    "other",
+];
+
+/// `RTC_STATUS_CODES`, one variant each, in the same order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RtcCode {
+    /// A verdict on the offering device: unsigned where signatures are
+    /// required, or signed and admitted by no pin and no chain — revoked,
+    /// unknown, or an envelope this daemon could read the sender of but not
+    /// verify (`run::unadmitted_offer_code`). Never a fault of the host's own.
+    NotApproved,
+    /// No room: peer slots or host-peer slots are full.
+    Capacity,
+    /// Admitted, never connected in time.
+    NeverConnected,
+    /// Was connected, lost its path and did not recover in time.
+    Disconnected,
+    /// The transport reported failure.
+    IceFailed,
+    /// The peer's channel acceptor or association ended while it was in
+    /// service.
+    AcceptorEnded,
+    /// Too many streams failed in a row. Nothing sends it yet: the vendored
+    /// acceptor reports that stop as it reports any end of its association,
+    /// so such a peer is retired as `AcceptorEnded`.
+    StreamsFailed,
+    /// The bound of channels waiting for admission stayed full.
+    PendingFull,
+    /// The same device made a newer connection.
+    Superseded,
+    /// The session backend this peer served, or would have, is gone: ended,
+    /// restarted or replaced. The session itself may well live on.
+    SessionEnded,
+    /// The daemon is shutting down or restarting. Nothing sends it yet: a
+    /// stopping daemon says nothing about its peers.
+    DaemonStopping,
+    /// The offer could not be used.
+    BadOffer,
+    /// None of the above.
+    Other,
+}
+
+impl RtcCode {
+    const ALL: [Self; RTC_STATUS_CODES.len()] = [
+        Self::NotApproved,
+        Self::Capacity,
+        Self::NeverConnected,
+        Self::Disconnected,
+        Self::IceFailed,
+        Self::AcceptorEnded,
+        Self::StreamsFailed,
+        Self::PendingFull,
+        Self::Superseded,
+        Self::SessionEnded,
+        Self::DaemonStopping,
+        Self::BadOffer,
+        Self::Other,
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        RTC_STATUS_CODES[self as usize]
+    }
+}
+
+/// An offer's failure with the code its `failed` carries. It reads exactly
+/// as the error it wraps, so every line that logs it says what it always
+/// said.
+#[derive(Debug)]
+struct Coded {
+    code: RtcCode,
+    error: anyhow::Error,
+}
+
+impl std::fmt::Display for Coded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+impl std::error::Error for Coded {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+/// Mark an offer's failure with `code`, for `map_err`.
+fn coded(code: RtcCode) -> impl FnOnce(anyhow::Error) -> anyhow::Error {
+    move |error| anyhow::Error::new(Coded { code, error })
+}
+
+/// An offer refused for `code`, reading as `message`.
+fn refused(code: RtcCode, message: &'static str) -> anyhow::Error {
+    coded(code)(anyhow::Error::msg(message))
+}
+
+/// The code an offer's failure was marked with, else `otherwise`.
+fn code_of(error: &anyhow::Error, otherwise: RtcCode) -> RtcCode {
+    error
+        .downcast_ref::<Coded>()
+        .map_or(otherwise, |coded| coded.code)
+}
+
+/// Why the daemon retired a peer on its own: the code and the message its
+/// `unavailable` carries.
+#[derive(Clone, Copy, Debug)]
+struct RetireReason {
+    code: RtcCode,
+    message: &'static str,
 }
 
 /// The statuses that end a binding: the same three the server acts on
@@ -5502,6 +5933,7 @@ fn session_status_frame(
     session_id: Uuid,
     status: &str,
     message: Option<&str>,
+    code: Option<RtcCode>,
 ) -> Outbound {
     Outbound::RtcStatus {
         session_id: signal_id.to_string(),
@@ -5512,6 +5944,7 @@ fn session_status_frame(
         protocol_version: Some(SESSION_RTC_PROTOCOL_VERSION),
         status: status.to_string(),
         message: message.map(str::to_string),
+        code: code.map(|code| code.as_str().to_owned()),
     }
 }
 
@@ -5522,19 +5955,18 @@ async fn send_status(
     session_id: Uuid,
     status: &str,
     message: Option<&str>,
+    code: RtcCode,
 ) {
     send_json(
         out_tx,
-        Outbound::RtcStatus {
-            session_id: signal_id,
-            binding_nonce: Some(binding_nonce),
-            scope_type: Some("session".to_string()),
-            scope_id: Some(session_id),
-            protocol: Some(PTY_DATA_CHANNEL_LABEL.to_string()),
-            protocol_version: Some(SESSION_RTC_PROTOCOL_VERSION),
-            status: status.to_string(),
-            message: message.map(str::to_string),
-        },
+        session_status_frame(
+            &signal_id,
+            &binding_nonce,
+            session_id,
+            status,
+            message,
+            Some(code),
+        ),
     )
     .await;
 }
@@ -5553,6 +5985,9 @@ async fn send_json_dynamic(signaling: &RtcWsSender, frame: Outbound) {
         let _ = sender.send(WsOutbound::json(serialized)).await;
     }
 }
+
+#[cfg(test)]
+pub(crate) use pair::tests::{connect_terminal_pair, refusal_frames};
 
 #[cfg(test)]
 mod tests {
@@ -5957,6 +6392,7 @@ mod tests {
                 restart_lock: Arc::new(Mutex::new(())),
                 admission: sessions.peer_admission.try_acquire().unwrap(),
                 fence: Arc::new(tokio::sync::RwLock::new(())),
+                life: Default::default(),
             },
         );
         let host_pc = Arc::new(
@@ -5979,6 +6415,7 @@ mod tests {
                     protocol_version: RTC_PROTOCOL_VERSION,
                 },
                 admission: sessions.peer_admission.try_acquire().unwrap(),
+                life: Default::default(),
             },
         );
         let cleanup_gate = sessions
@@ -7442,6 +7879,7 @@ mod tests {
                 restart_lock: Arc::new(Mutex::new(())),
                 admission: admission_permit,
                 fence: Arc::clone(&fence),
+                life: Default::default(),
             },
         );
         (pc, close, fence)
@@ -7731,7 +8169,15 @@ mod tests {
             session_id,
         };
         sessions
-            .reap_session_peer(&binding, &close, close.initiate(), "stayed disconnected")
+            .reap_session_peer(
+                &binding,
+                &close,
+                close.initiate(),
+                RetireReason {
+                    code: RtcCode::Disconnected,
+                    message: "stayed disconnected",
+                },
+            )
             .await;
         assert!(
             rx.try_recv().is_err(),
@@ -7772,6 +8218,7 @@ mod tests {
                 session_id,
             },
             close,
+            Default::default(),
         );
         // Let the reaper's task register its timer before the clock jumps.
         for _ in 0..8 {
@@ -7791,6 +8238,7 @@ mod tests {
         assert_eq!(value["session_id"], signal_id);
         assert_eq!(value["scope_type"], "session");
         assert_eq!(value["message"], "never connected");
+        assert_eq!(value["code"], "never_connected");
         assert!(rx.try_recv().is_err(), "one status per reaped peer");
 
         tokio::time::advance(Duration::from_millis(101)).await;
@@ -7831,9 +8279,10 @@ mod tests {
                 pc: Arc::clone(&pc),
                 binding: binding.clone(),
                 admission: sessions.peer_admission.try_acquire().unwrap(),
+                life: Default::default(),
             },
         );
-        sessions.install_host_reaper(&pc, signal_id.to_owned());
+        sessions.install_host_reaper(&pc, signal_id.to_owned(), Default::default());
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
@@ -7852,6 +8301,7 @@ mod tests {
         assert_eq!(value["scope_type"], "host");
         assert_eq!(value["binding_nonce"], binding.binding_nonce);
         assert_eq!(value["message"], "never connected");
+        assert_eq!(value["code"], "never_connected");
         assert!(sessions.host_peers.lock().await.is_empty());
         assert_eq!(sessions.peer_admission.charged(), 0);
     }
@@ -7933,6 +8383,11 @@ mod tests {
         assert_eq!(value["session_id"], signal_id);
         assert_eq!(value["binding_nonce"], nonce);
         assert_eq!(value["message"], "session ended");
+        assert_eq!(value["code"], "session_ended");
+        assert_eq!(
+            sessions.outcomes().await.retired.get("session_ended"),
+            Some(&1)
+        );
     }
 
     /// Under sustained backpressure a replayed `connected` must not clobber
@@ -7947,8 +8402,9 @@ mod tests {
         sessions.deferred_pruned.store(true, Ordering::Release);
         let nonce = "a".repeat(32);
         let session_id = Uuid::new_v4();
-        let status =
-            |status: &str| session_status_frame("contended", &nonce, session_id, status, None);
+        let status = |status: &str| {
+            session_status_frame("contended", &nonce, session_id, status, None, None)
+        };
         let held = |sessions: &RtcSessions| {
             let pending = sessions.deferred();
             let slot = pending.get("contended");
@@ -7986,7 +8442,7 @@ mod tests {
         let nonce = "a".repeat(32);
         let session_id = Uuid::new_v4();
         let status =
-            |status: &str| session_status_frame("drained", &nonce, session_id, status, None);
+            |status: &str| session_status_frame("drained", &nonce, session_id, status, None, None);
         sessions.send_or_defer_status(status("connected"));
         assert_eq!(sessions.deferred().len(), 1);
 
@@ -8012,7 +8468,8 @@ mod tests {
     fn only_the_servers_three_statuses_are_terminal() {
         let nonce = "a".repeat(32);
         let session_id = Uuid::new_v4();
-        let status = |status: &str| session_status_frame("kinds", &nonce, session_id, status, None);
+        let status =
+            |status: &str| session_status_frame("kinds", &nonce, session_id, status, None, None);
         for terminal in ["failed", "unavailable", "expired"] {
             assert!(status_is_terminal(&status(terminal)), "{terminal}");
         }
@@ -8044,6 +8501,7 @@ mod tests {
             session_id,
             "unavailable",
             Some("reaped before the ack"),
+            None,
         ));
         assert!(rx.try_recv().is_err(), "held until registration");
         assert_eq!(sessions.deferred().len(), 1);
@@ -8075,7 +8533,7 @@ mod tests {
         let (_pc, close, _fence) =
             insert_synthetic_peer(&sessions, signal_id, &generation, session, control).await;
         let status =
-            |status: &str| session_status_frame(signal_id, &nonce, session_id, status, None);
+            |status: &str| session_status_frame(signal_id, &nonce, session_id, status, None, None);
         sessions.defer_status(signal_id.to_owned(), status("connected"));
         let peer = sessions
             .peers
@@ -8138,6 +8596,7 @@ mod tests {
             restart_lock: Arc::new(Mutex::new(())),
             admission: sessions.peer_admission.try_acquire().unwrap(),
             fence: Arc::new(tokio::sync::RwLock::new(())),
+            life: Default::default(),
         };
         let old_close = Arc::new(PeerCloseCoordinator::default());
         let new_close = Arc::new(PeerCloseCoordinator::default());
@@ -8200,6 +8659,7 @@ mod tests {
                 session_id,
                 "unavailable",
                 Some("stayed disconnected"),
+                None,
             ),
         );
         let client =
@@ -8244,7 +8704,8 @@ mod tests {
         sessions.signaling.install(tx);
         let nonce = "a".repeat(32);
         let session_id = Uuid::new_v4();
-        let status = |status: &str| session_status_frame("raced", &nonce, session_id, status, None);
+        let status =
+            |status: &str| session_status_frame("raced", &nonce, session_id, status, None, None);
         // What a flush holds in hand: a `connected` taken from the map ...
         let in_flight = status("connected");
         // ... and what a reaper deferred while the flush held it.
@@ -8282,7 +8743,8 @@ mod tests {
         sessions.signaling.install(tx);
         let nonce = "a".repeat(32);
         let session_id = Uuid::new_v4();
-        let status = |id: &str| session_status_frame(id, &nonce, session_id, "unavailable", None);
+        let status =
+            |id: &str| session_status_frame(id, &nonce, session_id, "unavailable", None, None);
         drop(Announcements {
             frames: vec![status("first"), status("second")].into(),
             sessions: sessions.clone(),
@@ -8322,7 +8784,8 @@ mod tests {
         sessions.signaling.install(tx);
         let nonce = "a".repeat(32);
         let session_id = Uuid::new_v4();
-        let status = |id: &str| session_status_frame(id, &nonce, session_id, "unavailable", None);
+        let status =
+            |id: &str| session_status_frame(id, &nonce, session_id, "unavailable", None, None);
         sessions.send_or_defer_status(status("held"));
         assert_eq!(sessions.deferred().len(), 1, "no room: held");
 
@@ -8358,6 +8821,7 @@ mod tests {
             Uuid::new_v4(),
             "unavailable",
             Some("stayed disconnected"),
+            None,
         );
         sessions.send_or_defer_status(frame);
         assert_eq!(sessions.deferred().len(), 1);
@@ -8393,6 +8857,7 @@ mod tests {
                 session_id,
                 "failed",
                 Some("attach failed"),
+                None,
             )
         };
         for id in [resident, "long-gone", "reaped-before-the-ack"] {
@@ -8405,6 +8870,7 @@ mod tests {
                 &"a".repeat(32),
                 session_id,
                 "connected",
+                None,
                 None,
             ),
         );
@@ -8465,6 +8931,7 @@ mod tests {
                     protocol_version: RTC_PROTOCOL_VERSION,
                 },
                 admission: sessions.peer_admission.try_acquire().unwrap(),
+                life: Default::default(),
             },
         );
         assert_eq!(sessions.peer_admission.charged(), 1);
@@ -8692,6 +9159,7 @@ mod tests {
                 restart_lock: Arc::new(Mutex::new(())),
                 admission: sessions.peer_admission.try_acquire().unwrap(),
                 fence: Arc::clone(&fence),
+                life: Default::default(),
             },
         );
 
@@ -8717,6 +9185,7 @@ mod tests {
                 &old_nonce,
                 session_id,
                 "connected",
+                None,
                 None,
             ),
         )
@@ -8771,6 +9240,7 @@ mod tests {
                 restart_lock: Arc::new(Mutex::new(())),
                 admission: sessions.peer_admission.try_acquire().unwrap(),
                 fence: Arc::new(tokio::sync::RwLock::new(())),
+                life: Default::default(),
             },
         );
 
@@ -8822,6 +9292,7 @@ mod tests {
                 restart_lock: Arc::new(Mutex::new(())),
                 admission: sessions.peer_admission.try_acquire().unwrap(),
                 fence: Arc::new(tokio::sync::RwLock::new(())),
+                life: Default::default(),
             },
         );
         snapshot_gate.release.notify_one();
@@ -9731,6 +10202,8 @@ mod tests {
         let status: serde_json::Value = serde_json::from_str(status).unwrap();
         assert_eq!(status["type"], "rtc.status");
         assert_eq!(status["status"], "failed");
+        assert_eq!(status["message"], "session is not running on this daemon");
+        assert_eq!(status["code"], "session_ended");
         assert_eq!(sessions.resident_session_count().await, 0);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -9963,6 +10436,113 @@ mod tests {
         sessions.close("reaped-first", "g", session_id).await;
         close_test_peer(&viewer.pc).await;
         ws_drain.abort();
+    }
+
+    /// What a terminal shows and what is typed into it never reach the
+    /// support log, or what its reader returns. A real worker runs `cat`; the
+    /// canary is typed, echoed, and replayed — with the diagnostics replay
+    /// dump on, in the diagnostics build, writing it beside the support
+    /// folder — and decoys holding it sit inside the support folder under
+    /// other names. Plain, hex and base64 forms are all looked for. The
+    /// support log here is the process-wide capture (support_log.rs), so
+    /// every thread's events count, at the levels the support log keeps.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_support_log_never_holds_terminal_content() {
+        let capture = crate::support_log::capture::global();
+        let _env_lock = crate::worker_backend::WORKER_TEST_ENV_LOCK.lock().await;
+        let _env = WorkerTestEnv::install();
+        let canary = crate::support_log::capture::canary();
+        for decoy in ["support.jsonl.2", "support.log", "seg-00000001.log"] {
+            std::fs::write(
+                capture.log.dir().join(decoy),
+                format!("{{\"t\":\"2999-01-01T00:00:00.000Z\",\"msg\":\"{canary}\"}}\n"),
+            )
+            .expect("decoy");
+        }
+        #[cfg(feature = "diagnostics")]
+        let dump_dir = {
+            let dir = capture.instance_logs.join("replays");
+            std::fs::create_dir_all(&dir).expect("replay dump dir");
+            std::env::set_var("SPAWND_DIAG_REPLAY_DUMP_DIR", &dir);
+            dir
+        };
+
+        let session_id = Uuid::new_v4();
+        let argv = ["/bin/sh", "-c", "printf 'worker-ready\\n'; exec cat"]
+            .map(String::from)
+            .to_vec();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        );
+        vars.insert("TERM".to_string(), "xterm-256color".to_string());
+        let launched = crate::worker_backend::launch(crate::pty::LaunchSpec {
+            session_id,
+            cwd: "/",
+            cols: 80,
+            rows: 24,
+            argv: &argv,
+            env: &vars,
+        })
+        .await
+        .expect("launch real worker");
+        let handle = launched.handle;
+        let _worker_cleanup = WorkerCleanupGuard::new(session_id, &handle);
+        let control = handle.control.clone();
+        let (ws_tx, mut ws_rx) = mpsc::channel(1024);
+        control.set_sink(ws_tx).await;
+        let ws_drain = tokio::spawn(async move { while ws_rx.recv().await.is_some() {} });
+        let registry = SessionRegistry::new();
+        let sessions = RtcSessions::new();
+        let transition = registry.lock_generation_transition(session_id).await;
+        registry.insert(handle);
+        drop(transition);
+
+        let mut viewer =
+            connect_rtc_session(&sessions, &registry, session_id, "canary-viewer", "g").await;
+        viewer
+            .pty
+            .send(&Bytes::from(format!("{canary}\n")))
+            .await
+            .expect("type the canary");
+        collect_pty_until(&mut viewer.pty_messages, canary.as_bytes()).await;
+        let history = request_history(&mut viewer).await;
+        assert!(
+            history
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes()),
+            "the replay should hold what was typed"
+        );
+        sessions.close("canary-viewer", "g", session_id).await;
+        close_test_peer(&viewer.pc).await;
+        ws_drain.abort();
+
+        #[cfg(feature = "diagnostics")]
+        {
+            std::env::remove_var("SPAWND_DIAG_REPLAY_DUMP_DIR");
+            let dumped = std::fs::read_dir(&dump_dir)
+                .expect("replay dump dir")
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    std::fs::read(entry.path()).is_ok_and(|bytes| {
+                        bytes.windows(canary.len()).any(|w| w == canary.as_bytes())
+                    })
+                });
+            assert!(dumped, "the diagnostics replay dump should hold the canary");
+        }
+
+        let contents = capture.contents();
+        assert!(
+            contents.contains(&session_id.to_string()),
+            "the support log should have recorded this session"
+        );
+        crate::support_log::capture::assert_absent(&contents, &canary, "the support log");
+        let bundle = tokio::task::spawn_blocking(move || capture.bundle())
+            .await
+            .unwrap();
+        crate::support_log::capture::assert_absent(&bundle, &canary, "the bundle");
     }
 
     /// Only a replay with no screen leaves the pane blank, and not when the
@@ -10338,6 +10918,8 @@ mod tests {
         assert_eq!(status["protocol"], "spawn.pty");
         assert_eq!(status["protocol_version"], 2);
         assert_eq!(status["status"], "failed");
+        assert_eq!(status["message"], "RTC negotiation failed");
+        assert_eq!(status["code"], "session_ended");
         assert_eq!(sessions.resident_session_count().await, 0);
         offer_pc.close().await.unwrap();
     }
@@ -10529,6 +11111,7 @@ mod tests {
                     restart_lock: Arc::new(Mutex::new(())),
                     admission: sessions.peer_admission.try_acquire().unwrap(),
                     fence: Arc::clone(&old_fence),
+                    life: Default::default(),
                 },
             ),
             (
@@ -10547,6 +11130,7 @@ mod tests {
                     restart_lock: Arc::new(Mutex::new(())),
                     admission: sessions.peer_admission.try_acquire().unwrap(),
                     fence: current_fence,
+                    life: Default::default(),
                 },
             ),
         ]);
@@ -10623,6 +11207,7 @@ mod tests {
             restart_lock: Arc::new(Mutex::new(())),
             admission: sessions.peer_admission.try_acquire().unwrap(),
             fence: Arc::new(tokio::sync::RwLock::new(())),
+            life: Default::default(),
         }
     }
 
@@ -11985,6 +12570,10 @@ mod tests {
 
     #[tokio::test]
     async fn linearized_mutations_may_finish_after_bounded_close_without_publication() {
+        // A guard against a hang only: each wait it bounds is for a step this
+        // test has just set going, which a starved runner can take seconds to
+        // schedule. The close's 500 ms is the property under test, not this.
+        const HANG_GUARD: Duration = Duration::from_secs(30);
         let cases = [
             (
                 HostOperationKind::Mkdir,
@@ -12043,12 +12632,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                hooks.wait_effect_boundary_entered(kind),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("{label} did not reach the effect linearization boundary"));
+            tokio::time::timeout(HANG_GUARD, hooks.wait_effect_boundary_entered(kind))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{label} did not reach the effect linearization boundary")
+                });
 
             let closing_channel = Arc::clone(&channel);
             let close = tokio::spawn(async move { closing_channel.close().await });
@@ -12061,7 +12649,7 @@ mod tests {
             assert!(!root.path().join("renamed.txt").exists(), "{label}");
             assert!(root.path().join("victim.txt").exists(), "{label}");
             hooks.release_effect_boundary(kind);
-            tokio::time::timeout(Duration::from_secs(2), hooks.wait_blocking_finished(kind))
+            tokio::time::timeout(HANG_GUARD, hooks.wait_blocking_finished(kind))
                 .await
                 .unwrap_or_else(|_| panic!("{label} authorized effect did not finish"));
             close.await.unwrap().unwrap();
@@ -13222,5 +13810,537 @@ mod tests {
             .expect("peer close must not wait behind a read sender")
             .unwrap();
         daemon_pc.close().await.unwrap();
+    }
+
+    /// The next status on `rx`, as JSON.
+    fn next_status(rx: &mut mpsc::Receiver<WsOutbound>) -> serde_json::Value {
+        let frame = rx.try_recv().expect("a status was sent");
+        let value: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+        assert_eq!(value["type"], "rtc.status");
+        value
+    }
+
+    /// A host binding the reaper and admission tests can name.
+    fn test_host_signal(signal_id: &str, host_id: Uuid, protocol_version: u16) -> HostRtcSignal {
+        HostRtcSignal {
+            signal_id: signal_id.to_owned(),
+            binding_nonce: Some("a".repeat(32)),
+            binding_generation: Some(1),
+            scope_type: Some("host".to_owned()),
+            scope_id: Some(host_id),
+            protocol: Some(HOST_CONTROL_LABEL.to_owned()),
+            protocol_version: Some(protocol_version),
+        }
+    }
+
+    /// The code list is one fixed list in one order, each word once. The
+    /// server keeps a copy, and a server test reads this list from this file
+    /// to keep the two the same.
+    #[test]
+    fn rtc_status_codes_are_one_fixed_list() {
+        let words: Vec<&str> = RtcCode::ALL.iter().map(|code| code.as_str()).collect();
+        assert_eq!(words, RTC_STATUS_CODES);
+        for (index, code) in RtcCode::ALL.iter().enumerate() {
+            assert_eq!(*code as usize, index, "{code:?} is out of place");
+        }
+        assert_eq!(
+            RTC_STATUS_CODES.iter().collect::<HashSet<_>>().len(),
+            RTC_STATUS_CODES.len()
+        );
+        let named = [
+            (RtcCode::NotApproved, "not_approved"),
+            (RtcCode::Capacity, "capacity"),
+            (RtcCode::NeverConnected, "never_connected"),
+            (RtcCode::Disconnected, "disconnected"),
+            (RtcCode::IceFailed, "ice_failed"),
+            (RtcCode::AcceptorEnded, "acceptor_ended"),
+            (RtcCode::StreamsFailed, "streams_failed"),
+            (RtcCode::PendingFull, "pending_full"),
+            (RtcCode::Superseded, "superseded"),
+            (RtcCode::SessionEnded, "session_ended"),
+            (RtcCode::DaemonStopping, "daemon_stopping"),
+            (RtcCode::BadOffer, "bad_offer"),
+            (RtcCode::Other, "other"),
+        ];
+        for (code, word) in named {
+            assert_eq!(code.as_str(), word);
+        }
+        // The support log admits the code field by this same list.
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("support_log_policy.json")).unwrap();
+        let admitted: Vec<&str> = policy["fields"]["rtc_code"]["values"]
+            .as_array()
+            .expect("the support log policy admits rtc_code by a list")
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(admitted, RTC_STATUS_CODES);
+    }
+
+    /// A status without a code reads exactly as it did before there were
+    /// codes: no `code` key at all.
+    #[test]
+    fn a_status_without_a_code_has_no_code_key() {
+        let frame = session_status_frame(
+            "plain",
+            &"a".repeat(32),
+            Uuid::new_v4(),
+            "connected",
+            None,
+            None,
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&frame).unwrap()).unwrap();
+        assert!(value.get("code").is_none(), "{value}");
+        assert_eq!(value["message"], serde_json::Value::Null);
+    }
+
+    /// An offer's failure marked with a code reads exactly as the error it
+    /// marks, so every line that logs it says what it always said; the code
+    /// survives context added later.
+    #[test]
+    fn a_coded_failure_reads_as_its_error() {
+        let plain = anyhow::anyhow!("inner").context("outer");
+        let marked = coded(RtcCode::BadOffer)(anyhow::anyhow!("inner").context("outer"));
+        assert_eq!(format!("{marked}"), format!("{plain}"));
+        assert_eq!(format!("{marked:#}"), format!("{plain:#}"));
+        assert_eq!(code_of(&marked, RtcCode::Other), RtcCode::BadOffer);
+        assert_eq!(code_of(&plain, RtcCode::Other), RtcCode::Other);
+        let wrapped = marked.context("later");
+        assert_eq!(code_of(&wrapped, RtcCode::Other), RtcCode::BadOffer);
+        let refusal = refused(
+            RtcCode::Capacity,
+            "rtc session admission capacity exhausted",
+        );
+        assert_eq!(
+            format!("{refusal}"),
+            "rtc session admission capacity exhausted"
+        );
+        assert_eq!(code_of(&refusal, RtcCode::Other), RtcCode::Capacity);
+    }
+
+    /// A session-scope offer for a session this daemon does not run: `failed`
+    /// with the message it always had, and `session_ended`.
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_for_a_session_not_running_is_refused_as_session_ended() {
+        let sessions = RtcSessions::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        sessions
+            .handle_offer(
+                RtcSignalBinding::new("not-running".to_owned(), "g".to_owned(), Uuid::new_v4()),
+                String::new(),
+                Vec::new(),
+                None,
+                false,
+                None,
+                SessionRegistry::new(),
+                tx,
+                None,
+            )
+            .await;
+        let status = next_status(&mut rx);
+        assert_eq!(status["status"], "failed");
+        assert_eq!(status["message"], "session is not running on this daemon");
+        assert_eq!(status["code"], "session_ended");
+        let outcomes = sessions.outcomes().await;
+        assert_eq!(
+            outcomes.refused,
+            BTreeMap::from([("session_ended".to_owned(), 1)])
+        );
+        assert!(outcomes.retired.is_empty());
+    }
+
+    /// An offer whose SDP has no ICE ufrag cannot be used: `failed` with the
+    /// message it always had, and `bad_offer`.
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_with_no_ice_ufrag_is_refused_as_a_bad_offer() {
+        let registry = SessionRegistry::new();
+        let session_id = Uuid::new_v4();
+        let (_session, _commands) = insert_test_worker(&registry, session_id);
+        let sessions = RtcSessions::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        sessions
+            .handle_offer(
+                RtcSignalBinding::new("no-ufrag".to_owned(), "g".to_owned(), session_id),
+                "v=0\r\n".to_owned(),
+                Vec::new(),
+                None,
+                false,
+                None,
+                registry,
+                tx,
+                None,
+            )
+            .await;
+        let status = next_status(&mut rx);
+        assert_eq!(status["status"], "failed");
+        assert_eq!(status["message"], "RTC negotiation failed");
+        assert_eq!(status["code"], "bad_offer");
+        assert_eq!(sessions.peer_admission.charged(), 0);
+    }
+
+    /// With every peer slot taken a session offer is refused for want of
+    /// room: `failed`, the message it always had, and `capacity`. The refusal
+    /// keeps its own line, and is also warned of once, with how many were
+    /// refused since, at most once a minute: the failure that once went
+    /// unseen for a day.
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_with_no_slot_free_is_refused_for_capacity_and_warned_once_a_minute() {
+        let (logged, guard) = pair::tests::capture_warnings("spawnd::rtc", None);
+        // A second dispatcher, so a callsite another test reached first
+        // still logs here.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let registry = SessionRegistry::new();
+        let session_id = Uuid::new_v4();
+        let (_session, _commands) = insert_test_worker(&registry, session_id);
+        let sessions = RtcSessions::new();
+        let filler: Vec<_> = std::iter::from_fn(|| sessions.peer_admission.try_acquire()).collect();
+        assert_eq!(filler.len(), MAX_RTC_PEERS);
+        let offer = |signal_id: &str| {
+            let (tx, mut rx) = mpsc::channel(4);
+            let sessions = sessions.clone();
+            let registry = registry.clone();
+            let binding = RtcSignalBinding::new(signal_id.to_owned(), "g".to_owned(), session_id);
+            async move {
+                sessions
+                    .handle_offer(
+                        binding,
+                        "v=0\r\na=ice-ufrag:abcd\r\n".to_owned(),
+                        Vec::new(),
+                        None,
+                        false,
+                        None,
+                        registry,
+                        tx,
+                        None,
+                    )
+                    .await;
+                next_status(&mut rx)
+            }
+        };
+        let room = |logged: &pair::tests::Logged| {
+            logged
+                .lines()
+                .into_iter()
+                .filter(|line| line.contains("for want of room"))
+                .collect::<Vec<_>>()
+        };
+
+        for signal_id in ["full-1", "full-2", "full-3"] {
+            let status = offer(signal_id).await;
+            assert_eq!(status["status"], "failed");
+            assert_eq!(status["message"], "RTC negotiation failed");
+            assert_eq!(status["code"], "capacity");
+        }
+        let burst = room(&logged);
+        tokio::time::advance(CAPACITY_WARNING_WINDOW - Duration::from_millis(1)).await;
+        offer("full-4").await;
+        let within = room(&logged).len();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        offer("full-5").await;
+        let after = room(&logged);
+        drop(guard);
+
+        let line = |refused: u64| {
+            format!(
+                "rtc offers refused for want of room: the peer cap or the host peer cap is full refused={refused}"
+            )
+        };
+        assert_eq!(burst.len(), 1, "{burst:#?}");
+        assert!(burst[0].ends_with(&line(1)), "{}", burst[0]);
+        assert_eq!(within, 1, "nothing more within the minute");
+        assert_eq!(after.len(), 2, "{after:#?}");
+        assert!(after[1].ends_with(&line(4)), "{}", after[1]);
+        assert_eq!(
+            sessions.outcomes().await.refused,
+            BTreeMap::from([("capacity".to_owned(), 5)])
+        );
+    }
+
+    /// A protocol-1 host offer with every peer slot taken: `failed`, still
+    /// with no message, and `capacity`.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_offer_with_no_slot_free_is_refused_for_capacity() {
+        let sessions = RtcSessions::new();
+        let host_id = Uuid::new_v4();
+        assert!(sessions.bind_registered_host_id(host_id).await);
+        let filler: Vec<_> = std::iter::from_fn(|| sessions.peer_admission.try_acquire()).collect();
+        assert_eq!(filler.len(), MAX_RTC_PEERS);
+        let (tx, mut rx) = mpsc::channel(4);
+        sessions
+            .handle_host_offer(
+                test_host_signal("host-full", host_id, 1),
+                "v=0\r\n".to_owned(),
+                Vec::new(),
+                None,
+                tx,
+                None,
+            )
+            .await;
+        let status = next_status(&mut rx);
+        assert_eq!(status["scope_type"], "host");
+        assert_eq!(status["status"], "failed");
+        assert_eq!(status["message"], serde_json::Value::Null);
+        assert_eq!(status["code"], "capacity");
+        assert!(sessions.host_peers.lock().await.is_empty());
+    }
+
+    /// A device's ICE restart for a connection this daemon does not have
+    /// cannot be used: `failed`, still with no message, and `bad_offer`.
+    #[tokio::test(start_paused = true)]
+    async fn a_device_restart_of_an_unknown_connection_is_refused_as_a_bad_offer() {
+        let sessions = RtcSessions::new();
+        let host_id = Uuid::new_v4();
+        assert!(sessions.bind_registered_host_id(host_id).await);
+        let (tx, mut rx) = mpsc::channel(4);
+        sessions
+            .handle_device_offer(
+                test_host_signal("unknown-restart", host_id, 2),
+                "v=0\r\na=ice-ufrag:abcd\r\n".to_owned(),
+                Vec::new(),
+                None,
+                true,
+                [7; 32],
+                SessionRegistry::new(),
+                tx,
+                Arc::new(|sdp| Ok(sdp.to_owned())),
+            )
+            .await;
+        let status = next_status(&mut rx);
+        assert_eq!(status["status"], "failed");
+        assert_eq!(status["message"], serde_json::Value::Null);
+        assert_eq!(status["code"], "bad_offer");
+        assert_eq!(
+            sessions.outcomes().await.refused,
+            BTreeMap::from([("bad_offer".to_owned(), 1)])
+        );
+    }
+
+    /// A session peer whose two channels never both open in time: `failed`,
+    /// the message it always had, and `never_connected`.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_peer_whose_channels_never_open_is_refused_as_never_connected() {
+        let registry = SessionRegistry::new();
+        let session_id = Uuid::new_v4();
+        let (session, _commands) = insert_test_worker(&registry, session_id);
+        let control = registry.control_for_binding(session).unwrap();
+        let sessions = RtcSessions::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        sessions.signaling.install(tx);
+        sessions.deferred_pruned.store(true, Ordering::Release);
+        let signal_id = "channels-never-open";
+        let nonce = "b".repeat(32);
+        let generation = format!("1:{nonce}");
+        let pc = Arc::new(
+            APIBuilder::new()
+                .build()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let channels = Arc::new(RequiredSessionChannels::default());
+        let active = Arc::new(AtomicBool::new(true));
+        let close = Arc::new(PeerCloseCoordinator::default());
+        let fence = Arc::new(tokio::sync::RwLock::new(()));
+        sessions.peers.lock().await.insert(
+            signal_id.to_owned(),
+            RtcPeer {
+                pc: Arc::clone(&pc),
+                pair_channels: None,
+                session,
+                generation: generation.clone(),
+                active: Arc::clone(&active),
+                control: control.clone(),
+                channels: Arc::clone(&channels),
+                close: Arc::clone(&close),
+                offer_key: None,
+                remote_ufrags: Arc::new(Mutex::new(HashSet::new())),
+                restart_lock: Arc::new(Mutex::new(())),
+                admission: sessions.peer_admission.try_acquire().unwrap(),
+                life: Default::default(),
+                fence: Arc::clone(&fence),
+            },
+        );
+        let (out_tx, _out_rx) = mpsc::channel(8);
+        let _handler = session_data_channel_handler(
+            &pc,
+            sessions.clone(),
+            BoundRtcSession {
+                signaling: RtcSignalBinding {
+                    signal_id: signal_id.to_owned(),
+                    binding_nonce: nonce.clone(),
+                    generation,
+                    session_id,
+                },
+                session,
+                control,
+                trust_epoch: sessions.capture_trust_epoch(),
+            },
+            registry.clone(),
+            sessions.controls.clone(),
+            RtcCallbackGuard { active, fence },
+            channels,
+            close,
+            None,
+            None,
+            None,
+            out_tx,
+        );
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(REQUIRED_SESSION_CHANNEL_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let status = next_status(&mut rx);
+        assert_eq!(status["session_id"], signal_id);
+        assert_eq!(status["binding_nonce"], nonce);
+        assert_eq!(status["status"], "failed");
+        assert_eq!(
+            status["message"],
+            "spawn.pty and spawn.ctl are both required"
+        );
+        assert_eq!(status["code"], "never_connected");
+        assert_eq!(
+            sessions.outcomes().await.refused,
+            BTreeMap::from([("never_connected".to_owned(), 1)])
+        );
+        tokio::time::advance(Duration::from_millis(101)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let _ = pc.close().await;
+    }
+
+    /// The connect timer retires two host peers. The one that had connected,
+    /// on a relayed pair, and lost its path is `disconnected` — its message
+    /// is still the timer's "never connected" — and is warned of once with
+    /// how long it lived and its path; the one that never connected is
+    /// `never_connected` and warned of not at all. Both are counted.
+    #[tokio::test(start_paused = true)]
+    async fn the_connect_timer_retires_by_what_became_of_a_peer_and_warns_of_a_connected_one() {
+        let (logged, guard) = pair::tests::capture_warnings("spawnd::rtc", None);
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let sessions = RtcSessions::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        sessions.signaling.install(tx);
+        sessions.deferred_pruned.store(true, Ordering::Release);
+        // Every transport first, so nothing awaited after the first reaper's
+        // timer is set can let the paused clock run on to it.
+        let mut transports = Vec::new();
+        for _ in 0..2 {
+            transports.push(Arc::new(
+                APIBuilder::new()
+                    .build()
+                    .new_peer_connection(RTCConfiguration::default())
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let mut peers = Vec::new();
+        for (signal_id, pc) in ["lost-its-path", "never-came"].into_iter().zip(transports) {
+            let life = Arc::new(PeerLife::default());
+            sessions.host_peers.lock().await.insert(
+                signal_id.to_owned(),
+                HostRtcPeer {
+                    pair: None,
+                    pc: Arc::clone(&pc),
+                    binding: HostRtcBinding {
+                        host_id: Uuid::new_v4(),
+                        binding_nonce: "d".repeat(32),
+                        binding_generation: 1,
+                        protocol: HOST_CONTROL_LABEL.to_owned(),
+                        protocol_version: RTC_PROTOCOL_VERSION,
+                    },
+                    admission: sessions.peer_admission.try_acquire().unwrap(),
+                    life: Arc::clone(&life),
+                },
+            );
+            sessions.install_host_reaper(&pc, signal_id.to_owned(), Arc::clone(&life));
+            peers.push((pc, life));
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(sessions.outcomes().await.oldest_secs, Some(5));
+        // What the state handler records when the first peer connects.
+        peers[0].1.connected(Some(true));
+        tokio::time::advance(RTC_CONNECT_TIMEOUT - Duration::from_secs(4)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let mut said = [next_status(&mut rx), next_status(&mut rx)];
+        said.sort_by_key(|status| status["session_id"].as_str().unwrap().to_owned());
+        let lines = logged.lines();
+        drop(guard);
+
+        assert_eq!(said[0]["session_id"], "lost-its-path");
+        assert_eq!(said[0]["status"], "unavailable");
+        assert_eq!(said[0]["message"], "never connected");
+        assert_eq!(said[0]["code"], "disconnected");
+        assert_eq!(said[1]["session_id"], "never-came");
+        assert_eq!(said[1]["status"], "unavailable");
+        assert_eq!(said[1]["message"], "never connected");
+        assert_eq!(said[1]["code"], "never_connected");
+        let retired: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("rtc peer retired"))
+            .collect();
+        assert_eq!(retired.len(), 1, "{lines:#?}");
+        assert!(
+            retired[0].ends_with(
+                "rtc peer retired scope=\"host\" signal_id=\"lost-its-path\" rtc_code=\"disconnected\" lived_secs=31 relayed=true"
+            ),
+            "{}",
+            retired[0]
+        );
+        let outcomes = sessions.outcomes().await;
+        assert_eq!(outcomes.oldest_secs, None, "no peer is live");
+        assert_eq!(
+            outcomes.retired,
+            BTreeMap::from([
+                ("disconnected".to_owned(), 1),
+                ("never_connected".to_owned(), 1)
+            ])
+        );
+        assert!(outcomes.refused.is_empty());
+        for (pc, _) in peers {
+            let _ = pc.close().await;
+        }
+    }
+
+    /// A peer whose path the connect line could not name is warned of
+    /// without one; a retirement of a peer that never connected is counted
+    /// and not warned of.
+    #[tokio::test(start_paused = true)]
+    async fn a_retirement_warning_names_the_path_only_when_it_is_known() {
+        let (logged, guard) = pair::tests::capture_warnings("spawnd::rtc", None);
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let sessions = RtcSessions::new();
+        let connected = PeerLife::default();
+        let never = PeerLife::default();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        connected.connected(None);
+        sessions.note_retired("session", "unnamed-path", RtcCode::SessionEnded, &connected);
+        sessions.note_retired("session", "never", RtcCode::NeverConnected, &never);
+        let lines = logged.lines();
+        drop(guard);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].ends_with(
+                "rtc peer retired scope=\"session\" signal_id=\"unnamed-path\" rtc_code=\"session_ended\" lived_secs=90"
+            ),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(
+            sessions.outcomes().await.retired,
+            BTreeMap::from([
+                ("never_connected".to_owned(), 1),
+                ("session_ended".to_owned(), 1)
+            ])
+        );
     }
 }

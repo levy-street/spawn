@@ -1,10 +1,11 @@
 //! Small atomic heartbeat used by local CLI health commands.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,8 @@ pub struct LastError {
     pub kind: String,
     pub detail: String,
     pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +53,12 @@ pub struct StateFile {
     /// predates the gauge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtc_peers: Option<RtcPeerGauge>,
+    /// What the daemon's peers have come to since it started. Absent from a
+    /// daemon that predates the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtc_outcomes: Option<RtcPeerOutcomes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) support_runtime: Option<crate::support::RuntimeStatus>,
 }
 
 /// How full the RTC peer cap is. `in_use` is the slots charged, by peers in
@@ -68,6 +77,21 @@ pub struct RtcPeerGauge {
     pub cap: usize,
 }
 
+/// The age of the oldest peer connection still live, and how many peers the
+/// daemon has retired and offers it has refused since it started, by the
+/// code their status carried (`rtc::RTC_STATUS_CODES`; codes never seen are
+/// left out). Written by the same 30 s timer as the gauge, and kept apart
+/// from it: the support log's bundle copies the gauge as it is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RtcPeerOutcomes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_secs: Option<u64>,
+    #[serde(default)]
+    pub retired: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub refused: BTreeMap<String, u64>,
+}
+
 pub struct StateStore {
     path: PathBuf,
     state: Mutex<StateFile>,
@@ -82,12 +106,6 @@ pub fn install_active(store: Arc<StateStore>) {
 pub fn active_connected(sessions: usize, rtc_peers: RtcPeerGauge) {
     if let Some(store) = ACTIVE_STATE.get() {
         store.connected(sessions, rtc_peers);
-    }
-}
-
-pub fn active_disconnected(kind: &str, detail: &str, sessions: usize) {
-    if let Some(store) = ACTIVE_STATE.get() {
-        store.disconnected(kind, detail, sessions);
     }
 }
 
@@ -118,19 +136,22 @@ pub fn connection_error_class(class: &str) -> (&'static str, &'static str) {
 }
 
 impl StateStore {
-    #[allow(dead_code)]
-    pub fn new(config_dir: &Path, server: &str) -> Self {
-        Self::new_with_breakaway(config_dir, server, None)
-    }
-
     pub fn new_with_breakaway(
         config_dir: &Path,
         server: &str,
         task_breakaway_denied: Option<bool>,
     ) -> Self {
+        Self::at_path(state_path(config_dir), server, task_breakaway_denied)
+    }
+
+    pub(super) fn at_path(
+        path: PathBuf,
+        server: &str,
+        task_breakaway_denied: Option<bool>,
+    ) -> Self {
         let provenance = crate::install::provenance();
         Self {
-            path: state_path(config_dir),
+            path,
             state: Mutex::new(StateFile {
                 pid: std::process::id(),
                 process_started_100ns: current_process_started_100ns(),
@@ -147,6 +168,8 @@ impl StateStore {
                 release: provenance.release_id().map(str::to_owned),
                 worker_mismatch: false,
                 rtc_peers: None,
+                rtc_outcomes: None,
+                support_runtime: crate::support::runtime_status(),
             }),
         }
     }
@@ -168,34 +191,91 @@ impl StateStore {
         state.connected_at = Some(now_rfc3339());
         state.last_error = None;
         state.sessions = sessions;
+        state.support_runtime = crate::support::runtime_status();
         state.rtc_peers = Some(rtc_peers);
         if let Err(error) = write_atomic(&self.path, &state) {
             tracing::warn!(%error, "could not write SPAWN D heartbeat state");
         }
     }
 
-    pub fn disconnected(&self, kind: &str, detail: &str, sessions: usize) {
+    pub fn disconnected(
+        &self,
+        kind: &str,
+        detail: &str,
+        sessions: usize,
+        retry_after: Option<Duration>,
+    ) -> Option<tokio::time::Instant> {
         let mut state = self.state.lock().expect("state heartbeat lock");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        // Sample both clocks together, before the heartbeat write. Status and
+        // the supervisor use the UTC and monotonic forms of the same deadline.
+        let (deadline, next_attempt_at) = retry_after
+            .map(|delay| {
+                (
+                    tokio::time::Instant::now() + delay,
+                    unix_seconds_rfc3339((now + delay).as_secs()),
+                )
+            })
+            .unzip();
         state.connected = false;
         state.connected_at = None;
         state.last_error = Some(LastError {
             kind: kind.to_owned(),
             detail: detail.to_owned(),
-            at: now_rfc3339(),
+            at: unix_seconds_rfc3339(now.as_secs()),
+            next_attempt_at,
         });
         state.sessions = sessions;
+        state.support_runtime = crate::support::runtime_status();
         if let Err(error) = write_atomic(&self.path, &state) {
             tracing::warn!(%error, "could not write SPAWN D heartbeat state");
+        }
+        deadline
+    }
+
+    pub fn clear_pending_retry(&self) {
+        let mut state = self.state.lock().expect("state heartbeat lock");
+        if let Some(error) = &mut state.last_error {
+            error.next_attempt_at = None;
+            if let Err(error) = write_atomic(&self.path, &state) {
+                tracing::warn!(%error, "could not write SPAWN D heartbeat state");
+            }
         }
     }
 
     /// Write the heartbeat; `rtc_peers` replaces the gauge when given and
     /// keeps the last one otherwise.
     pub fn heartbeat(&self, sessions: usize, rtc_peers: Option<RtcPeerGauge>) {
+        self.heartbeat_with(sessions, rtc_peers, None);
+    }
+
+    /// The daemon's own state timer: the gauge, and what its peers have come
+    /// to, in the one write.
+    pub fn rtc_heartbeat(
+        &self,
+        sessions: usize,
+        rtc_peers: RtcPeerGauge,
+        rtc_outcomes: RtcPeerOutcomes,
+    ) {
+        self.heartbeat_with(sessions, Some(rtc_peers), Some(rtc_outcomes));
+    }
+
+    fn heartbeat_with(
+        &self,
+        sessions: usize,
+        rtc_peers: Option<RtcPeerGauge>,
+        rtc_outcomes: Option<RtcPeerOutcomes>,
+    ) {
         let mut state = self.state.lock().expect("state heartbeat lock");
         state.sessions = sessions;
+        state.support_runtime = crate::support::runtime_status();
         if let Some(rtc_peers) = rtc_peers {
             state.rtc_peers = Some(rtc_peers);
+        }
+        if let Some(rtc_outcomes) = rtc_outcomes {
+            state.rtc_outcomes = Some(rtc_outcomes);
         }
         if let Err(error) = write_atomic(&self.path, &state) {
             tracing::warn!(%error, "could not write SPAWN D heartbeat state");
@@ -217,8 +297,11 @@ pub fn state_path(config_dir: &Path) -> PathBuf {
 }
 
 pub fn read(config_dir: &Path) -> Result<Option<StateFile>> {
-    let path = state_path(config_dir);
-    let bytes = match fs::read(&path) {
+    read_path(&state_path(config_dir))
+}
+
+pub(crate) fn read_path(path: &Path) -> Result<Option<StateFile>> {
+    let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
@@ -491,7 +574,7 @@ pub(crate) fn utc_fields_to_unix_seconds(
 
 // UTC civil-date conversion adapted from Howard Hinnant's public-domain
 // civil_from_days algorithm; avoids adding a clock/date dependency to spawnd.
-fn unix_seconds_rfc3339(seconds: u64) -> String {
+pub(crate) fn unix_seconds_rfc3339(seconds: u64) -> String {
     let days = (seconds / 86_400) as i64;
     let day_seconds = seconds % 86_400;
     let z = days + 719_468;
@@ -582,19 +665,87 @@ mod tests {
     #[test]
     fn state_json_has_the_stable_contract_shape_and_writes_atomically() {
         let dir = tempfile::tempdir().unwrap();
-        let store = StateStore::new(dir.path(), "https://spawnd.dev/");
-        store.disconnected("auth", "token_revoked", 2);
-        let state = read(dir.path()).unwrap().unwrap();
+        let store = StateStore::at_path(dir.path().join("state.json"), "", None);
+        assert!(store
+            .disconnected("auth", "token_invalid", 2, None)
+            .is_none());
+        let state = read_path(&store.path).unwrap().unwrap();
         let value = serde_json::to_value(&state).unwrap();
         assert_eq!(value["pid"], std::process::id());
         assert_eq!(value["connected"], false);
         assert_eq!(value["last_error"]["kind"], "auth");
+        assert!(value["last_error"].get("next_attempt_at").is_none());
         assert_eq!(value["sessions"], 2);
         assert!(value["last_error"]["at"].as_str().unwrap().ends_with('Z'));
         assert!(!dir
             .path()
             .join(format!("state.json.tmp.{}", std::process::id()))
             .exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn heartbeat_path_uses_local_instance_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local");
+        let config = dir.path().join("config");
+        fs::create_dir(&config).unwrap();
+        crate::service::test_local_data::ROOT.sync_scope(local.clone(), || {
+            assert_eq!(
+                state_path(&config),
+                local
+                    .join("spawn")
+                    .join("state")
+                    .join(crate::service::instance_name(&config))
+                    .join("state.json")
+            );
+        });
+        assert!(!local.exists());
+    }
+
+    /// The state timer writes the gauge and the outcomes in one heartbeat;
+    /// a heartbeat that carries neither keeps both; a daemon from before the
+    /// outcomes wrote none, and its file still reads.
+    #[test]
+    fn the_rtc_heartbeat_writes_the_gauge_and_the_outcomes_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::at_path(dir.path().join("state.json"), "", None);
+        let gauge = RtcPeerGauge {
+            in_use: 2,
+            closing: 0,
+            host_closing: 1,
+            cap: 128,
+        };
+        let outcomes = RtcPeerOutcomes {
+            oldest_secs: Some(42),
+            retired: BTreeMap::from([("superseded".to_owned(), 3)]),
+            refused: BTreeMap::from([("not_approved".to_owned(), 1)]),
+        };
+        store.rtc_heartbeat(1, gauge, outcomes.clone());
+        store.heartbeat(1, None);
+        let state = read_path(&store.path).unwrap().unwrap();
+        assert_eq!(state.rtc_peers, Some(gauge));
+        assert_eq!(state.rtc_outcomes, Some(outcomes));
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value["rtc_outcomes"]["retired"]["superseded"], 3);
+
+        let mut old = value;
+        old.as_object_mut().unwrap().remove("rtc_outcomes");
+        let old: StateFile = serde_json::from_value(old).unwrap();
+        assert_eq!(old.rtc_outcomes, None);
+    }
+
+    #[test]
+    fn revoked_login_heartbeat_keeps_the_scheduled_retry_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::at_path(dir.path().join("state.json"), "", None);
+        store.disconnected("auth", "token_revoked", 0, Some(Duration::from_secs(1800)));
+        store.heartbeat(0, None);
+        let error = read_path(&store.path).unwrap().unwrap().last_error.unwrap();
+        assert_eq!(
+            parse_rfc3339_seconds(error.next_attempt_at.as_ref().unwrap()).unwrap(),
+            parse_rfc3339_seconds(&error.at).unwrap() + 1800
+        );
     }
 
     #[test]
@@ -632,9 +783,9 @@ mod tests {
     #[test]
     fn the_heartbeat_names_the_running_build_and_its_worker_verdict() {
         let dir = tempfile::tempdir().unwrap();
-        let store = StateStore::new(dir.path(), "https://spawnd.dev/");
+        let store = StateStore::at_path(dir.path().join("state.json"), "", None);
         store.heartbeat(0, None);
-        let state = read(dir.path()).unwrap().unwrap();
+        let state = read_path(&store.path).unwrap().unwrap();
         assert_eq!(state.tree, crate::version::daemon_tree().map(str::to_owned));
         assert!(state
             .exe
@@ -642,7 +793,7 @@ mod tests {
             .is_some_and(|exe| std::path::Path::new(exe).is_absolute()));
         assert!(!state.worker_mismatch);
         store.worker_mismatch(true);
-        let state = read(dir.path()).unwrap().unwrap();
+        let state = read_path(&store.path).unwrap().unwrap();
         assert!(state.worker_mismatch);
         assert_eq!(
             serde_json::to_value(&state).unwrap()["worker_mismatch"],

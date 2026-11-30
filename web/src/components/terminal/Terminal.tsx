@@ -28,7 +28,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
-import { ConnectingOverlay } from "@/components/terminal/ConnectingOverlay";
+import { ConnectingOverlay, RESTART_HINT } from "@/components/terminal/ConnectingOverlay";
 import type { SessionConnectionInfo } from "@/components/terminal/ConnectionChip";
 import {
   LiveTerminalWriteBuffer,
@@ -60,6 +60,7 @@ import {
 } from "@/lib/agent-notice";
 import { type Host, hosts, type Session, sessions } from "@/lib/api";
 import { cachedListItem } from "@/lib/cached-list-item";
+import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
 import { appleArrowBytes, detectAppleModifiers } from "@/lib/keyboard-chords";
 import { DirectSessionUploadError } from "@/lib/session-ctl";
 import { paneSizing } from "@/lib/terminal-grid";
@@ -1407,6 +1408,17 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     () => daemonConnection?.getSnapshot().rebuilding === true,
     () => false,
   );
+  const daemonCannotOpen = useSyncExternalStore(
+    subscribeDaemon,
+    () => daemonConnection?.getSnapshot().cannotOpen === true,
+    () => false,
+  );
+  // The host answered that it has no room for another connection.
+  const daemonNoRoom = useSyncExternalStore(
+    subscribeDaemon,
+    () => daemonConnection?.getSnapshot().error === HOST_FULL_MESSAGE,
+    () => false,
+  );
   const socket = useSessionSocket({
     connection: daemonConnection,
     sessionId,
@@ -1700,11 +1712,16 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
 
   // Surface the live transport for connection indicators without forcing the
   // callback identity into effect deps (workspace panes pass inline closures).
+  const notRunningNotice =
+    socket.sessionNotRunning && sessionIdentityQuery.data?.status === "running"
+      ? `This session is no longer running on ${hostIdentityQuery.data?.name ?? sessionIdentityQuery.data.host_name ?? "this host"}.`
+      : null;
   const onConnectionInfoRef = useRef(onConnectionInfo);
   onConnectionInfoRef.current = onConnectionInfo;
   useEffect(() => {
     onConnectionInfoRef.current?.({
       socketState: socket.state,
+      notRunningNotice,
       v3: socket.v3,
       dcOpen: socket.dcOpen,
       signedRtcRefusal: socket.signedRtcRefusal,
@@ -1715,6 +1732,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     });
   }, [
     socket.state,
+    notRunningNotice,
     socket.v3,
     socket.dcOpen,
     socket.signedRtcRefusal,
@@ -3746,7 +3764,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       aria-label="Session terminal"
       data-session-id={sessionId}
       data-input-ready={socket.dcOpen && controlState?.owner === true}
-      aria-busy={!socket.dcOpen}
+      aria-busy={!socket.dcOpen && !notRunningNotice}
       onFocusCapture={() => {
         focusViewRef.current();
         // The terminal being typed in is the one the GPU renderer is for.
@@ -3803,10 +3821,14 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       <ConnectingOverlay
         sharedConnectionReady={daemonReady}
         rebuilding={daemonRebuilding}
+        cannotOpen={daemonCannotOpen}
+        noRoom={daemonNoRoom}
+        onRetry={daemonConnection ? () => daemonConnection.retry() : undefined}
         socketState={socket.state}
         v3={socket.v3}
         dcOpen={socket.dcOpen}
         refusal={socket.signedRtcRefusal}
+        notRunningNotice={notRunningNotice}
         painted={painted}
         hostName={hostIdentityQuery.data?.name ?? null}
         hostOffline={hostIdentityQuery.data?.status === "offline"}
@@ -4008,7 +4030,11 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
         aria-live="polite"
       >
         {[
-          socket.state !== "open" ? SOCKET_STATE_COPY[socket.state] : null,
+          notRunningNotice
+            ? `${notRunningNotice} ${RESTART_HINT}`
+            : socket.state !== "open"
+              ? SOCKET_STATE_COPY[socket.state]
+              : null,
           channelPending ? "connecting direct channel…" : null,
           exitBanner,
           uploadStatus,
