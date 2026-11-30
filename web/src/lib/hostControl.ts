@@ -563,6 +563,12 @@ export class HostControlClient {
   private openingStreams = 0;
   private consumerRefusals = 0;
   private refusalTimer: ReturnType<typeof setTimeout> | null = null;
+  // A consumer's failed, refused or lost channels in a row, which its retry
+  // wait doubles with, and the shared connection as it was when this
+  // consumer last tried to open one: null until it tries on the connection as
+  // it now is. Only a connection it has not tried opens one without the wait.
+  private consumerFailures = 0;
+  private attemptedOn: { generation: string | null } | null = null;
   private pending = new Map<string, PendingRequest>();
   private incomingStreams = new Map<string, IncomingStream>();
   private cancelledIncomingStreams = new Map<string, CancelledIncomingStream>();
@@ -676,6 +682,8 @@ export class HostControlClient {
     if (snapshot.state !== "ready") {
       // A new peer is a new budget of consumer channels at the daemon.
       this.clearConsumerRefusal();
+      // Whatever comes back ready is a connection this consumer has not tried.
+      this.attemptedOn = null;
       this.setState(snapshot.state);
       return;
     }
@@ -684,8 +692,20 @@ export class HostControlClient {
       return;
     }
     if (this.channel?.readyState === "connecting" || this.channel?.readyState === "open") return;
-    // Refused for too many views: the backoff reopens, not every snapshot.
-    if (this.refusalTimer) return;
+    if (this.attemptedOn?.generation === snapshot.generation) {
+      // After a failed, refused or lost channel on this connection the next
+      // waits its turn: the shared connection publishes every few seconds
+      // while it is ready (its round trip is in the snapshot), and opening
+      // on each one spent the browser's channels as fast as it published.
+      if (this.reconnectTimer || this.refusalTimer) return;
+    } else if (this.attemptedOn) {
+      // A new peer announced while ready: as above, a connection not tried.
+      this.clearConsumerRefusal();
+      this.clearConsumerWait();
+    } else {
+      // Not tried yet: open one now, the wait from the beginning.
+      this.clearConsumerWait();
+    }
     try {
       this.openConsumerChannel(connection);
       // A refused consumer keeps saying why while it tries again.
@@ -702,6 +722,7 @@ export class HostControlClient {
    *  connection cannot take another. */
   private openConsumerChannel(connection: DaemonConnection): void {
     const id = crypto.randomUUID();
+    this.attemptedOn = { generation: connection.getSnapshot().generation };
     const channel = connection.createChannel(`spawn.host.ctl/${id}`);
     this.sessionId = id;
     this.channel = channel;
@@ -758,20 +779,22 @@ export class HostControlClient {
     this.connectionError = CONSUMER_REFUSED_MESSAGE;
     this.setState("error");
     if (this.refusalTimer) clearTimeout(this.refusalTimer);
-    this.refusalTimer = setTimeout(
-      () => {
-        this.refusalTimer = null;
-        this.syncShared();
-      },
-      backoffDelay(
-        this.consumerRefusals - CONSUMER_REFUSALS_BEFORE_ERROR,
-        {
-          base: 4 * this.sharedReconnectDelayMs(),
-          cap: CONSUMER_REFUSED_RETRY_CAP_MS,
-        },
-        this.options.reconnectRandom,
-      ),
+    this.refusalTimer = setTimeout(() => {
+      this.refusalTimer = null;
+      this.syncShared();
+    }, this.nextConsumerWait());
+  }
+
+  /** How long a consumer waits before its next channel: from 2 s, doubling
+   *  with each failed, refused or lost one in a row, to 30 s. */
+  private nextConsumerWait(): number {
+    const delay = backoffDelay(
+      this.consumerFailures,
+      { base: 4 * this.sharedReconnectDelayMs(), cap: CONSUMER_REFUSED_RETRY_CAP_MS },
+      this.options.reconnectRandom,
     );
+    this.consumerFailures = Math.min(this.consumerFailures + 1, 30);
+    return delay;
   }
 
   private clearConsumerRefusal(): void {
@@ -779,6 +802,15 @@ export class HostControlClient {
     this.refusalTimer = null;
     if (this.consumerRefusals >= CONSUMER_REFUSALS_BEFORE_ERROR) this.connectionError = null;
     this.consumerRefusals = 0;
+  }
+
+  /** A consumer's retry wait starts again from the beginning. */
+  private clearConsumerWait(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.refusalTimer) clearTimeout(this.refusalTimer);
+    this.refusalTimer = null;
+    this.consumerFailures = 0;
   }
 
   private sharedReconnectDelayMs(): number {
@@ -957,6 +989,8 @@ export class HostControlClient {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.clearConsumerRefusal();
+    this.consumerFailures = 0;
+    this.attemptedOn = null;
     this.clearConnectDeadline();
     this.clearSignalWatchdog();
     this.clearRtcRecoveryTimers();
@@ -2521,6 +2555,7 @@ export class HostControlClient {
       }
       if (this.options.sharedConnection) {
         this.clearConsumerRefusal();
+        this.consumerFailures = 0;
         this.connectionError = null;
         this.rotating = false;
         this.flushHeld();
@@ -2964,11 +2999,14 @@ export class HostControlClient {
 
   private scheduleReconnect(): void {
     if (this.options.sharedConnection) {
-      if (!this.stopped && !this.reconnectTimer)
-        this.reconnectTimer = setTimeout(() => {
-          this.reconnectTimer = null;
-          this.syncShared();
-        }, this.sharedReconnectDelayMs());
+      // A consumer's next channel after a failed, refused or lost one waits
+      // as a refused one's always has (`nextConsumerWait`). Only this wait,
+      // or a connection not tried yet, opens it (`syncShared`).
+      if (this.stopped || this.reconnectTimer) return;
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.syncShared();
+      }, this.nextConsumerWait());
       return;
     }
     if (

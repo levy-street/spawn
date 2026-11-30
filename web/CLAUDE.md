@@ -131,6 +131,10 @@ from the catalogue. Every claim about spawnd survives a diff against
   `lib/daemon-connection.ts` shares it across tabs with
   Web Locks and BroadcastChannel; terminal hooks and host/file consumers own
   channels only. Never create a peer or signaling websocket in a terminal.
+  A host tool's next channel (`HostControlClient` on a shared connection)
+  after a failed, refused or lost one opens only from its wait, 2 s doubling
+  to 30 s, never on a snapshot notice; only a connection generation it has
+  not tried opens one at once.
   The owner treats a peer as ready only while a child channel can open on it:
   `lib/channel-watch.ts` probes a peer whose daemon-first channels go
   unanswered and has `HostControlClient.rebuildPeer` replace it, and replaces

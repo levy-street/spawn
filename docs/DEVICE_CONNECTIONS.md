@@ -316,7 +316,12 @@ a host runs, so both clients keep swapping a consumer's channel for a fresh
 one while it is idle past 3,500 requests, hold new requests during the swap,
 and never send more than 4,000 on one channel. A consumer refused twice in a
 row before its hello says that too many views are open (web keeps retrying
-slowly; mobile offers Retry).
+slowly; mobile offers Retry). In the browser a tool's next channel after one
+that failed, was refused or was lost waits its turn, two seconds doubling to
+thirty, starting again after a hello; the shared connection's frequent
+notices no longer open one early. Only a connection the tool has made no
+attempt on yet (a new peer, or one that left ready and came back) opens one
+at once.
 Existing session replay and host-file streaming limits
 continue to apply. SCTP still shares congestion across the peer, so bandwidth
 contention must be measured with concurrent terminal and file traffic.

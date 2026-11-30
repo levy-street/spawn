@@ -3316,6 +3316,122 @@ describe("HostControlClient refused consumer channel", () => {
   });
 });
 
+describe("HostControlClient tool channel retries wait their turn", () => {
+  // The default wait: 2 s, doubling to 30 s, here with no jitter.
+  const wait = (failures: number) => Math.min(30_000, 2_000 * 2 ** failures);
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  function toolOn(connection: FakeSharedConnection) {
+    const client = new HostControlClient(hostId, {
+      sharedConnection: connection,
+      reconnectRandom: () => 0.5,
+    });
+    client.connect();
+    return client;
+  }
+
+  /** What the shared connection does every couple of seconds while it is
+   *  ready: publish a snapshot whose round trip has changed. */
+  function notify(connection: FakeSharedConnection, times: number) {
+    for (let n = 0; n < times; n += 1)
+      connection.publish({ info: { kind: "direct", rttMs: n, protocol: "udp" } });
+  }
+
+  test("after a lost tool channel, twenty notifications before the wait is over open nothing; the wait does", () => {
+    const connection = new FakeSharedConnection();
+    const client = toolOn(connection);
+    connection.latest().open();
+    connection.latest().hello();
+    expect(client.getState()).toBe("ready");
+    for (let failures = 0; failures < 6; failures += 1) {
+      // Lost: the daemon closed it, or the owner tab did.
+      connection.latest().close();
+      const before = connection.channels.length;
+      notify(connection, 20);
+      jest.advanceTimersByTime(wait(failures) - 1);
+      notify(connection, 20);
+      expect(connection.channels).toHaveLength(before);
+      jest.advanceTimersByTime(1);
+      expect(connection.channels).toHaveLength(before + 1);
+      connection.latest().open();
+    }
+    // A hello: the wait starts again from the beginning.
+    connection.latest().hello();
+    expect(client.getState()).toBe("ready");
+    connection.latest().close();
+    const before = connection.channels.length;
+    jest.advanceTimersByTime(wait(0));
+    expect(connection.channels).toHaveLength(before + 1);
+    client.close();
+  });
+
+  test("a refused tool channel and one that cannot be created wait their turn too", () => {
+    const connection = new FakeSharedConnection();
+    const client = toolOn(connection);
+    // Refused once: not yet the view limit, but still a failed attempt.
+    connection.latest().refuse();
+    notify(connection, 20);
+    expect(connection.channels).toHaveLength(1);
+    jest.advanceTimersByTime(wait(0));
+    expect(connection.channels).toHaveLength(2);
+    // The owner tab cannot create one.
+    const createChannel = connection.createChannel.bind(connection);
+    let refusals = 1;
+    connection.createChannel = (label: string) => {
+      if (refusals-- > 0) throw new Error("Daemon is not connected");
+      return createChannel(label);
+    };
+    connection.latest().close();
+    jest.advanceTimersByTime(wait(1));
+    expect(refusals).toBe(0);
+    expect(connection.channels).toHaveLength(2);
+    notify(connection, 20);
+    expect(connection.channels).toHaveLength(2);
+    jest.advanceTimersByTime(wait(2));
+    expect(connection.channels).toHaveLength(3);
+    client.close();
+  });
+
+  test("a connection this tool has made no attempt on opens one at once, and the wait starts again", () => {
+    const connection = new FakeSharedConnection();
+    const client = toolOn(connection);
+    expect(connection.channels).toHaveLength(1);
+    connection.latest().close();
+    jest.advanceTimersByTime(wait(0));
+    connection.latest().close();
+    expect(connection.channels).toHaveLength(2);
+    // Mid-wait, the connection leaves ready and comes back on a new peer.
+    connection.publish({ state: "connecting", generation: null });
+    connection.publish({ state: "ready", generation: "peer-2" });
+    expect(connection.channels).toHaveLength(3);
+    // Lost on it: the first wait again, not the third.
+    connection.latest().close();
+    notify(connection, 20);
+    jest.advanceTimersByTime(wait(0) - 1);
+    expect(connection.channels).toHaveLength(3);
+    jest.advanceTimersByTime(1);
+    expect(connection.channels).toHaveLength(4);
+    // A new peer announced while ready, with no gap in between, is new too.
+    connection.latest().close();
+    connection.publish({ generation: "peer-3" });
+    expect(connection.channels).toHaveLength(5);
+    // And one that left ready and came back the same (ICE recovery) is
+    // treated as new as well, as a terminal treats it.
+    connection.latest().close();
+    connection.publish({ state: "connecting" });
+    connection.publish({ state: "ready" });
+    expect(connection.channels).toHaveLength(6);
+    client.close();
+  });
+});
+
 async function collectAll(stream: ReadableStream<Uint8Array>): Promise<Uint8Array[]> {
   const chunks: Uint8Array[] = [];
   const reader = stream.getReader();
