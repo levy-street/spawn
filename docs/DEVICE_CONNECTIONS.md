@@ -45,8 +45,14 @@ stops announcing without releasing its lock (a hung tab, or one frozen without
 its freeze event) loses it: a visible tab that hears nothing for ten seconds
 steals the lock, and the silent owner stands down and follows when it resumes.
 A tab whose own timers were suspended does not count that gap as the owner's
-silence. A connection that retires itself is rebuilt by the provider rather
-than left closed until a reload.
+silence. The owner closes the channels of a tab it has not heard from for
+twelve seconds; a waiting tab renews that lease whenever it hears the owner
+announce, at most every four seconds, and again when it is shown, so a
+background tab whose own timers run once a minute keeps its terminals open
+rather than reopening them, two channels each, every minute; a tab that is
+really gone still loses them twelve seconds after its last word. A connection
+that retires itself is rebuilt by the provider rather than left closed until
+a reload.
 
 An owner can also keep announcing while it holds nothing usable — page code
 from before a fix, or a client that lost track of its own peer — and every

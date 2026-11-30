@@ -60,7 +60,15 @@ const HOST_CONFIRMED_MS = 75_000;
 // An offer refused this recently (a device the host has not approved, say) is
 // the host's answer, which any tab of this browser would get: not stuck.
 const OFFER_REFUSED_MS = 15_000;
+// The owner closes every channel of a tab it has not heard from for this long:
+// a tab that is gone without saying so (`depart`) holds nothing for long.
 const VIEW_LEASE_MS = 12_000;
+// A waiting tab renews that lease when it hears its owner announce, if it has
+// said nothing itself for this long. Chrome runs the timers of a tab hidden
+// for more than five minutes about once a minute unless the page holds an
+// open data channel, which a waiting tab never does, so its own heartbeat
+// cannot keep the lease; the owner's messages still reach it at once.
+const LEASE_RENEW_MS = 4_000;
 const MAX_CHANNELS = 256;
 const RECEIVE_WINDOW_BYTES = 2 * 1024 * 1024;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -132,6 +140,9 @@ export class SharedDaemonConnection implements DaemonConnection {
   private ownerSeen = 0;
   private waitingSince = 0;
   private lastBeat = Date.now();
+  // When this tab last said anything on the bus: anything a waiting tab says
+  // renews the owner's lease on its channels.
+  private saidAt = 0;
   // When this tab last knew the link to be usable, or had no grounds to judge
   // it: while it is not `trying` (ready, or with a verdict), when an owner
   // appears, after this tab's own timers stood still. `stuck` measures from here.
@@ -153,6 +164,12 @@ export class SharedDaemonConnection implements DaemonConnection {
   private closed = false;
   private readonly onHide = () => this.relinquish();
   private readonly onShow = () => this.elect();
+  // Shown again: renew the lease now, not on this tab's next timer, which a
+  // background tab runs late.
+  private readonly onVisible = () => {
+    if (document.visibilityState === "visible" && !this.root && !this.closed)
+      this.post({ type: "heartbeat" });
+  };
 
   constructor(
     private readonly key: string,
@@ -215,6 +232,7 @@ export class SharedDaemonConnection implements DaemonConnection {
     window.addEventListener("pageshow", this.onShow);
     document.addEventListener("freeze", this.onHide);
     document.addEventListener("resume", this.onShow);
+    document.addEventListener("visibilitychange", this.onVisible);
     this.post({ type: "hello" });
     this.elect();
   }
@@ -286,6 +304,7 @@ export class SharedDaemonConnection implements DaemonConnection {
     window.removeEventListener("pageshow", this.onShow);
     document.removeEventListener("freeze", this.onHide);
     document.removeEventListener("resume", this.onShow);
+    document.removeEventListener("visibilitychange", this.onVisible);
     this.listeners.clear();
   }
 
@@ -574,6 +593,7 @@ export class SharedDaemonConnection implements DaemonConnection {
 
   private post(message: Omit<Wire, "v" | "from">): void {
     const wire: Wire = { v: 1, from: this.tab, epoch: this.epoch, ...message };
+    this.saidAt = Date.now();
     // BroadcastChannel does not echo to the sender. Use the same route for
     // local consumers so they have the same ordering and credit semantics.
     this.bus?.postMessage(wire);
@@ -609,6 +629,10 @@ export class SharedDaemonConnection implements DaemonConnection {
       this.owner = message.owner;
       this.epoch = message.epoch!;
       this.publish(message.snapshot, retireChildren);
+      // The owner announces every heartbeat, and its word arrives however
+      // late this tab's own timers run: renew the lease on its channels.
+      if (!this.root && !this.closed && Date.now() - this.saidAt >= LEASE_RENEW_MS)
+        this.post({ type: "heartbeat" });
       return;
     }
     if (
