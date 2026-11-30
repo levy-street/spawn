@@ -508,3 +508,149 @@ test("readiness clears the previous attach result", async () => {
   await opening;
   expect(report.mock.calls).toEqual([[true], [false]]);
 });
+
+describe("a terminal's retries wait their turn (#184)", () => {
+  const REFUSAL = JSON.stringify({
+    version: 1,
+    kind: "event",
+    event: "attach_refused",
+    reason: "session_not_running",
+  });
+  const attachments = () => commands.filter((frame) => frame.type === "pair-attach");
+  /** The host refuses the latest attachment on both channels. */
+  function refuse(): void {
+    const attachmentId = attachments().at(-1)?.attachmentId;
+    if (!attachmentId) throw new Error("Missing attachment");
+    for (const channel of ["pty", "ctl"])
+      root.shared.bridge.receive(
+        JSON.stringify({
+          v: 1,
+          type: "pair-event",
+          attachmentId,
+          channel,
+          event: "data",
+          binary: false,
+          data: REFUSAL,
+        }),
+      );
+  }
+  /** The next attachment starts exactly `ms` after now, and not before. */
+  function expectWait(ms: number): void {
+    const before = attachments().length;
+    jest.advanceTimersByTime(ms - 1);
+    expect(attachments()).toHaveLength(before);
+    jest.advanceTimersByTime(1);
+    expect(attachments()).toHaveLength(before + 1);
+  }
+  type View = ReturnType<typeof view>;
+  function withView(work: (opened: View) => void): void {
+    jest.useFakeTimers();
+    try {
+      const opened = view();
+      opened.transport.open().catch(() => undefined);
+      work(opened);
+    } finally {
+      jest.useRealTimers();
+    }
+  }
+  /** The terminal document lost the attachment's channels. */
+  const lost = ({ bridge }: View) => bridge.emit({ v: 1, type: "state", state: "reconnecting" });
+
+  test("an attachment that fails for any other reason is retried after half a second, as before", () => {
+    withView((opened) => {
+      expect(attachments()).toHaveLength(1);
+      for (let failure = 0; failure < 8; failure += 1) {
+        lost(opened);
+        expect(opened.transport.state).toBe("reconnecting");
+        expectWait(500);
+      }
+    });
+  });
+
+  test("a session the host does not run is retried at most every five minutes", () => {
+    withView((opened) => {
+      const waits = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000];
+      for (const ms of [...waits, 300_000, 300_000, 300_000]) {
+        refuse();
+        lost(opened);
+        expectWait(ms);
+      }
+      // Any other answer is the last one: half a second again.
+      lost(opened);
+      expectWait(500);
+    });
+  });
+
+  test("the connection's news during a wait starts nothing", () => {
+    withView((opened) => {
+      refuse();
+      lost(opened);
+      for (let tick = 0; tick < 20; tick += 1) state("ready");
+      expect(attachments()).toHaveLength(1);
+      expectWait(500);
+      refuse();
+      lost(opened);
+      for (let tick = 0; tick < 20; tick += 1) state("ready");
+      expectWait(1_000);
+    });
+  });
+
+  test("a connection that left ready and came back is tried at once, from the shortest wait", () => {
+    withView((opened) => {
+      for (let refusal = 0; refusal < 8; refusal += 1) {
+        refuse();
+        lost(opened);
+        expectWait(500 * 2 ** refusal);
+      }
+      refuse();
+      lost(opened);
+      const before = attachments().length;
+      state("connecting");
+      expect(attachments()).toHaveLength(before);
+      state("ready");
+      expect(attachments()).toHaveLength(before + 1);
+      // From half a second again, and for longer than the 128-second wait it
+      // cut short, which starts nothing of its own.
+      for (let refusal = 0; refusal < 9; refusal += 1) {
+        refuse();
+        lost(opened);
+        expectWait(500 * 2 ** refusal);
+      }
+    });
+  });
+
+  test("a view that was ready starts its waits over", () => {
+    withView((opened) => {
+      for (let refusal = 0; refusal < 6; refusal += 1) {
+        refuse();
+        lost(opened);
+        expectWait(500 * 2 ** refusal);
+      }
+      opened.bridge.emit({ v: 1, type: "state", state: "ready" });
+      expect(opened.transport.state).toBe("ready");
+      lost(opened);
+      expectWait(500);
+      refuse();
+      lost(opened);
+      expectWait(500);
+      refuse();
+      lost(opened);
+      expectWait(1_000);
+    });
+  });
+
+  test("other failures between refusals neither double nor end the refusals' wait", () => {
+    withView((opened) => {
+      for (const ms of [500, 1_000, 2_000]) {
+        refuse();
+        lost(opened);
+        expectWait(ms);
+        lost(opened);
+        expectWait(500);
+      }
+      refuse();
+      lost(opened);
+      expectWait(4_000);
+    });
+  });
+});

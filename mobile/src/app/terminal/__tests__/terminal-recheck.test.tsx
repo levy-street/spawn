@@ -214,18 +214,20 @@ function controlFrame(command: NativeToWorkerMessage) {
   return JSON.parse(command.data ?? "") as { request_id: string; operation: string };
 }
 
-test("typed and plain closes produce identical attempts, teardown, requests and control", async () => {
+test("typed and plain closes produce identical teardown, requests and control; typed ones wait longer", async () => {
   async function trace(typed: boolean) {
     const { screen, advance, notice, pair } = await openTerminal();
     const start = Date.now();
-    for (const channel of ["pty", "ctl", "pty"]) {
+    // A session the host does not run is retried slowly (#184).
+    const waits = typed ? [500, 1_000, 2_000] : [500, 500, 500];
+    for (const [attempt, channel] of ["pty", "ctl", "pty"].entries()) {
       await pair("open", channel);
       if (typed) await pair("data", channel, frame);
       await advance(25);
       await pair("close", channel);
       expect(Boolean(notice())).toBe(typed);
       expect(Boolean(screen.queryByText(hint))).toBe(typed);
-      await advance(500);
+      await advance(waits[attempt] ?? 0);
     }
     await pair("open", "pty");
     await pair("open", "ctl");
@@ -257,7 +259,7 @@ test("typed and plain closes produce identical attempts, teardown, requests and 
     expect(notice()).toBeNull();
     expect(screen.queryByText(hint)).toBeNull();
     const attempts = mockAttachments.map((a, i) => (i === 0 ? 0 : a.at - start));
-    expect(attempts).toEqual([0, 525, 1050, 1575]);
+    expect(attempts).toEqual(typed ? [0, 525, 1550, 3575] : [0, 525, 1050, 1575]);
     const commands = mockRootCommands.flatMap((f) => {
       if (f.type === "pair-attach") return ["attach"];
       // Receive credits acknowledge incoming frames inside the local bridge.
@@ -289,7 +291,7 @@ test("typed and plain closes produce identical attempts, teardown, requests and 
       restartSession,
     ].map((fn) => [...jest.mocked(fn).mock.calls]);
     await screen.unmount();
-    return { attempts, commands, requests };
+    return { commands, requests };
   }
   const plain = await trace(false);
   expect(await trace(true)).toEqual(plain);
@@ -392,12 +394,13 @@ test("only the current pair's exact refusal explains a running row", async () =>
   expect(notice()).toBeNull();
   await pair("data", "ctl", frame);
   await pair("close");
-  await advance(500 + CONNECT_TIMEOUT_MS);
+  // Refused again: the next attempt waits a second (#184), then times out.
+  await advance(1_000 + CONNECT_TIMEOUT_MS);
   expect(notice()).toBeNull();
   await advance(500);
   await pair("data", "ctl", frame);
   await pair("close");
-  await advance(500);
+  await advance(2_000);
   // A failed write to the host bridge ends the new attempt through retryAttachment.
   const attachment = mockAttachments.at(-1);
   if (!attachment) throw new Error("Missing attachment");
@@ -422,7 +425,9 @@ test("only the current pair's exact refusal explains a running row", async () =>
   await pair("data", "pty", frame);
   expect(notice()).toBeNull();
   await pair("close");
-  await advance(500);
+  // The surface's transport does not know the run, so the new one waits out
+  // the refused run's wait.
+  await advance(4_000);
   await advance(240);
   await pair("data", "ctl", frame);
   expect(notice()).toBeOnTheScreen();
