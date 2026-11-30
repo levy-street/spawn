@@ -724,9 +724,10 @@ export class SharedDaemonConnection implements DaemonConnection {
         dc.onerror = closedByDaemon;
       } catch {
         this.post({ type: "channel-closed", channel: id, to: message.from, owner: this.leader });
-        // Ready, yet the browser would not create the channel (#184): nothing
-        // new can open on this peer, and the daemon never hears of it. The
-        // watch weighs that, after the asking tab has its answer.
+        // Ready, yet the browser would not create the channel (#184): this
+        // peer cannot open what it is asked for, and the daemon never hears
+        // of it. The watch replaces the peer, within its limits, once the
+        // asking tab has its answer.
         if (root.getState() === "ready") this.watch?.creationFailed();
       }
       return;

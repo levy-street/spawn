@@ -112,17 +112,26 @@ an answer stands the watch down: a refusal is one — the daemon closes a
 channel it refuses at once. A host briefly unreachable loses ICE consent and
 leaves readiness, which resets the watch. A real wedge is replaced about
 thirty seconds after the first unanswered open (ten to suspect, twenty for the
-two probes), or about sixty when the root has gone silent too. One proof at a
-time; rebuilds for this reason are at least thirty seconds apart, each one in a
-run doubling that to at most five minutes, and a run ends only when the
-replacement has gone five minutes without a suspicion: views reattaching and
-being answered after a rebuild say nothing about whether the fault returns.
-Each rebuild logs one line naming the host and how long each step waited, and
-nothing a terminal carries: the browser console, the phone's device log. The
-phone's terminal Diagnostics sheet shows the reason's code and message, not
-those timings. Meanwhile a terminal that has drawn nothing yet, the browser's
-Hosts row for that host and the phone's host card all say "The connection
-stopped opening new terminals and tools. SPAWN D is making a new one." A probe
+two probes), or about sixty when the root has gone silent too. In the browser,
+a channel the owner tab cannot create while its peer is ready is a reason too
+(#184): on a connected peer Chrome's `createDataChannel` throws, for the
+channels the app opens, when no stream id is free or when the labels and
+protocols of the channels it still holds, closing ones included, would pass
+1 MiB with the new one's, so the owner replaces the peer at once (within the
+backoff below), without a probe, whose shorter label could still fit; a
+creation refused because the peer is not ready says nothing, and the phone's
+host worker does not do this yet. One proof at a time; rebuilds for this
+reason are at least thirty seconds apart, each one in a run doubling that to
+at most five minutes, and a run ends only when the replacement has gone five
+minutes without a suspicion: views reattaching and being answered after a
+rebuild say nothing about whether the fault returns. Each rebuild logs one
+line naming the host and what each step found (how long it waited, or that a
+channel could not be created), and nothing a terminal carries: the browser
+console, the phone's device log. The phone's terminal Diagnostics sheet shows
+the reason's code and message, not those timings. Meanwhile a terminal that
+has drawn nothing yet, the browser's Hosts row for that host and the phone's
+host card all say "The connection stopped opening new terminals and tools.
+SPAWN D is making a new one." A probe
 is an ordinary host-control channel to a daemon that accepts it, so on a
 current daemon its hello also makes the daemon publish one content-free
 `rtc.status connected` for the device's binding through the server; nothing

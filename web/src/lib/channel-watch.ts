@@ -43,10 +43,13 @@
  * - A channel the browser cannot create on a ready peer (#184): the owner's
  *   `createDataChannel` threw, which on a connected peer means it has
  *   nothing left to give a new channel (in Chrome, a free stream id, or room
- *   in its budget for the labels of the channels it still holds). That is a
- *   suspicion at once, and a probe that cannot be created either, while the
- *   peer is still ready, is proof. A creation refused because the peer is
- *   not ready says nothing.
+ *   in its budget for the labels and protocols of the channels it still
+ *   holds, closing ones included). That is proof by itself, with no probe: a
+ *   probe's label is shorter than a terminal's, so it can still fit where a
+ *   terminal's no longer does, and its hello would stand the watch down while
+ *   every terminal kept failing. A probe of the watch's own that cannot be
+ *   created on a ready peer is proof as well. A creation refused because the
+ *   peer is not ready says nothing.
  *
  * A refusal is an answer, never a timeout: a daemon closes a channel it
  * refuses at once (a session it does not run, a full pair), so a close counts
@@ -175,9 +178,15 @@ export class ChannelOpenWatch {
     this.take(id);
   }
 
-  /** The owner could not create a channel on the peer while it was ready. */
+  /** The owner could not create a channel on the peer while it was ready:
+   *  proof by itself. A probe's shorter label can still fit a label budget a
+   *  terminal's no longer does, and its hello would stand the watch down. */
   creationFailed(): void {
-    if (!this.closed) this.suspect(0);
+    if (this.closed || !this.peer.ready()) return;
+    const at = now();
+    if (this.rebuilds > 0 && at - this.troubleAt >= this.timing.runQuietMs) this.rebuilds = 0;
+    this.troubleAt = at;
+    this.replace(this.proof, "a channel could not be created on it while it was ready");
   }
 
   /** Readiness ended, or the peer was replaced: what was pending belonged to
@@ -299,10 +308,10 @@ export class ChannelOpenWatch {
     );
   }
 
-  /** End the proof and replace the peer, no sooner than the run allows. */
-  private replace(proof: Proof, why: string): void {
+  /** End any proof and replace the peer, no sooner than the run allows. */
+  private replace(proof: Proof | null, why: string): void {
     const at = now();
-    this.endProof(proof);
+    if (proof) this.endProof(proof);
     if (at < this.notBefore || !this.peer.rebuild()) return;
     this.rebuilds += 1;
     this.troubleAt = at;

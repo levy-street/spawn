@@ -184,18 +184,23 @@ class Root {
   }
   /** Why creating a channel on this peer throws, if it does: `"ready"`,
    *  though it reads as ready, as `RTCPeerConnection.createDataChannel` does
-   *  once it has no stream id or channel left to give (#184); `"leaving"`,
-   *  because the peer stops being ready as it is asked, which
-   *  `HostControlClient.createDeviceChannel`'s own guard refuses. A fresh
-   *  peer has every id to give. */
-  cannotCreate: false | "ready" | "leaving" = false;
+   *  once it has no stream id or channel left to give (#184); `"terminals"`,
+   *  the same for a terminal's 120-byte label only, as Chrome does when the
+   *  labels of the channels it still holds leave room for a probe's 51 bytes
+   *  and no more; `"leaving"`, because the peer stops being ready as it is
+   *  asked, which `HostControlClient.createDeviceChannel`'s own guard
+   *  refuses. A fresh peer has every id to give. */
+  cannotCreate: false | "ready" | "terminals" | "leaving" = false;
   /** Every label a channel was asked for, whether or not one was created. */
   asked: string[] = [];
   createDeviceChannel(label: string) {
     this.asked.push(label);
     if (this.cannotCreate === "leaving") this.setState("open");
     if (this.state !== "ready") throw new Error("Daemon connection is not ready");
-    if (this.cannotCreate === "ready")
+    if (
+      this.cannotCreate === "ready" ||
+      (this.cannotCreate === "terminals" && !label.startsWith("spawn.host.ctl/"))
+    )
       throw new DOMException("RTCDataChannel creation failed", "OperationError");
     const dc = new Channel(label);
     dc.generation = this.generation;
@@ -847,8 +852,7 @@ test("a ready owner whose peer can no longer create channels rebuilds it once, a
   expect(view.readyState).toBe("closed");
   expect(fateOf(wanted)).toEqual(["channel-open", "channel-closed"]);
   expect(root.channels).toHaveLength(0);
-  // ... but the watch's own probe could not be created either: rebuilt at once.
-  expect(probesAsked(root)).toBe(1);
+  // ... and the owner rebuilds its peer at once.
   expect(root.rebuilds).toBe(1);
   await within(
     () => waiting.getSnapshot().state === "ready" && waiting.getSnapshot().generation !== before,
@@ -870,24 +874,24 @@ test("a ready owner whose peer can no longer create channels rebuilds it once, a
   );
 });
 
-test("a creation that fails again inside the backoff does not rebuild again; past it, it does", async () => {
+test("a terminal's channel that cannot be created while a probe's could be: rebuilt at once, and once per backoff", async () => {
   const { follower, root } = await readyPair();
+  // The daemon would answer a probe at once: only the terminals fail.
   root.daemon = speaks;
-  root.cannotCreate = "ready";
+  root.cannotCreate = "terminals";
   follower.createChannel(label("ctl"));
   await within(() => root.rebuilds === 1, 1_000);
   const rebuiltAt = performance.now();
   await within(() => follower.getSnapshot().state === "ready", 1_000);
   // The fresh peer has the same fault: every open is closed at once, as
   // before, and nothing else happens until the backoff has passed.
-  root.cannotCreate = "ready";
+  root.cannotCreate = "terminals";
   while (performance.now() - rebuiltAt < T.rebuildBackoffMs - 1_000) {
     const view = follower.createChannel(label("ctl"));
     await within(() => view.readyState === "closed", 1_000);
     await advance(500);
   }
   expect(root.rebuilds).toBe(1);
-  expect(probesAsked(root)).toBe(1);
   await advance(1_000);
   const view = follower.createChannel(label("ctl"));
   await within(() => view.readyState === "closed", 1_000);
