@@ -615,6 +615,8 @@ export function TerminalOverlay({
           awaitingApproval={awaitingApproval}
           error={connectionError}
           hasEverBeenReady={hasEverBeenReady}
+          hostId={host.id}
+          hostName={host.name}
           sharedConnectionReady={transportRef.current?.daemonState === "ready"}
           sharedConnectionUnavailable={
             transportRef.current?.daemonState !== undefined &&

@@ -1632,6 +1632,152 @@ describe("HostTransport signalling", () => {
   });
 });
 
+describe("HostTransport waiting five minutes for its next attempt", () => {
+  const PINNED = async () => ({
+    status: "trusted" as const,
+    directlyPinned: true,
+    confirmed: true,
+  });
+
+  /** A host whose quick attempts went unanswered for three minutes, now
+   *  waiting for its next slow attempt, with fake timers on. */
+  async function waiting() {
+    let foreground = true;
+    const ready = await readyTransport({
+      isForeground: () => foreground,
+      probeTrustResult: PINNED,
+    });
+    jest.useFakeTimers();
+    ready.bridge.emit({ v: 1, type: "state", state: "reconnecting" });
+    await jest.advanceTimersByTimeAsync(181_000);
+    expect(ready.transport.state).toBe("reconnecting");
+    expect(ready.transport.lastError).toEqual(CANNOT_OPEN);
+    // Its one timer: the next attempt.
+    expect(jest.getTimerCount()).toBe(1);
+    return {
+      ...ready,
+      setForeground(value: boolean) {
+        foreground = value;
+      },
+      /** Nothing happens: still waiting on its one timer. */
+      expectStillWaiting(attempts: number) {
+        expect(ready.signals()).toBe(attempts);
+        expect(ready.transport.state).toBe("reconnecting");
+        expect(jest.getTimerCount()).toBe(1);
+      },
+      /** An attempt began at once, and its connect deadline is its one timer. */
+      expectTriedNow(attempts: number) {
+        expect(ready.signals()).toBe(attempts + 1);
+        expect(ready.transport.state).not.toBe("reconnecting");
+        expect(jest.getTimerCount()).toBe(1);
+      },
+      restore() {
+        ready.transport.close();
+        jest.useRealTimers();
+      },
+    };
+  }
+
+  test("an approval reconfirmed while waiting tries at once, but not in the background or for a host listed offline", async () => {
+    const pins: HostPin[] = [];
+    const store = createHostPinStore({
+      load: async () => pins,
+      save: async (pin) => {
+        pins.splice(0, pins.length, pin);
+      },
+      deleteAccount: async () => {
+        pins.length = 0;
+      },
+    });
+    const approval = {
+      accountId: "00000000-0000-4000-8000-000000000001",
+      serverOrigin: "https://spawn.example",
+      hostPublicKey: "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+      hostId: HOST_ID,
+    };
+    await store.approveExact(approval);
+    const host = await waiting();
+    const reconfirm = async () => {
+      await store.approveExact(approval);
+      await jest.advanceTimersByTimeAsync(0);
+    };
+    try {
+      const attempts = host.signals();
+      host.setForeground(false);
+      await reconfirm();
+      host.expectStillWaiting(attempts);
+      host.setForeground(true);
+      host.transport.setListedOnline?.(false);
+      await reconfirm();
+      host.expectStillWaiting(attempts);
+      // Listed online again while in the background: still nothing.
+      host.setForeground(false);
+      host.transport.setListedOnline?.(true);
+      host.expectStillWaiting(attempts);
+      host.setForeground(true);
+      await reconfirm();
+      host.expectTriedNow(attempts);
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("a network change while waiting tries at once instead of restarting a peer that is not there", async () => {
+    const host = await waiting();
+    const restarts = () =>
+      host.bridge.sent.filter((message) => message.type === "network-changed").length;
+    try {
+      const attempts = host.signals();
+      host.setForeground(false);
+      host.transport.networkChanged?.();
+      host.expectStillWaiting(attempts);
+      host.setForeground(true);
+      host.transport.setListedOnline?.(false);
+      host.transport.networkChanged?.();
+      host.expectStillWaiting(attempts);
+      host.setForeground(false);
+      host.transport.setListedOnline?.(true);
+      host.setForeground(true);
+      host.transport.networkChanged?.();
+      host.expectTriedNow(attempts);
+      // The worker was never asked to restart a peer it does not hold.
+      expect(restarts()).toBe(0);
+      expect(host.transport.lastError).toEqual(CANNOT_OPEN);
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("a host listed online again tries at once, in the foreground, and the next wait starts from that attempt", async () => {
+    const host = await waiting();
+    try {
+      const attempts = host.signals();
+      // Listed online and still online: no change, nothing to do.
+      host.transport.setListedOnline?.(true);
+      host.expectStillWaiting(attempts);
+      host.setForeground(false);
+      host.transport.setListedOnline?.(false);
+      host.transport.setListedOnline?.(true);
+      host.expectStillWaiting(attempts);
+      host.setForeground(true);
+      host.transport.setListedOnline?.(false);
+      host.transport.setListedOnline?.(true);
+      host.expectTriedNow(attempts);
+      // Refused at once: one timer again, five minutes from now; the one it
+      // replaced does not fire as well.
+      host.signal.emit(HOST_RTC_CONFIG);
+      host.bridge.emit({ v: 1, type: "state", state: "reconnecting" });
+      host.expectStillWaiting(attempts + 1);
+      await jest.advanceTimersByTimeAsync(SLOW_RETRY_MS - 1);
+      host.expectStillWaiting(attempts + 1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(host.signals()).toBe(attempts + 2);
+    } finally {
+      host.restore();
+    }
+  });
+});
+
 describe("HostTransport rtc.status codes", () => {
   const PINNED = async () => ({
     status: "trusted" as const,
