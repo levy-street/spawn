@@ -23,6 +23,11 @@ export interface DaemonSnapshot {
   /** The owner is replacing a peer on which no new channel opened
    *  (`channel-watch.ts`); set until a fresh peer is ready. */
   rebuilding?: boolean;
+  /** Three or more replacements in a row (`CANNOT_OPEN_AFTER_REPLACEMENTS`)
+   *  and no channel the daemon speaks on first answered since the last: the
+   *  person is told (`CANNOT_OPEN_MESSAGE`), with Retry. Gone the moment one
+   *  is answered. Tabs on older page code neither send nor read it. */
+  cannotOpen?: boolean;
   /** When the server or daemon last answered the owner's offer with a
    *  refusal (`HostControlClient.getOfferFailedAt`). */
   offerFailedAt?: number;
@@ -49,12 +54,44 @@ const OWNER_SILENCE_MS = 10_000;
 // code from before a fix, or a client that lost track of its own peer. A
 // connection that has gone this long without a usable link, while it keeps
 // trying and the server keeps saying its host is online, gets a fresh attempt
-// from the tab a person is looking at (`stuck`). Each take-over in a row
-// doubles the wait, up to the cap; a connection that becomes ready ends the row.
+// from the tab a person is looking at (`stuck`).
+//
+// A take-over is one of the ways this browser replaces a host's connection
+// because it is not working; the owner's rebuild of a peer on which no
+// channel opens (`channel-watch.ts`) and a person's Retry are the others. All
+// of them count in one row kept in local storage, `<count>:<when>` under
+// `spawn.daemon.takeover:<key>`, the format tabs on older page code read and
+// write too, and each waits `stuckBound(count)` after the row's last action:
+// thirty seconds, doubling with each one in a row, up to the cap (a Retry
+// never waits). A new owner, a new connection or a new watch inherits the row
+// instead of starting again from nothing.
 export const STUCK_LEAD_MS = 30_000;
 export const STUCK_LEAD_CAP_MS = 600_000;
 // A row of take-overs this old belongs to an earlier episode: it reads as none.
 const TAKEOVER_ROW_MS = 2 * STUCK_LEAD_CAP_MS;
+// The row ends when the connection has demonstrably worked this long: ready,
+// with a channel the daemon speaks on first answered since the row's last
+// action, and no suspicion or replacement since. Becoming ready is not enough:
+// a peer can be ready while no new channel opens on it (#120, #184).
+export const ROW_ENDS_AFTER_WORKING_MS = 5 * 60_000;
+// After this many replacements in a row with nothing answered since the last,
+// the person is told, with Retry (`DaemonSnapshot.cannotOpen`). The slow
+// attempts carry on at the bound for as long as the rules above allow them.
+export const CANNOT_OPEN_AFTER_REPLACEMENTS = 3;
+// Nothing else ever ages a connection (#184), and Chrome (from M153) refuses
+// a new data channel once the labels and protocols of the channels a peer
+// still holds pass 1 MiB, about 8,700 channels at this app's label size. So
+// the owner retires its own peer, by the same road as a rebuild, once it has
+// created this many channels on it or it has been ready this long, at a quiet
+// moment: no channel on it has carried data either way for `RETIRE_QUIET_MS`.
+// With no quiet moment it retires anyway at the second pair of limits. A
+// retirement is not a failure: it is not counted in the row, and it waits
+// while the row has a replacement for failure in it.
+export const RETIRE_AFTER_CHANNELS = 4_000;
+export const RETIRE_AFTER_READY_MS = 20 * 60 * 60_000;
+export const RETIRE_QUIET_MS = 30_000;
+export const RETIRE_ANYWAY_AFTER_CHANNELS = 6_000;
+export const RETIRE_ANYWAY_AFTER_READY_MS = 24 * 60 * 60_000;
 // How recent the server's word that the host is online must be to count.
 const HOST_CONFIRMED_MS = 75_000;
 // An offer refused this recently (a device the host has not approved, say) is
@@ -159,6 +196,17 @@ export class SharedDaemonConnection implements DaemonConnection {
   // whether the peer is being replaced because none could.
   private watch: ChannelOpenWatch | null = null;
   private rebuilding = false;
+  // Owner only, what its watch saw, and when its link became ready: whether
+  // the connection has worked since the row's last action (`endRowIfWorking`).
+  private answeredAt = 0;
+  private troubleAt = 0;
+  private readySince = 0;
+  // Owner only, for the peer of `peerGeneration`: the channels created on it,
+  // when it first became ready, and when a channel on it last carried data.
+  private peerGeneration: string | null = null;
+  private channelsCreated = 0;
+  private peerReadyAt = 0;
+  private trafficAt = 0;
   private scheduler = new DaemonSendScheduler();
   private heartbeat: ReturnType<typeof setInterval>;
   private closed = false;
@@ -225,6 +273,8 @@ export class SharedDaemonConnection implements DaemonConnection {
         for (const [id, entry] of this.owned) {
           if (now - (this.leases.get(entry.tab) ?? 0) > VIEW_LEASE_MS) this.closeOwned(id);
         }
+        this.endRowIfWorking(now);
+        this.retireIfOld(now);
         if (this.stuck(now)) this.takeOver();
       }
     }, this.timing.heartbeatMs);
@@ -380,16 +430,36 @@ export class SharedDaemonConnection implements DaemonConnection {
     this.rebuilding = false;
     this.watch = new ChannelOpenWatch(
       {
-        openProbe: (label) => root.createDeviceChannel(label),
+        openProbe: (label) => {
+          const probe = root.createDeviceChannel(label);
+          this.channelsCreated += 1;
+          return probe;
+        },
         ready: () => root.getState() === "ready",
         ping: (timeoutMs) => root.ping({ timeoutMs }),
+        mayRebuild: () => this.root === root && this.replacementDue(Date.now()),
         rebuild: () => {
-          if (this.root !== root) return false;
+          const now = Date.now();
+          if (this.root !== root || !this.replacementDue(now)) return 0;
           // Set first: the peer's teardown announces synchronously.
           this.rebuilding = true;
-          if (root.rebuildPeer()) return true;
-          this.rebuilding = false;
-          return false;
+          if (!root.rebuildPeer()) {
+            this.rebuilding = false;
+            return 0;
+          }
+          const inRow = this.recordReplacement(now);
+          this.announce();
+          return inRow;
+        },
+        saw: (evidence) => {
+          if (evidence === "suspected") {
+            this.troubleAt = Date.now();
+            return;
+          }
+          const told = this.snapshot.cannotOpen === true;
+          this.answeredAt = Date.now();
+          // It works again: the person hears so now, not at the next heartbeat.
+          if (told) this.announce();
         },
       },
       root.hostId,
@@ -447,8 +517,7 @@ export class SharedDaemonConnection implements DaemonConnection {
       .request(`spawn.daemon.takeover:${this.key}`, { ifAvailable: true }, async (lock) => {
         const now = Date.now();
         if (!lock || this.closed || this.owner !== owner || !this.stuck(now)) return;
-        const count = this.readTakeovers(now).count + 1;
-        this.writeStored(`spawn.daemon.takeover:${this.key}`, `${count}:${now}`);
+        const count = this.recordReplacement(now);
         console.warn(
           `SPAWN D: host ${this.key.split(":").at(-1)} has had no usable connection for ${Math.round((now - this.usableAt) / 1000)} s; ${this.root ? "this tab starts a new one" : "this tab takes it over"} (${count} in a row).`,
         );
@@ -471,9 +540,10 @@ export class SharedDaemonConnection implements DaemonConnection {
       });
   }
 
-  /** Take-overs in the current row, and when the last one was. A row older
-   *  than `TAKEOVER_ROW_MS`, or from a clock that has since gone back, belongs
-   *  to an earlier episode and reads as none. */
+  /** Replacements in the current row (take-overs, rebuilds, Retries, by any
+   *  tab), and when the last one was. A row older than `TAKEOVER_ROW_MS`, or
+   *  from a clock that has since gone back, belongs to an earlier episode and
+   *  reads as none. */
   private readTakeovers(now: number): { count: number; at: number } {
     const [count, at] = (this.readStored(`spawn.daemon.takeover:${this.key}`) ?? "")
       .split(":")
@@ -485,6 +555,56 @@ export class SharedDaemonConnection implements DaemonConnection {
     )
       return { count: 0, at: 0 };
     return { count, at };
+  }
+
+  /** Whether the bound since the row's last action has passed. */
+  private replacementDue(now: number): boolean {
+    const { count, at } = this.readTakeovers(now);
+    return now - at >= stuckBound(count);
+  }
+
+  /** One more replacement in the row, now; how many that makes. */
+  private recordReplacement(now: number): number {
+    const count = this.readTakeovers(now).count + 1;
+    this.writeStored(`spawn.daemon.takeover:${this.key}`, `${count}:${now}`);
+    return count;
+  }
+
+  /** Owner only: replace a working peer before it is old (`RETIRE_*`). */
+  private retireIfOld(now: number): void {
+    const root = this.root;
+    if (!root || root.getState() !== "ready" || !this.peerReadyAt) return;
+    // A replacement for failure is under way, or its row has not ended: the
+    // retirement waits rather than replace the connection outside the bound.
+    if (this.rebuilding || this.takingOver || this.readTakeovers(now).count) return;
+    const created = this.channelsCreated;
+    const readyFor = now - this.peerReadyAt;
+    const quiet = now - Math.max(this.trafficAt, this.peerReadyAt) >= RETIRE_QUIET_MS;
+    const old = created >= RETIRE_AFTER_CHANNELS || readyFor >= RETIRE_AFTER_READY_MS;
+    const overdue =
+      created >= RETIRE_ANYWAY_AFTER_CHANNELS || readyFor >= RETIRE_ANYWAY_AFTER_READY_MS;
+    if (!(old && quiet) && !overdue) return;
+    const byChannels = quiet
+      ? created >= RETIRE_AFTER_CHANNELS
+      : created >= RETIRE_ANYWAY_AFTER_CHANNELS;
+    const limit = byChannels
+      ? `${created.toLocaleString("en-US")} channels created on it`
+      : `ready for ${Math.floor(readyFor / 3_600_000)} hours`;
+    if (!root.rebuildPeer()) return;
+    console.warn(
+      `SPAWN D: host ${root.hostId}: retiring its connection before it is old (${limit}` +
+        `${quiet ? ", at a quiet moment" : ", with no quiet moment"}); making a new connection.`,
+    );
+  }
+
+  /** Owner only: end the row once the connection has demonstrably worked for
+   *  `ROW_ENDS_AFTER_WORKING_MS` since its last action. */
+  private endRowIfWorking(now: number): void {
+    if (this.root?.getState() !== "ready" || !this.readySince) return;
+    const { count, at } = this.readTakeovers(now);
+    if (!count || this.answeredAt <= at) return;
+    if (now - Math.max(at, this.troubleAt, this.readySince) < ROW_ENDS_AFTER_WORKING_MS) return;
+    this.removeStored(`spawn.daemon.takeover:${this.key}`);
   }
 
   private readStored(key: string): string | null {
@@ -546,6 +666,19 @@ export class SharedDaemonConnection implements DaemonConnection {
     }
     if (this.rebuilding && (root.getState() === "ready" || root.getState() === "error"))
       this.rebuilding = false;
+    if (root.getState() !== "ready") this.readySince = 0;
+    else if (!this.readySince) this.readySince = Date.now();
+    // A new peer starts its age and its count of channels from nothing; one
+    // that ICE recovery kept (the same generation) keeps both.
+    if (root.getConnectionGeneration() !== this.peerGeneration) {
+      this.peerGeneration = root.getConnectionGeneration();
+      this.channelsCreated = 0;
+      this.peerReadyAt = 0;
+      this.trafficAt = 0;
+    }
+    if (root.getState() === "ready" && !this.peerReadyAt) this.peerReadyAt = Date.now();
+    const row = this.readTakeovers(Date.now());
+    const cannotOpen = row.count >= CANNOT_OPEN_AFTER_REPLACEMENTS && this.answeredAt <= row.at;
     const offerFailedAt = root.getOfferFailedAt();
     this.post({
       type: "snapshot",
@@ -560,6 +693,7 @@ export class SharedDaemonConnection implements DaemonConnection {
         info: root.getConnectionInfo(),
         error: root.getConnectionError(),
         ...(this.rebuilding ? { rebuilding: true } : {}),
+        ...(cannotOpen ? { cannotOpen: true } : {}),
         ...(offerFailedAt ? { offerFailedAt } : {}),
       },
     });
@@ -572,13 +706,9 @@ export class SharedDaemonConnection implements DaemonConnection {
       this.snapshot.generation !== snapshot.generation ||
       (this.snapshot.state === "ready" && snapshot.state !== "ready");
     const now = Date.now();
-    const wasReady = this.snapshot.state === "ready";
     const wasTrying = trying(this.snapshot, now);
     this.snapshot = snapshot;
     if (!wasTrying || !trying(snapshot, now)) this.usableAt = now;
-    // A link that works ends a row of take-overs, whoever made it work.
-    if (!wasReady && snapshot.state === "ready")
-      this.removeStored(`spawn.daemon.takeover:${this.key}`);
     if (changed) {
       // Readiness can be lost without replacing the physical peer. Retire
       // every child at that boundary, including the owner's unsent queues;
@@ -680,10 +810,17 @@ export class SharedDaemonConnection implements DaemonConnection {
       return;
     }
     if (message.owner !== this.leader) return;
-    if (message.type === "retry" || message.type === "retry-refused") {
+    if (message.type === "retry") {
+      // A person's Retry (or a changed host approval) replaces the connection
+      // now, ready or not, whatever the bound says, and counts in the row.
+      this.recordReplacement(Date.now());
+      root.retryConnection();
+      return;
+    }
+    if (message.type === "retry-refused") {
       // Check at the owner: a follower's error snapshot can be stale, and
       // another tab may already have started the approval retry.
-      if (message.type === "retry" || root.getState() === "error") root.retryConnection();
+      if (root.getState() === "error") root.retryConnection();
       return;
     }
     if (message.epoch !== this.epoch) return;
@@ -700,6 +837,7 @@ export class SharedDaemonConnection implements DaemonConnection {
         return;
       try {
         const dc = root.createDeviceChannel(message.label);
+        this.channelsCreated += 1;
         const entry: OwnedChannel = {
           channel: dc,
           tab: message.from,
@@ -719,6 +857,7 @@ export class SharedDaemonConnection implements DaemonConnection {
             (typeof data !== "string" && !(data instanceof ArrayBuffer))
           )
             return;
+          this.trafficAt = Date.now();
           if (!entry.heard) {
             entry.heard = true;
             this.watch?.answered(id);
@@ -784,6 +923,7 @@ export class SharedDaemonConnection implements DaemonConnection {
         return;
       }
       entry.sendSequence = message.sequence;
+      this.trafficAt = Date.now();
       try {
         this.scheduler.enqueue(entry.channel, message.data, () =>
           this.reply(entry, id, { type: "channel-ack", sequence: message.sequence }),

@@ -53,11 +53,13 @@
  *
  * A refusal is an answer, never a timeout: a daemon closes a channel it
  * refuses at once (a session it does not run, a full pair), so a close counts
- * as heard. One proof at a time. Rebuilds for this reason are at least thirty
- * seconds apart, and each one in a run doubles that, up to five minutes. A run
- * ends only when the replacement has gone five minutes — the cap, the longest
- * the watch ever waits — without a suspicion: views reattaching and being
- * answered after a rebuild say nothing about whether the fault comes back.
+ * as heard. One proof at a time. The wait between rebuilds is not the
+ * watch's own: a rebuild is one of the ways this browser replaces a host's
+ * connection because it is not working, and they all count in one row and
+ * wait on one bound, which a new owner tab or a new watch inherits
+ * (`daemon-connection.ts`). The watch asks its peer before it starts a proof
+ * and again when it would act, and tells it what it sees: an answer, or a
+ * suspicion.
  *
  * On a daemon that accepts it, each probe is a host-control channel like any
  * other: its hello makes the daemon publish one content-free `rtc.status
@@ -73,11 +75,6 @@ export interface ChannelWatchTiming {
   probeMs: number;
   /** Each of the two root pings a silent root gets before the peer is replaced anyway. */
   rootSilenceMs: number;
-  /** The least time between two rebuilds; doubles per rebuild in a run. */
-  rebuildBackoffMs: number;
-  rebuildBackoffCapMs: number;
-  /** A run of rebuilds ends after this long without a suspicion. */
-  runQuietMs: number;
 }
 
 export const CHANNEL_WATCH_TIMING: Readonly<ChannelWatchTiming> = Object.freeze({
@@ -85,9 +82,6 @@ export const CHANNEL_WATCH_TIMING: Readonly<ChannelWatchTiming> = Object.freeze(
   abandonedAfterMs: 5_000,
   probeMs: 10_000,
   rootSilenceMs: 20_000,
-  rebuildBackoffMs: 30_000,
-  rebuildBackoffCapMs: 300_000,
-  runQuietMs: 300_000,
 });
 
 /** What a terminal and the host's row show while its connection is being
@@ -95,6 +89,13 @@ export const CHANNEL_WATCH_TIMING: Readonly<ChannelWatchTiming> = Object.freeze(
  *  `CHANNELS_UNANSWERED_MESSAGE`). */
 export const REBUILDING_MESSAGE =
   "The connection stopped opening new terminals and tools. SPAWN D is making a new one.";
+
+/** What a terminal and the host's row show, with Retry, once three
+ *  replacements of the host's connection in a row have not given it a working
+ *  one (`DaemonSnapshot.cannotOpen`), in place of the text above and of
+ *  "taking longer than usual". The phone says the same, word for word. */
+export const CANNOT_OPEN_MESSAGE =
+  "SPAWN D can't open terminals on this host right now. It keeps trying.";
 
 /** What the watch needs from the peer it watches. */
 export interface WatchedPeer {
@@ -106,8 +107,16 @@ export interface WatchedPeer {
   /** One round trip on the root channel; rejects when it is not answered in
    *  time, or at once when it cannot be sent. */
   ping(timeoutMs: number): Promise<unknown>;
-  /** Retire the peer and negotiate a fresh one. False when there is no ready peer. */
-  rebuild(): boolean;
+  /** Whether a replacement may be made now. Every way this browser replaces
+   *  a host's connection for not working waits on one bound. */
+  mayRebuild(): boolean;
+  /** Retire the peer and negotiate a fresh one, if the bound allows it now.
+   *  How many replacements in a row this one makes, or 0 when none was made
+   *  (not yet, or no ready peer to replace). */
+  rebuild(): number;
+  /** What the watch saw: a channel the daemon speaks on first was answered
+   *  (a probe's included), or one raised a suspicion. */
+  saw(evidence: "answered" | "suspected"): void;
 }
 
 const DAEMON_SPEAKS_FIRST = /^spawn\.(?:ctl|host\.ctl)\//;
@@ -134,11 +143,6 @@ type Proof = {
 export class ChannelOpenWatch {
   private readonly pending = new Map<string, Pending>();
   private proof: Proof | null = null;
-  /** Rebuilds in the current run. */
-  private rebuilds = 0;
-  private notBefore = Number.NEGATIVE_INFINITY;
-  /** The last suspicion or rebuild; a run ends after `runQuietMs` without one. */
-  private troubleAt = Number.NEGATIVE_INFINITY;
   private closed = false;
 
   constructor(
@@ -162,7 +166,9 @@ export class ChannelOpenWatch {
 
   /** The daemon spoke on the channel, or closed it: either way it answered. */
   answered(id: string): void {
-    if (this.take(id) && this.proof) this.endProof(this.proof);
+    if (!this.take(id)) return;
+    this.peer.saw("answered");
+    if (this.proof) this.endProof(this.proof);
   }
 
   /** The channel's own consumer closed it. */
@@ -183,14 +189,12 @@ export class ChannelOpenWatch {
    *  terminal's no longer does, and its hello would stand the watch down. */
   creationFailed(): void {
     if (this.closed || !this.peer.ready()) return;
-    const at = now();
-    if (this.rebuilds > 0 && at - this.troubleAt >= this.timing.runQuietMs) this.rebuilds = 0;
-    this.troubleAt = at;
+    this.peer.saw("suspected");
     this.replace(this.proof, "a channel could not be created on it while it was ready");
   }
 
   /** Readiness ended, or the peer was replaced: what was pending belonged to
-   *  the old one. The run of rebuilds and its backoff carry over. */
+   *  the old one. */
   reset(): void {
     for (const entry of this.pending.values()) clearTimeout(entry.timer);
     this.pending.clear();
@@ -211,13 +215,12 @@ export class ChannelOpenWatch {
   }
 
   private suspect(waitedMs: number): void {
-    const at = now();
-    if (this.rebuilds > 0 && at - this.troubleAt >= this.timing.runQuietMs) this.rebuilds = 0;
-    this.troubleAt = at;
-    if (this.closed || this.proof || at < this.notBefore) return;
+    if (this.closed) return;
+    this.peer.saw("suspected");
+    if (this.proof || !this.peer.mayRebuild()) return;
     const proof: Proof = {
       probes: [],
-      since: at,
+      since: now(),
       waitedMs,
       timer: null,
       probesSilent: false,
@@ -246,7 +249,9 @@ export class ChannelOpenWatch {
     }
     proof.probes.push(channel);
     const answered = () => {
-      if (this.proof === proof) this.endProof(proof);
+      if (this.proof !== proof) return;
+      this.peer.saw("answered");
+      this.endProof(proof);
     };
     channel.onmessage = answered;
     channel.onclose = answered;
@@ -308,24 +313,16 @@ export class ChannelOpenWatch {
     );
   }
 
-  /** End any proof and replace the peer, no sooner than the run allows. */
+  /** End any proof and replace the peer, no sooner than the bound allows. */
   private replace(proof: Proof | null, why: string): void {
-    const at = now();
     if (proof) this.endProof(proof);
-    if (at < this.notBefore || !this.peer.rebuild()) return;
-    this.rebuilds += 1;
-    this.troubleAt = at;
-    this.notBefore =
-      at +
-      Math.min(
-        this.timing.rebuildBackoffCapMs,
-        this.timing.rebuildBackoffMs * 2 ** (this.rebuilds - 1),
-      );
+    const inRow = this.peer.rebuild();
+    if (!inRow) return;
     // The daemon side of #120 stays visible from here: nothing a terminal
     // carries, only the host and what each step found.
     console.warn(
       `SPAWN D: host ${this.host}: no new channel opens on its connection (${why}); ` +
-        `making a new connection (${this.rebuilds} in a row).`,
+        `making a new connection (${inRow} in a row).`,
     );
   }
 

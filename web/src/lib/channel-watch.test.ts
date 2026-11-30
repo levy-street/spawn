@@ -33,6 +33,11 @@ class Peer implements WatchedPeer {
   hello: (index: number) => number | null = () => null;
   rebuiltAt: number[] = [];
   onRebuild: () => void = () => {};
+  /** Whether the bound shared with every other replacement allows one now
+   *  (`daemon-connection.ts` keeps it; here a test says). */
+  allowed = true;
+  /** Every answer and suspicion the watch reported, in order. */
+  seen: Array<"answered" | "suspected"> = [];
   /** Whether the peer reads as ready, and whether a channel can be created on
    *  it: a connected peer with no stream id left to give cannot (#184). */
   isReady = true;
@@ -40,6 +45,12 @@ class Peer implements WatchedPeer {
   creations = 0;
   ready() {
     return this.isReady;
+  }
+  mayRebuild() {
+    return this.allowed;
+  }
+  saw(evidence: "answered" | "suspected") {
+    this.seen.push(evidence);
   }
   openProbe(label: string) {
     this.creations++;
@@ -61,9 +72,10 @@ class Peer implements WatchedPeer {
     });
   }
   rebuild() {
+    if (!this.allowed) return 0;
     this.rebuiltAt.push(performance.now());
     this.onRebuild();
-    return true;
+    return this.rebuiltAt.length;
   }
 }
 
@@ -103,9 +115,14 @@ test("the production timings keep the order the trigger depends on", () => {
   expect(T.unansweredMs).toBeLessThanOrEqual(10_000);
   // A silent root, the path a merely slow host could reach, asks for the most.
   expect(T.rootSilenceMs).toBeGreaterThan(T.probeMs);
-  expect(T.rebuildBackoffCapMs).toBeGreaterThanOrEqual(T.rebuildBackoffMs);
-  // A run ends no sooner than the longest the watch ever waits between rebuilds.
-  expect(T.runQuietMs).toBeGreaterThanOrEqual(T.rebuildBackoffCapMs);
+  // The wait between rebuilds is not the watch's: it is the row every
+  // replacement shares (daemon-connection.test.ts).
+  expect(Object.keys(T).sort()).toEqual([
+    "abandonedAfterMs",
+    "probeMs",
+    "rootSilenceMs",
+    "unansweredMs",
+  ]);
 });
 
 test("the notice says the same as the phone's, word for word", () => {
@@ -229,63 +246,74 @@ test("readiness ending forgets what was pending without suspecting anything", as
   expect(peer.rebuiltAt).toHaveLength(0);
 });
 
-test("a fault a new peer does not fix: rebuilds back off 30 s, 60 s, 120 s, 240 s, then 5 min, though views reattach and are answered each time", async () => {
+test("inside the shared bound the watch neither proves nor replaces; it asks again when it would", async () => {
+  // The wait between replacements is the row every replacement shares
+  // (daemon-connection.ts), not the watch's; here the peer says "not yet".
   const peer = new Peer();
+  peer.allowed = false;
   const watch = watching(peer);
-  let views = 0;
-  // As the owner does: readiness ends, then views reattach on the new peer
-  // and the daemon answers them before the fault comes back.
-  peer.onRebuild = () => {
-    queueMicrotask(() => {
-      watch.reset();
-      for (let view = 0; view < 3; view++) {
-        const id = `reattached-${++views}`;
-        watch.opened(id, ctl());
-        watch.answered(id);
-      }
-    });
-  };
-  // A terminal that keeps retrying, as one does, and is never answered.
-  let attempt = 0;
-  const retry = () => {
-    watch.opened(`stuck-${++attempt}`, ctl());
-    setTimeout(retry, SUSPECT + 500);
-  };
-  retry();
-  await advance(30 * 60_000, 250);
-  const gaps = peer.rebuiltAt.slice(1).map((at, index) => at - peer.rebuiltAt[index]);
-  expect(gaps.length).toBeGreaterThanOrEqual(6);
-  expect(gaps[0]).toBeGreaterThanOrEqual(T.rebuildBackoffMs);
-  expect(gaps[1]).toBeGreaterThanOrEqual(2 * T.rebuildBackoffMs);
-  expect(gaps[2]).toBeGreaterThanOrEqual(4 * T.rebuildBackoffMs);
-  expect(gaps[3]).toBeGreaterThanOrEqual(8 * T.rebuildBackoffMs);
-  // Capped: never more than five minutes plus one detection round apart.
-  for (const gap of gaps.slice(4)) {
-    expect(gap).toBeGreaterThanOrEqual(T.rebuildBackoffCapMs);
-    expect(gap).toBeLessThan(T.rebuildBackoffCapMs + SUSPECT + 500 + PROOF + 1_000);
-  }
-  expect(String(warn.mock.calls.at(-1)?.[0])).toContain(`(${peer.rebuiltAt.length} in a row)`);
+  watch.opened("stuck", ctl());
+  await advance(SUSPECT + PROOF + 2 * T.rootSilenceMs);
+  expect(peer.probes).toHaveLength(0);
+  expect(peer.pings).toBe(0);
+  peer.creates = false;
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toHaveLength(0);
+  expect(warn).not.toHaveBeenCalled();
+  // Both still count as trouble, for the row's five working minutes.
+  expect(peer.seen).toEqual(["suspected", "suspected"]);
+
+  // Once the bound allows it, the next suspicion is proved as before, and a
+  // creation failure replaces the peer at once.
+  peer.allowed = true;
+  peer.creates = true;
+  watch.opened("still-stuck", ctl());
+  const opened = performance.now();
+  await advance(SUSPECT + PROOF);
+  expect(peer.rebuiltAt).toEqual([opened + SUSPECT + PROOF]);
+  peer.creates = false;
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toHaveLength(2);
+  // The count in the line is the row's, whoever else replaced the connection.
+  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(2 in a row)");
 });
 
-test("a replacement that stays healthy for five minutes ends the run", async () => {
+test("a proof that finds the bound has closed meanwhile replaces nothing", async () => {
+  const peer = new Peer();
+  watching(peer).opened("stuck", ctl());
+  await advance(SUSPECT + T.probeMs);
+  expect(peer.probes).toHaveLength(2);
+  // Another replacement (a take-over by another tab, a Retry) happens while
+  // the probes wait: the bound starts again from it.
+  peer.allowed = false;
+  await advance(T.probeMs + 2 * T.rootSilenceMs);
+  expect(peer.rebuiltAt).toHaveLength(0);
+  expect(peer.probes.every((probe) => probe.closed)).toBe(true);
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test("the watch says what it saw: an answer on a watched channel or a probe, and every suspicion", async () => {
   const peer = new Peer();
   const watch = watching(peer);
-  peer.onRebuild = () => queueMicrotask(() => watch.reset());
-  // A fault that keeps coming back, until three rebuilds in a row.
-  for (let attempt = 0; peer.rebuiltAt.length < 3; attempt++) {
-    watch.opened(`stuck-${attempt}`, ctl());
-    await advance(SUSPECT + 500);
-  }
-  await advance(PROOF);
-  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(3 in a row)");
-  // Five healthy minutes, then the fault again: back to the first rung.
-  await advance(T.runQuietMs);
-  const before = performance.now();
-  watch.opened("again", ctl());
-  await advance(SUSPECT + PROOF + 100);
-  expect(peer.rebuiltAt).toHaveLength(4);
-  expect(peer.rebuiltAt[3]).toBe(before + SUSPECT + PROOF);
-  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(1 in a row)");
+  // A pty channel says nothing either way.
+  watch.opened("shell", pty());
+  watch.answered("shell");
+  expect(peer.seen).toEqual([]);
+  watch.opened("terminal", ctl());
+  watch.answered("terminal");
+  expect(peer.seen).toEqual(["answered"]);
+  // A suspicion, and a probe answered late in its window.
+  peer.hello = (index) => (index === 0 ? T.probeMs - 1_000 : null);
+  watch.opened("slow", ctl());
+  await advance(SUSPECT + T.probeMs);
+  expect(peer.seen).toEqual(["answered", "suspected", "answered"]);
+  // A view given up on late is a suspicion; one given up on early is nothing.
+  watch.opened("given-up-late", ctl());
+  await advance(T.abandonedAfterMs);
+  watch.abandoned("given-up-late");
+  watch.opened("given-up-early", ctl());
+  watch.abandoned("given-up-early");
+  expect(peer.seen).toEqual(["answered", "suspected", "answered", "suspected"]);
 });
 
 test("a channel the owner cannot create on a ready peer gets the peer rebuilt at once", async () => {
@@ -303,7 +331,7 @@ test("a channel the owner cannot create on a ready peer gets the peer rebuilt at
   expect(peer.rebuiltAt).toHaveLength(1);
 });
 
-test("a terminal's channel that cannot be created while a probe's still could be: rebuilt at once, once per backoff", async () => {
+test("a terminal's channel that cannot be created while a probe's still could be: rebuilt at once, never probed", async () => {
   // Chrome's label budget: what the peer still holds leaves room for a
   // probe's 51-byte label but not a terminal's 120. A probe would be created
   // and answered, and say nothing about the terminals that keep failing.
@@ -313,39 +341,15 @@ test("a terminal's channel that cannot be created while a probe's still could be
   const failedAt = performance.now();
   watch.creationFailed();
   expect(peer.rebuiltAt).toEqual([failedAt]);
-  await advance(T.rebuildBackoffMs - 1_000);
-  watch.creationFailed();
-  expect(peer.rebuiltAt).toHaveLength(1);
+  // Held while the shared bound says not yet; at once when it allows one.
+  peer.allowed = false;
   await advance(1_000);
   watch.creationFailed();
-  expect(peer.rebuiltAt).toEqual([failedAt, failedAt + T.rebuildBackoffMs]);
+  expect(peer.rebuiltAt).toHaveLength(1);
+  peer.allowed = true;
+  watch.creationFailed();
+  expect(peer.rebuiltAt).toEqual([failedAt, failedAt + 1_000]);
   expect(peer.probes).toHaveLength(0);
-});
-
-test("creation failures inside the backoff do not rebuild again; past it one does, and the wait doubles", async () => {
-  const peer = new Peer();
-  peer.creates = false;
-  const watch = watching(peer);
-  watch.creationFailed();
-  expect(peer.rebuiltAt).toHaveLength(1);
-  // The replacement cannot create channels either: every failure inside the
-  // backoff is held.
-  for (let elapsed = 0; elapsed < T.rebuildBackoffMs - 1_000; elapsed += 500) {
-    watch.creationFailed();
-    await advance(500);
-  }
-  expect(peer.rebuiltAt).toHaveLength(1);
-  await advance(1_000);
-  watch.creationFailed();
-  expect(peer.rebuiltAt).toHaveLength(2);
-  expect(peer.rebuiltAt[1] - peer.rebuiltAt[0]).toBeGreaterThanOrEqual(T.rebuildBackoffMs);
-  await advance(2 * T.rebuildBackoffMs - 1_000);
-  watch.creationFailed();
-  expect(peer.rebuiltAt).toHaveLength(2);
-  await advance(1_000);
-  watch.creationFailed();
-  expect(peer.rebuiltAt).toHaveLength(3);
-  expect(String(warn.mock.calls.at(-1)?.[0])).toContain("(3 in a row)");
 });
 
 test("a channel that cannot be created on a peer that is not ready is no evidence", async () => {
