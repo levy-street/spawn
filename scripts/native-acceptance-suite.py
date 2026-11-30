@@ -9,6 +9,7 @@ import math
 import os
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,8 +20,19 @@ BACKGROUND_GRACE_MS = 3000
 # A slow hosted simulator can take longer than the grace interval just to leave
 # and re-enter the app, and the suite cannot tell that from an app reporting its
 # lifecycle late. A cycle measured at or beyond the interval is not judged; the
-# short case repeats it a bounded number of times before failing.
-SHORT_BACKGROUND_ATTEMPTS = 3
+# short case repeats it until one lands inside the interval or its budget is
+# spent: at most SHORT_BACKGROUND_ATTEMPTS cycles, and no cycle starts once
+# SHORT_BACKGROUND_BUDGET_SECONDS have passed since its first cycle began.
+# On a slow hosted macOS runner a cycle that runs long costs about 40 s (three
+# took 114 s together): each of its two `simctl launch` app switches took 3 to
+# 14 s, and the app then rebuilds the parent it retired. Eight such cycles take
+# about five and a half minutes, so the clock ends the case first only when
+# cycles average more than about 50 s. The worst case, the budget plus the one
+# cycle already under way, stays well inside the native runner's 30-minute
+# command budget (.github/workflows/native-acceptance.yml), of which the other
+# cases use about four minutes.
+SHORT_BACKGROUND_ATTEMPTS = 8
+SHORT_BACKGROUND_BUDGET_SECONDS = 360
 
 
 def require(condition: Any, message: str) -> None:
@@ -28,7 +40,9 @@ def require(condition: Any, message: str) -> None:
         raise AssertionError(message)
 
 
-async def short_background(cycle: Any) -> dict[str, Any]:
+async def short_background(
+    cycle: Any, *, clock: Callable[[], float] = time.monotonic
+) -> dict[str, Any]:
     """Judge the first background cycle that is actually short.
 
     `cycle()` backgrounds and foregrounds the app once and returns only after
@@ -37,13 +51,19 @@ async def short_background(cycle: Any) -> dict[str, Any]:
     is an unmet precondition, not a verdict: the app may rightly have retired
     its parent then, and the next cycle measures from the recovered parent.
     The first cycle inside the interval must keep the parent it started with.
+    Cycles repeat until one is inside the interval, SHORT_BACKGROUND_ATTEMPTS
+    have run, or SHORT_BACKGROUND_BUDGET_SECONDS have passed; a cycle under
+    way when the budget runs out still completes and is judged.
     """
     attempts: list[dict[str, Any]] = []
+    started = clock()
 
     def measured() -> str:
         return ", ".join(f"{item['measured_background_ms']:.0f}" for item in attempts)
 
     for number in range(1, SHORT_BACKGROUND_ATTEMPTS + 1):
+        if attempts and clock() - started >= SHORT_BACKGROUND_BUDGET_SECONDS:
+            break
         try:
             result = await cycle()
         except AssertionError as error:
@@ -68,9 +88,15 @@ async def short_background(cycle: Any) -> dict[str, Any]:
                 f"(attempt {number} of {SHORT_BACKGROUND_ATTEMPTS}; measured {measured()} ms)",
             )
             return {**result, "background_attempts": attempts}
+    spent = (
+        ""
+        if len(attempts) == SHORT_BACKGROUND_ATTEMPTS
+        else f"; its {SHORT_BACKGROUND_BUDGET_SECONDS} s budget was spent after "
+        f"{clock() - started:.0f} s"
+    )
     raise AssertionError(
         "short-background test exceeded the grace interval on all "
-        f"{SHORT_BACKGROUND_ATTEMPTS} attempts (measured {measured()} ms)"
+        f"{len(attempts)} attempts (measured {measured()} ms){spent}"
     )
 
 
