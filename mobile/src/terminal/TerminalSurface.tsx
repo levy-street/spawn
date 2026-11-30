@@ -60,8 +60,11 @@ export interface TerminalSurfaceHandle {
 }
 
 export interface TerminalSurfaceProps
-  extends Omit<SessionTransportOptions, "bridge" | "theme" | "attachResultListener"> {
+  extends Omit<SessionTransportOptions, "bridge" | "theme" | "attachResultListener" | "run"> {
   style?: StyleProp<ViewStyle>;
+  /** Which run of the session this is. A new one ends a long wait the host's
+   *  word that it does not run the last one began. */
+  run?: string;
   /** Whether this surface's first ready counts as opening the session and
    *  takes its display lease. True for a terminal someone opened; false for
    *  one mounted because its window moved to another host — a reconnect,
@@ -108,6 +111,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
       initialSize,
       fontSize,
       hostId,
+      run = "",
       style,
       claimDisplay = true,
       onTransport,
@@ -133,6 +137,8 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
     const workerLoaded = useRef(false);
     const retiredForBackground = useRef(false);
     const claimsOnOpen = useRef(claimDisplay);
+    const currentRun = useRef(run);
+    currentRun.current = run;
     const selectionSequence = useRef(0);
     const selectionWaiters = useRef(new Map<string, SelectionWaiter>());
     const callbacks = useRef({
@@ -172,6 +178,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
           sessionId,
           hostIdentityPublicKey,
           attachResultListener: () => callbacks.current.onAttachResult,
+          run: () => currentRun.current,
           initialSize: { cols: initialSize.cols, rows: initialSize.rows },
           theme: initialTheme.current,
           bridge,
@@ -260,6 +267,8 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
         if (reason === "interface-change") transport.networkChanged?.();
       });
     }, [transport]);
+
+    useEffect(() => transport.runChanged?.(run), [run, transport]);
 
     const openTransport = useCallback((): void => {
       void transport.open().catch((error: unknown) => {

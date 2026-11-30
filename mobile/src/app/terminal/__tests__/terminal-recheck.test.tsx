@@ -218,14 +218,16 @@ test("typed and plain closes produce identical attempts, teardown, requests and 
   async function trace(typed: boolean) {
     const { screen, advance, notice, pair } = await openTerminal();
     const start = Date.now();
-    for (const channel of ["pty", "ctl", "pty"]) {
+    // Each failed attempt waits twice as long as the last (#184).
+    const waits = [500, 1_000, 2_000];
+    for (const [attempt, channel] of ["pty", "ctl", "pty"].entries()) {
       await pair("open", channel);
       if (typed) await pair("data", channel, frame);
       await advance(25);
       await pair("close", channel);
       expect(Boolean(notice())).toBe(typed);
       expect(Boolean(screen.queryByText(hint))).toBe(typed);
-      await advance(500);
+      await advance(waits[attempt] ?? 0);
     }
     await pair("open", "pty");
     await pair("open", "ctl");
@@ -257,7 +259,7 @@ test("typed and plain closes produce identical attempts, teardown, requests and 
     expect(notice()).toBeNull();
     expect(screen.queryByText(hint)).toBeNull();
     const attempts = mockAttachments.map((a, i) => (i === 0 ? 0 : a.at - start));
-    expect(attempts).toEqual([0, 525, 1050, 1575]);
+    expect(attempts).toEqual([0, 525, 1550, 3575]);
     const commands = mockRootCommands.flatMap((f) => {
       if (f.type === "pair-attach") return ["attach"];
       // Receive credits acknowledge incoming frames inside the local bridge.
@@ -344,10 +346,14 @@ test("refusals from the previous host stay hidden while the new host is loading"
     }),
   );
   await waitFor(() => expect(getHost).toHaveBeenCalledWith(FIXTURE_IDS.workspace));
-  // Close the pre-move pair. Both retries below start after the row has moved.
+  // Close the pre-move pair. Both retries below start after the row has moved;
+  // each waits twice as long as the last (#184).
   await pair("close");
-  for (const attempt of [2, 3]) {
-    await advance(500);
+  for (const [attempt, wait] of [
+    [2, 500],
+    [3, 1_000],
+  ] as const) {
+    await advance(wait);
     expect(mockAttachments).toHaveLength(attempt);
     expect(mockAttachments.at(-1)?.hostId).toBe(session.host_id);
     await pair("open", "ctl");
@@ -387,17 +393,18 @@ test("only the current pair's exact refusal explains a running row", async () =>
   await pair("data", "ctl", { ...frame, reason: "unknown" });
   await pair("close");
   expect(notice()).toBeNull();
-  await advance(500);
+  // Each failed attempt waits twice as long as the last, to ten seconds (#184).
+  await advance(1_000);
   await pair("data", "ctl", frame, 0);
   expect(notice()).toBeNull();
   await pair("data", "ctl", frame);
   await pair("close");
-  await advance(500 + CONNECT_TIMEOUT_MS);
+  await advance(2_000 + CONNECT_TIMEOUT_MS);
   expect(notice()).toBeNull();
-  await advance(500);
+  await advance(4_000);
   await pair("data", "ctl", frame);
   await pair("close");
-  await advance(500);
+  await advance(8_000);
   // A failed write to the host bridge ends the new attempt through retryAttachment.
   const attachment = mockAttachments.at(-1);
   if (!attachment) throw new Error("Missing attachment");
@@ -416,12 +423,13 @@ test("only the current pair's exact refusal explains a running row", async () =>
     },
   });
   expect(notice()).toBeNull();
-  await advance(500);
+  await advance(10_000);
   await pair("data", "ctl", frame);
   await row({ started_at: new Date(0).toISOString() });
   await pair("data", "pty", frame);
   expect(notice()).toBeNull();
   await pair("close");
+  // A new run starts the wait over.
   await advance(500);
   await advance(240);
   await pair("data", "ctl", frame);

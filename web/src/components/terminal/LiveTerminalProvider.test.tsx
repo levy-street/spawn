@@ -20,7 +20,7 @@ import {
 } from "react";
 import type { Session } from "@/lib/api";
 import { RemoteDaemonChannel } from "@/lib/daemon-channel";
-import type { DaemonConnection } from "@/lib/daemon-connection";
+import type { DaemonConnection, DaemonSnapshot } from "@/lib/daemon-connection";
 import type { DisplayControlState } from "@/lib/ws";
 import type { SessionConnectionInfo } from "./ConnectionChip";
 import type { TerminalHandle, TerminalProps } from "./Terminal";
@@ -523,7 +523,6 @@ test("an attach reply belongs to the exact attempt and run that received it", as
   const settle = (work: () => void) => m.act(work);
   let session = row(DREAM);
   let refused = false;
-  let sync = () => {};
   let failCreation = false;
   const pairs: RemoteDaemonChannel[] = [];
   const connection: DaemonConnection = {
@@ -534,10 +533,7 @@ test("an attach reply belongs to the exact attempt and run that received it", as
       refusal: null,
       trust: null,
     }),
-    subscribe: (listener) => {
-      sync = listener;
-      return () => {};
-    },
+    subscribe: () => () => {},
     createChannel: (label) => {
       if (failCreation) throw new Error("closed");
       const channel = new RemoteDaemonChannel(label, () => {});
@@ -570,6 +566,8 @@ test("an attach reply belongs to the exact attempt and run that received it", as
       ctl().opened();
       ctl().receive(JSON.stringify(data));
     });
+  // After a failed attempt only the retry timer starts the next one.
+  const retry = () => settle(() => jest.advanceTimersToNextTimer());
   try {
     await render();
     for (const change of [
@@ -587,7 +585,7 @@ test("an attach reply belongs to the exact attempt and run that received it", as
       expect(refused).toBe(true);
       const stale = ctl();
       failCreation = outcome === "create failed";
-      await settle(sync);
+      await retry();
       failCreation = false;
       if (outcome === "error") {
         await settle(() =>
@@ -601,7 +599,7 @@ test("an attach reply belongs to the exact attempt and run that received it", as
         await settle(() => ctl().retired());
       }
       expect(refused).toBe(false);
-      await settle(sync);
+      await retry();
       await settle(() =>
         stale.onmessage?.call(
           stale as unknown as RTCDataChannel,
@@ -624,10 +622,205 @@ test("an attach reply belongs to the exact attempt and run that received it", as
       await settle(() => old.receive(JSON.stringify(frame)));
       expect(refused).toBe(false);
       await settle(() => ctl().retired());
-      await settle(sync);
+      await retry();
     }
   } finally {
     await settle(() => root.unmount());
     jest.useRealTimers();
   }
+});
+
+describe("a terminal's retries wait their turn (#184)", () => {
+  const REFUSAL = JSON.stringify({
+    version: 1,
+    kind: "event",
+    event: "attach_refused",
+    reason: "session_not_running",
+  });
+
+  /** One terminal on a shared connection that the test publishes for, with
+   *  the clock in the test's hands. */
+  async function attach() {
+    const settle = (work: () => void) => m.act(work);
+    let snapshot: DaemonSnapshot = {
+      state: "ready",
+      generation: "peer-1",
+      capabilities: [],
+      refusal: null,
+      trust: null,
+      info: { kind: "direct", rttMs: 20, protocol: "udp" },
+    };
+    const listeners = new Set<() => void>();
+    const channels: RemoteDaemonChannel[] = [];
+    const connection: DaemonConnection = {
+      getSnapshot: () => snapshot,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      createChannel: (label) => {
+        const channel = new RemoteDaemonChannel(label, () => {});
+        channels.push(channel);
+        return channel;
+      },
+      retry: () => {},
+    };
+    let session = row(DREAM);
+    let notRunning = false;
+    function View() {
+      const socket = useSessionSocket({
+        sessionId: session.id,
+        sessionStatus: session,
+        connection,
+        onData: () => {},
+      });
+      notRunning = socket.sessionNotRunning;
+      return null;
+    }
+    const root = m.createRoot(fakeDocument.createElement("div") as unknown as HTMLElement);
+    const render = () => settle(() => root.render(m.createElement(View)));
+    await render();
+    const attempts = () => channels.filter((channel) => channel.label.startsWith("spawn.pty/"));
+    return {
+      attempts: () => attempts().length,
+      notRunning: () => notRunning,
+      /** The daemon answers the latest attempt, if it says anything, and
+       *  closes it. */
+      fail: (answer: "session_not_running" | "nothing") =>
+        settle(() => {
+          const ctl = channels.at(-1);
+          if (!ctl) throw new Error("no attempt");
+          ctl.opened();
+          if (answer === "session_not_running") ctl.receive(REFUSAL);
+          ctl.retired();
+        }),
+      publish: (next: Partial<DaemonSnapshot>) =>
+        settle(() => {
+          snapshot = { ...snapshot, ...next };
+          for (const listener of [...listeners]) listener();
+        }),
+      /** The next attempt starts exactly `ms` after now, and not before. */
+      expectWait: async (ms: number) => {
+        const before = attempts().length;
+        await settle(() => jest.advanceTimersByTime(ms - 1));
+        expect(attempts()).toHaveLength(before);
+        await settle(() => jest.advanceTimersByTime(1));
+        expect(attempts()).toHaveLength(before + 1);
+      },
+      rerender: (next: Partial<Session> = {}) => {
+        session = { ...session, ...next };
+        return render();
+      },
+      unmount: () => settle(() => root.unmount()),
+    };
+  }
+
+  async function withTerminal(work: (view: Awaited<ReturnType<typeof attach>>) => Promise<void>) {
+    jest.useFakeTimers();
+    let view: Awaited<ReturnType<typeof attach>> | null = null;
+    try {
+      view = await attach();
+      await work(view);
+    } finally {
+      await view?.unmount();
+      jest.useRealTimers();
+    }
+  }
+
+  test("a running session's attempts back off exactly as before", async () => {
+    await withTerminal(async (view) => {
+      // The first attach does not wait.
+      expect(view.attempts()).toBe(1);
+      for (const ms of [500, 1_000, 2_000, 4_000, 8_000, 10_000, 10_000, 10_000]) {
+        await view.fail("nothing");
+        expect(view.notRunning()).toBe(false);
+        await view.expectWait(ms);
+      }
+    });
+  });
+
+  test("after a failed attempt the connection's news starts nothing; the timer does", async () => {
+    await withTerminal(async (view) => {
+      for (const answer of ["nothing", "session_not_running"] as const) {
+        await view.fail(answer);
+        const attempts = view.attempts();
+        for (let tick = 0; tick < 20; tick += 1) {
+          await view.publish({ info: { kind: "direct", rttMs: 21 + tick, protocol: "udp" } });
+        }
+        expect(view.attempts()).toBe(attempts);
+        // Nor did the news start the wait over: it ends when it would have.
+        await view.expectWait(answer === "nothing" ? 500 : 1_000);
+      }
+    });
+  });
+
+  test("a session the host does not run is retried at most every five minutes", async () => {
+    await withTerminal(async (view) => {
+      const waits = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000];
+      for (const ms of [...waits, 300_000, 300_000, 300_000]) {
+        await view.fail("session_not_running");
+        // The notice is what it was.
+        expect(view.notRunning()).toBe(true);
+        await view.expectWait(ms);
+      }
+      // Any other answer is the last one: the cap is ten seconds again.
+      await view.fail("nothing");
+      expect(view.notRunning()).toBe(false);
+      await view.expectWait(10_000);
+      await view.fail("session_not_running");
+      await view.expectWait(300_000);
+    });
+  });
+
+  test("a new run of the session is tried at once, and from the shortest wait", async () => {
+    await withTerminal(async (view) => {
+      for (let refusal = 0; refusal < 9; refusal += 1) {
+        await view.fail("session_not_running");
+        await view.expectWait(Math.min(300_000, 500 * 2 ** refusal));
+      }
+      await view.fail("session_not_running");
+      const attempts = view.attempts();
+      // The same row again changes nothing.
+      await view.rerender();
+      expect(view.attempts()).toBe(attempts);
+      // Restarted from another device: the host's answer was about the old run.
+      await view.rerender({ started_at: "2026-10-04T00:00:00Z" });
+      expect(view.attempts()).toBe(attempts + 1);
+      expect(view.notRunning()).toBe(false);
+      await view.fail("session_not_running");
+      expect(view.notRunning()).toBe(true);
+      await view.expectWait(500);
+    });
+  });
+
+  test("a connection that left ready and came back, or was replaced, is tried at once", async () => {
+    await withTerminal(async (view) => {
+      for (let refusal = 0; refusal < 8; refusal += 1) {
+        await view.fail("session_not_running");
+        await view.expectWait(Math.min(300_000, 500 * 2 ** refusal));
+      }
+      await view.fail("session_not_running");
+      let attempts = view.attempts();
+      await view.publish({ state: "connecting", generation: null });
+      expect(view.attempts()).toBe(attempts);
+      // The same peer back after ICE recovered.
+      await view.publish({ state: "ready", generation: "peer-1" });
+      expect(view.attempts()).toBe(attempts + 1);
+      await view.fail("session_not_running");
+      await view.expectWait(500);
+      await view.fail("session_not_running");
+      await view.expectWait(1_000);
+
+      // Replaced while ready by a fresh peer, two seconds into a wait.
+      await view.fail("session_not_running");
+      attempts = view.attempts();
+      await view.publish({ generation: "peer-2" });
+      expect(view.attempts()).toBe(attempts + 1);
+      // Three waits outlast the one it cut short, which starts nothing.
+      for (const ms of [500, 1_000, 2_000]) {
+        await view.fail("nothing");
+        await view.expectWait(ms);
+      }
+    });
+  });
 });

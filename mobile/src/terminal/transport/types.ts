@@ -133,6 +133,9 @@ export interface SessionTransportOptions {
   hostId?: string;
   /** Defaults to {@link CONNECT_TIMEOUT_MS}; lower values support deterministic tests. */
   connectTimeoutMs?: number;
+  /** Which run of the session the view is for, read as it attaches; the host's
+   *  word that it does not run the session holds for that run only. */
+  run?: () => string;
 }
 
 export interface SessionTransport {
@@ -147,6 +150,8 @@ export interface SessionTransport {
   /** Retains the app-owned daemon connection before the terminal WebView loads. */
   prepare?(): void;
   networkChanged?(): void;
+  /** The session has a new run: a long wait for the last one ends at once. */
+  runChanged?(run: string): void;
   open(): Promise<void>;
   close(): void;
   write(bytes: Uint8Array): void;
