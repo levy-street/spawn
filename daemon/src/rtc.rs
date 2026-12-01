@@ -2157,9 +2157,14 @@ impl RtcSessions {
     /// hears of it depends on whether the acceptor sees its association
     /// close before the transport's stop wakes it; the reaper hears of every
     /// close. A device's own close ends the association too when word of it
-    /// arrives — a DTLS close_notify, an SCTP ABORT — so this is also what
-    /// retires such a peer, ahead of the reaper's grace; it is logged at
-    /// info, and the vendored SCTP's own warning beside it says which it was.
+    /// arrives — an SCTP ABORT or SHUTDOWN, a DTLS close_notify — so this is
+    /// also what retires such a peer, ahead of the reaper's grace, logged at
+    /// info and as `acceptor_ended`. Nothing here tells that close from one
+    /// of this side's: the handler is given `ErrStreamClosed` however the
+    /// association ended, the vendored SCTP keeps no cause (it warns of an
+    /// ABORT and of a read that failed, and of a SHUTDOWN not at all), and
+    /// the DTLS crate ends a read on a close_notify with the error it gives
+    /// any fatal alert, one this side raised included.
     fn install_host_acceptor_watch(&self, pc: &Arc<RTCPeerConnection>, signal_id: String) {
         let sessions = self.clone();
         let weak = Arc::downgrade(pc);

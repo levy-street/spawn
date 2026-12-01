@@ -662,7 +662,7 @@
     {
       "target": "spawnd::rtc",
       "file": "src/rtc.rs",
-      "line": 5211,
+      "line": 5216,
       "field": "error",
       "source": "tracing::warn!(%error, path = %path.display(), \"replay dump failed\")",
       "why": "Direct tokio::fs::write io::Error, not a parser or a worker spawn error; path is a separate allowed field."
@@ -741,14 +741,14 @@
     },
     {
       "file": "src/rtc.rs",
-      "line": 5210,
+      "line": 5215,
       "field": "path",
       "source": "tracing::debug!(path = %path.display(), \"replay dumped for diagnostics\")",
       "why": "Configured replay directory plus typed session/request UUIDs; never replay bytes."
     },
     {
       "file": "src/rtc.rs",
-      "line": 5211,
+      "line": 5216,
       "field": "path",
       "source": "tracing::warn!(%error, path = %path.display(), \"replay dump failed\")",
       "why": "Configured replay directory plus typed session/request UUIDs; never replay bytes."

@@ -542,8 +542,13 @@ reaper, which retires a host peer whose connection closes while it is
 still in the map, retires it — whichever hears first, with the same code
 and message — and tells the server `unavailable`, which is true of a
 connection that is gone. A device's own close ends the association too
-when word of it arrives (a DTLS close_notify, an SCTP ABORT), and that peer
-is retired the same way, ahead of the reaper's grace. A session close hands its announcements back
+when word of it arrives (a DTLS close_notify, an SCTP ABORT or SHUTDOWN),
+and that peer is retired the same way, ahead of the reaper's grace, as
+`acceptor_ended`: what the transport reports cannot tell it from an
+association this side ended (`on_error` is given `ErrStreamClosed`
+whatever the cause, the vendored SCTP keeps none, and the DTLS crate gives
+a close_notify the error of any fatal alert), so a code of its own needs a
+typed close cause from both or a word from the device before it closes. A session close hands its announcements back
 (`Announcements`, sent on drop if never sent) for the caller in `run.rs` to
 send once the exit or the replacement is on the wire: sent earlier, a device
 re-offers into a session that is not running, is refused with `failed`, and
