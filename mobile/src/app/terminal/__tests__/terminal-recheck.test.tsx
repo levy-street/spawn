@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import type { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, waitFor } from "@testing-library/react-native";
 import { AppState, StyleSheet, type ViewStyle } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -17,7 +18,7 @@ import type { NativeToWorkerMessage, WorkerBridge } from "@/terminal/transport/b
 import { CONNECT_TIMEOUT_MS, type HostTransportOptions } from "@/terminal/transport/types";
 import { sessionWorkerSource, spctFrame } from "@/terminal/worker/__tests__/worker-harness";
 import { FIXTURE_IDS, makeHost, makeSession } from "../../../../tests/factories";
-import { renderWithProviders } from "../../../../tests/render";
+import { createTestQueryClient, renderWithProviders } from "../../../../tests/render";
 
 let mockSessionId: string = FIXTURE_IDS.session;
 jest.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
@@ -147,18 +148,11 @@ const hint = "Choose Restart from the window menu to start it again.";
 const initialState = AppState.currentState;
 afterEach(() => {
   AppState.currentState = initialState;
+  jest.useRealTimers();
 });
 
-async function openTerminal() {
-  jest.useFakeTimers();
-  jest.clearAllMocks();
-  mockAttachments.length = mockRootCommands.length = 0;
-  mockSessionId = FIXTURE_IDS.session;
-  AppState.currentState = "active";
-  const session = makeSession();
-  jest.mocked(getSession).mockResolvedValue(session);
-  jest.mocked(getHost).mockImplementation(async (id) => makeHost({ id }));
-  const element = () => (
+function terminalScreen() {
+  return (
     <SafeAreaProvider
       initialMetrics={{
         frame: { x: 0, y: 0, width: 390, height: 844 },
@@ -168,7 +162,19 @@ async function openTerminal() {
       <TerminalScreen />
     </SafeAreaProvider>
   );
-  const screen = await renderWithProviders(element());
+}
+
+async function openTerminal(options: { queryClient?: QueryClient } = {}) {
+  jest.useFakeTimers();
+  jest.clearAllMocks();
+  mockAttachments.length = mockRootCommands.length = 0;
+  mockSessionId = FIXTURE_IDS.session;
+  AppState.currentState = "active";
+  const session = makeSession();
+  jest.mocked(getSession).mockResolvedValue(session);
+  jest.mocked(getHost).mockImplementation(async (id) => makeHost({ id }));
+  const element = terminalScreen;
+  const screen = await renderWithProviders(element(), options);
   await waitFor(() => expect(mockAttachments).toHaveLength(1));
   await fireEvent(screen.getByTestId("worker"), "load");
   const advance = (ms: number) => act(() => jest.advanceTimersByTimeAsync(ms));
@@ -527,6 +533,135 @@ test("a session the server no longer has takes its terminal with it; nothing att
     const attempts = mockAttachments.length;
     await advance(60 * 60_000);
     expect(mockAttachments).toHaveLength(attempts);
+    await screen.unmount();
+  } finally {
+    jest.mocked(getSession).mockResolvedValue(session);
+  }
+});
+
+/** The pair's channels closed by native since `from`: what a terminal
+ *  closing its transport sends. */
+const closesSince = (from: number) =>
+  mockRootCommands
+    .slice(from)
+    .filter((command) => command.type === "pair-command" && command.event === "close");
+
+describe("a lookup that fails on a refetch (#200)", () => {
+  // Only the server's own answer that the session does not exist says it is
+  // gone; anything else says nothing about the session.
+  test.each([
+    ["a network error", new TypeError("Network request failed")],
+    ["a 5xx", new ApiError(503, "http_503", "Service Unavailable")],
+    ["a 404 from anything but the sessions route", new ApiError(404, "http_404", "Not Found")],
+  ])("%s keeps the working terminal and its transport", async (_kind, failure) => {
+    const { screen, session, advance, pair } = await openTerminal();
+    try {
+      await becomeReady(pair);
+      const worker = screen.getByTestId("worker");
+      const attachments = mockAttachments.length;
+      const sent = mockRootCommands.length;
+      // A host data frame, or a return to the app, refetches the row.
+      jest.mocked(getSession).mockRejectedValue(failure);
+      await act(() => screen.queryClient.invalidateQueries({ queryKey: qk.session(session.id) }));
+      await advance(1);
+      expect(screen.queryClient.getQueryState(qk.session(session.id))?.error).toBe(failure);
+      expect(screen.queryByText("Terminal unavailable")).toBeNull();
+      expect(screen.getByTestId("worker")).toBe(worker);
+      expect(screen.queryByTestId(/^connection-state-/)).toBeNull();
+      expect(closesSince(sent)).toEqual([]);
+      // The next refetch that answers changes nothing either.
+      jest.mocked(getSession).mockResolvedValue(session);
+      await act(() => screen.queryClient.invalidateQueries({ queryKey: qk.session(session.id) }));
+      await advance(1);
+      expect(screen.getByTestId("worker")).toBe(worker);
+      expect(mockAttachments).toHaveLength(attachments);
+      expect(closesSince(sent)).toEqual([]);
+      await screen.unmount();
+    } finally {
+      jest.mocked(getSession).mockResolvedValue(session);
+    }
+  });
+
+  test.each([401, 403])("a %i on a refetch takes the terminal away, as before", async (status) => {
+    const { screen, session, advance } = await openTerminal();
+    try {
+      jest
+        .mocked(getSession)
+        .mockRejectedValue(new ApiError(status, `http_${status}`, "Not allowed"));
+      await act(() => screen.queryClient.invalidateQueries({ queryKey: qk.session(session.id) }));
+      await advance(1);
+      expect(screen.getByText("Terminal unavailable")).toBeOnTheScreen();
+      expect(screen.getByText("Not allowed")).toBeOnTheScreen();
+      expect(screen.queryByTestId("worker")).toBeNull();
+      await screen.unmount();
+    } finally {
+      jest.mocked(getSession).mockResolvedValue(session);
+    }
+  });
+
+  test("with the app's one retry, the server's 404 takes the terminal at its first answer; another failure keeps it through the retry", async () => {
+    const queryClient = createTestQueryClient({
+      defaultOptions: { queries: { retry: 1, gcTime: Number.POSITIVE_INFINITY } },
+    });
+    const { screen, session, advance } = await openTerminal({ queryClient });
+    // Not awaited: a refetch that retries settles only after its retry's wait.
+    const refetch = () =>
+      act(() => {
+        void queryClient.invalidateQueries({ queryKey: qk.session(session.id) });
+      });
+    try {
+      const worker = screen.getByTestId("worker");
+      const lookups = jest.mocked(getSession).mock.calls.length;
+      jest.mocked(getSession).mockRejectedValue(new TypeError("Network request failed"));
+      await refetch();
+      await advance(5_000);
+      expect(jest.mocked(getSession).mock.calls.length).toBe(lookups + 2);
+      expect(queryClient.getQueryState(qk.session(session.id))?.status).toBe("error");
+      expect(screen.getByTestId("worker")).toBe(worker);
+
+      jest
+        .mocked(getSession)
+        .mockRejectedValue(new ApiError(404, "http_404", "session not found", "session not found"));
+      await refetch();
+      await advance(1);
+      // Its retry has not run yet; the answer is already in.
+      expect(queryClient.getQueryState(qk.session(session.id))?.fetchStatus).toBe("fetching");
+      expect(screen.getByText("Terminal unavailable")).toBeOnTheScreen();
+      expect(screen.getByText("session not found")).toBeOnTheScreen();
+      expect(screen.queryByTestId("worker")).toBeNull();
+      await screen.unmount();
+    } finally {
+      jest.mocked(getSession).mockResolvedValue(session);
+      queryClient.clear();
+    }
+  });
+});
+
+test("a first lookup that fails shows 'Terminal unavailable' with Retry, as before", async () => {
+  jest.useFakeTimers();
+  jest.clearAllMocks();
+  mockAttachments.length = mockRootCommands.length = 0;
+  mockSessionId = FIXTURE_IDS.session;
+  AppState.currentState = "active";
+  const session = makeSession();
+  jest.mocked(getSession).mockRejectedValue(new TypeError("Network request failed"));
+  // Retry refetches the host query it has, still keyed to no host: the server
+  // has no host without an id.
+  jest.mocked(getHost).mockImplementation(async (id) => {
+    if (!id) throw new ApiError(404, "http_404", "Not Found");
+    return makeHost({ id });
+  });
+  try {
+    const screen = await renderWithProviders(terminalScreen());
+    await act(() => jest.advanceTimersByTimeAsync(1));
+    expect(screen.getByText("Terminal unavailable")).toBeOnTheScreen();
+    expect(screen.getByText("Network request failed")).toBeOnTheScreen();
+    expect(screen.queryByTestId("worker")).toBeNull();
+    jest.mocked(getSession).mockResolvedValue(session);
+    await fireEvent.press(screen.getByText("Retry"));
+    await act(() => jest.advanceTimersByTimeAsync(1));
+    expect(screen.getByTestId("worker")).toBeOnTheScreen();
+    expect(screen.queryByText("Terminal unavailable")).toBeNull();
     await screen.unmount();
   } finally {
     jest.mocked(getSession).mockResolvedValue(session);

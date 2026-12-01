@@ -3,6 +3,7 @@ import { useEffect } from "react";
 
 import { type AgentRestartResult, restartSessionAgent } from "@/components/launcher/agent-restart";
 import { pendingLaunches } from "@/components/launcher/pending-launch";
+import { ApiError } from "@/data/api/client";
 import { listAgents } from "@/data/api/endpoints/agents";
 import { getHost } from "@/data/api/endpoints/hosts";
 import {
@@ -22,6 +23,16 @@ import type { AgentDef } from "@/data/types/domain";
 /** Definitions change when someone edits them in Settings, not per keystroke. */
 const AGENTS_STALE_MS = 60_000;
 
+/** The sessions route's answer for a session it does not have, or that is
+ *  not this account's: `HTTPException(404, detail="session not found")` in
+ *  `server/spawn_server/routes/sessions.py`, which `api()` keeps as
+ *  `ApiError.detail`. The browser's terminal reads it the same way (#199). */
+const SESSION_NOT_FOUND = "session not found";
+
+function answeredGone(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 404 && error.detail === SESSION_NOT_FOUND;
+}
+
 export interface TerminalData {
   session: SessionOut | undefined;
   host: HostOut | undefined;
@@ -30,6 +41,10 @@ export interface TerminalData {
   agents: readonly AgentDef[];
   isLoading: boolean;
   error: Error | null;
+  /** The server's own answer that the session does not exist, read from the
+   *  lookup's first failed attempt rather than after its retry. Null for any
+   *  other failure, which says nothing about the session (#200). */
+  gone: Error | null;
   refetch: () => Promise<void>;
 }
 
@@ -88,6 +103,11 @@ export function useTerminalData(sessionId: string): TerminalData {
         : hostQuery.error instanceof Error
           ? hostQuery.error
           : null,
+    gone: answeredGone(sessionQuery.error)
+      ? sessionQuery.error
+      : answeredGone(sessionQuery.failureReason)
+        ? sessionQuery.failureReason
+        : null,
     refetch: async () => {
       const sessionResult = await sessionQuery.refetch();
       if (sessionResult.data?.host_id) await hostQuery.refetch();
