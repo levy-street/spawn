@@ -2104,40 +2104,62 @@ describe("HostTransport network change while reconnecting", () => {
     }
   });
 
-  test("a network change while a quick attempt is signalling reaches no worker, and the attempt completes", async () => {
+  test("a network change while a quick attempt is signalling ends it, and a fresh socket opens about a second later, with nothing sent to the worker", async () => {
+    // The attempt's socket may be on the network that went away, and nothing
+    // else would end the attempt before its 25-second connect limit.
     const host = await watched();
     const { transport } = host;
     try {
       await peerEnded(host);
-      const before = host.told.length;
-      // The waiting attempt starts on its own timer.
+      // The waiting attempt starts on its own timer (backoff attempt 0).
       await jest.advanceTimersByTimeAsync(1_000);
       expect(transport.state).toBe("signalling");
       const attempts = host.signals();
+      const before = host.told.length;
       transport.networkChanged?.();
       await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("reconnecting");
       expect(host.restarts()).toHaveLength(0);
-      expect(transport.state).toBe("signalling");
+      // The plain loss, never the worker's words about a peer it does not hold.
+      expect(host.told.slice(before)).toEqual([
+        {
+          code: "connection_lost",
+          message: "The host connection was lost. Retry the request when it reconnects.",
+          retryable: true,
+        },
+      ]);
+      // Backoff attempt 1: 0.7 to 1.3 seconds, then one fresh socket.
+      await jest.advanceTimersByTimeAsync(650);
       expect(host.signals()).toBe(attempts);
-      expect(host.told.slice(before)).toEqual([]);
-      host.signal.emit(HOST_RTC_CONFIG);
-      await jest.advanceTimersByTimeAsync(0);
-      await host.up();
-      expect(host.told.slice(before)).toEqual([]);
+      await jest.advanceTimersByTimeAsync(700);
+      expect(host.signals()).toBe(attempts + 1);
+      expect(transport.state).toBe("signalling");
+      // The fresh attempt ends at its own 25-second limit (25.7 to 26.3 s
+      // after the change), not the ended attempt's (24.35 to 24.65 s).
+      await jest.advanceTimersByTimeAsync(23_800);
+      expect(transport.state).toBe("signalling");
+      expect(host.signals()).toBe(attempts + 1);
+      await jest.advanceTimersByTimeAsync(1_200);
+      expect(transport.state).toBe("reconnecting");
+      expect(host.restarts()).toHaveLength(0);
     } finally {
       host.retire();
     }
   });
 
-  test("a network change while the first attempt is signalling reaches no worker, and the attempt completes", async () => {
+  test("a network change while the first attempt is signalling ends it, and a fresh socket opens half a second later, with nothing sent to the worker", async () => {
     const bridge = new WiredBridge();
     const signal = new FakeSignal();
     const worker = bundledHostWorker(bridge, signal);
+    let signals = 0;
     const transport = createHostTransport({
       hostId: HOST_ID,
       hostIdentityPublicKey: "host-key",
       bridge,
-      openSignal: () => signal,
+      openSignal: () => {
+        signals += 1;
+        return signal;
+      },
       probeTrustResult: async () => ({ status: "trusted", directlyPinned: true, confirmed: true }),
     });
     const told: TransportError[] = [];
@@ -2148,23 +2170,64 @@ describe("HostTransport network change while reconnecting", () => {
         (error: unknown) => error,
       );
       await flush();
+      jest.useFakeTimers();
+      expect(transport.state).toBe("signalling");
+      expect(signals).toBe(1);
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("reconnecting");
+      expect(bridge.sent.filter((message) => message.type === "network-changed")).toHaveLength(0);
+      expect(told.map((error) => error.code)).toEqual(["connection_lost"]);
+      // Backoff attempt 0: 0.35 to 0.65 seconds, then one fresh socket.
+      await jest.advanceTimersByTimeAsync(300);
+      expect(signals).toBe(1);
+      await jest.advanceTimersByTimeAsync(400);
+      expect(signals).toBe(2);
+      expect(transport.state).toBe("signalling");
+      signal.emit(HOST_RTC_CONFIG);
+      await jest.advanceTimersByTimeAsync(0);
+      const connect = bridge.sent.filter((message) => message.type === "connect").at(-1);
+      worker.bringUp(connect?.type === "connect" ? connect.rtcSessionId : "", { hello: true });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("ready");
+      expect(await opened).toBeNull();
+      expect(told.map((error) => error.code)).toEqual(["connection_lost"]);
+    } finally {
+      jest.useRealTimers();
+      transport.close();
+      worker.retire();
+    }
+  });
+
+  test("a network change before the connection is opened, its worker document still loading, changes nothing", async () => {
+    const bridge = Object.assign(new FakeBridge(), {
+      whenReady: () => new Promise<void>(() => {}),
+    });
+    const signal = new FakeSignal();
+    let signals = 0;
+    const transport = createHostTransport({
+      hostId: HOST_ID,
+      hostIdentityPublicKey: "host-key",
+      bridge,
+      openSignal: () => {
+        signals += 1;
+        return signal;
+      },
+    });
+    const told: TransportError[] = [];
+    transport.on("error", (error) => told.push(error));
+    try {
+      transport.prepare?.();
+      await flush();
       expect(transport.state).toBe("signalling");
       transport.networkChanged?.();
       await flush();
-      expect(bridge.sent.filter((message) => message.type === "network-changed")).toHaveLength(0);
       expect(transport.state).toBe("signalling");
+      expect(signals).toBe(1);
       expect(told).toEqual([]);
-      signal.emit(HOST_RTC_CONFIG);
-      await flush();
-      const connect = bridge.sent.filter((message) => message.type === "connect").at(-1);
-      worker.bringUp(connect?.type === "connect" ? connect.rtcSessionId : "", { hello: true });
-      await flush();
-      expect(transport.state).toBe("ready");
-      expect(await opened).toBeNull();
-      expect(told).toEqual([]);
+      expect(bridge.sent).toEqual([]);
     } finally {
       transport.close();
-      worker.retire();
     }
   });
 

@@ -386,14 +386,24 @@ class WebViewHostTransport implements StreamingHostTransport {
     if (this.parent) return;
     // Waiting for its next slow attempt the worker holds no peer to restart
     // (asked to, it would only report one closed): a new network is a reason
-    // to try now instead. An attempt still signalling, quick or slow, first
-    // or not, has no peer either: native leaves signalling when it sends the
-    // worker `connect`, before the worker makes the attempt's peer. Asked to
-    // restart one, the worker would report "RTCPeerConnection closed before
-    // the session retired." and end the attempt. It is left alone, to offer
-    // a peer on whatever network there is then, or to fail by its own connect
-    // deadline, as with no network event.
-    if (this.#tryNowIfWaiting() || this.#state === "signalling") return;
+    // to try now instead. A slow attempt still signalling has no peer either,
+    // and will offer one on whatever network there is now: it is left alone,
+    // where ending it would wait five minutes more.
+    if (this.#tryNowIfWaiting() || (this.#slow && this.#state === "signalling")) return;
+    // A quick attempt still signalling may be waiting on a socket the old
+    // network took with it, which nothing else ends before the attempt's
+    // 25-second connect limit. It is ended here, through the reconnect a
+    // failed attempt takes (the same backoff and budget), so a fresh
+    // signalling socket opens on that backoff (half a second for the first
+    // retry, doubling after each). The worker is not asked: the attempt has
+    // no peer yet (native leaves signalling when it sends
+    // `connect`), and the worker would only report one closed. A connection
+    // not yet opened (its worker's document still loading) has no attempt in
+    // flight, and is left to the check below, as before.
+    if (this.#state === "signalling" && this.#workerStarted) {
+      this.#scheduleReconnect();
+      return;
+    }
     // Waiting for its next quick attempt the worker holds no peer either. The
     // new network is a reason to make that attempt now, where a slow one may
     // be made (in the foreground, for a host listed online), and at most once

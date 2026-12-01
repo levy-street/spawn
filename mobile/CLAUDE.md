@@ -170,10 +170,13 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   do the host being listed online again, a network change and a reconfirmed
   approval. A network change while waiting for a quick reconnect likewise makes
   it now, under the same conditions and at most once every 30 seconds per
-  connection. While a connection waits to reconnect or is still signalling, the
-  worker holds no peer for that attempt and a network change never reaches it
-  (`networkChanged`); once the worker holds the attempt's peer (connecting or
-  ready), a network change is still an ICE restart. A first connection that
+  connection. A quick attempt still signalling is ended by a network change
+  and retried on the usual backoff with a fresh signalling socket, since its
+  socket may be on the network that went; a slow one is left to finish. While
+  waiting or signalling the worker holds no peer for the attempt, and the
+  change never reaches it (`networkChanged`); once the worker holds the
+  attempt's peer (connecting or ready), a network change is still an ICE
+  restart. A first connection that
   was never answered still fails after 25 seconds, a host tool's own channel
   that cannot be restored still fails, and what always failed at once still
   does: the signalling socket failing or the
