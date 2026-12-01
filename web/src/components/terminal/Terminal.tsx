@@ -38,6 +38,7 @@ import {
   LiveTerminalWriteBuffer,
   PostRenderLiveWriteBuffer,
 } from "@/components/terminal/live-write-buffer";
+import { sessionSocketEnabled } from "@/components/terminal/session-socket-enabled";
 import { socketAcceptingInput } from "@/components/terminal/terminal-input";
 import { openTerminalLink } from "@/components/terminal/terminal-link";
 import { type UploadTrack, uploadRatio } from "@/components/terminal/upload-progress";
@@ -1427,12 +1428,12 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     connection: daemonConnection,
     sessionId,
     sessionStatus: sessionIdentityQuery.data,
-    enabled:
-      socketWanted &&
-      !sessionGone &&
-      daemonConnection !== null &&
-      sessionIdentityQuery.data?.status !== "exited" &&
-      sessionIdentityQuery.data?.status !== "killed",
+    enabled: sessionSocketEnabled({
+      wanted: socketWanted,
+      sessionGone,
+      connected: daemonConnection !== null,
+      status: sessionIdentityQuery.data?.status,
+    }),
     initialSize: socketInitialSize,
     onData: (bytes, dcOffsetAfter) => {
       if (typeof dcOffsetAfter === "number") {

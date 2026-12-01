@@ -231,6 +231,7 @@ function display(owner: boolean): DisplayControlState {
 type Modules = {
   act: typeof import("react").act;
   createElement: typeof import("react").createElement;
+  StrictMode: typeof import("react").StrictMode;
   useState: typeof import("react").useState;
   createRoot: typeof import("react-dom/client").createRoot;
   QueryClient: typeof import("@tanstack/react-query").QueryClient;
@@ -257,6 +258,7 @@ beforeAll(async () => {
   m = {
     act: react.act,
     createElement: react.createElement,
+    StrictMode: react.StrictMode,
     useState: react.useState,
     createRoot: (await import("react-dom/client")).createRoot,
     QueryClient: query.QueryClient,
@@ -297,13 +299,17 @@ async function settle(work: () => void): Promise<void> {
 
 /** One pane showing the window, wired as the workspace grid wires it: the
  *  pool's live terminal, and the drain that types a queued launch. `retry` is
- *  the query client's (the app's own is 1). */
-async function renderPane(initialHost: string, retry: number | false = false) {
+ *  the query client's (the app's own is 1); `strict` renders under React's
+ *  StrictMode, as a development build of the app does. */
+async function renderPane(
+  initialHost: string,
+  { retry = false, strict = false }: { retry?: number | false; strict?: boolean } = {},
+) {
   const { createElement: h, createRoot, QueryClient, QueryClientProvider, useQuery } = m;
   const client = new QueryClient({ defaultOptions: { queries: { retry } } });
   client.setQueryData(["session", WINDOW], row(initialHost));
   const seen: { live: ReturnType<typeof m.provider.useLiveTerminal> | null } = { live: null };
-  const shown = { set: (_visible: boolean) => {} };
+  const shown = { set: (_visible: boolean) => {}, replace: () => {} };
 
   function Pane(): ReactNode {
     const live = m.provider.useLiveTerminal(WINDOW);
@@ -327,15 +333,21 @@ async function renderPane(initialHost: string, retry: number | false = false) {
    *  the pool, still connected, with no pane on screen. */
   function Screen(): ReactNode {
     const [visible, setVisible] = m.useState(true);
+    // A new pane in the old one's place, in the same render.
+    const [pane, setPane] = m.useState(0);
     shown.set = setVisible;
-    return visible ? h(Pane) : null;
+    shown.replace = () => setPane((n) => n + 1);
+    return visible ? h(Pane, { key: pane }) : null;
   }
 
   const root = createRoot(fakeDocument.createElement("div") as unknown as HTMLElement);
+  const tree = h(
+    QueryClientProvider,
+    { client },
+    h(m.provider.LiveTerminalProvider, null, h(Screen)),
+  );
   await settle(() => {
-    root.render(
-      h(QueryClientProvider, { client }, h(m.provider.LiveTerminalProvider, null, h(Screen))),
-    );
+    root.render(strict ? h(m.StrictMode, null, tree) : tree);
   });
   const current = () => {
     const mount = mounts.at(-1);
@@ -355,6 +367,9 @@ async function renderPane(initialHost: string, retry: number | false = false) {
     },
     show: async (visible: boolean) => {
       await settle(() => shown.set(visible));
+    },
+    replace: async () => {
+      await settle(() => shown.replace());
     },
     moveTo: async (hostId: string) => {
       await settle(() => {
@@ -548,7 +563,7 @@ describe("a terminal whose session the server no longer has (#189)", () => {
 
   test("closed from its pane: let go of on the first answer, not parked", async () => {
     // The app's own retry, so the release can be seen not to wait for it.
-    const pane = await renderPane(DREAM, 1);
+    const pane = await renderPane(DREAM, { retry: 1 });
     await pane.report(open(DREAM), true);
     try {
       await lookups(
@@ -637,6 +652,118 @@ describe("a terminal whose session the server no longer has (#189)", () => {
     expect(pane.current().unmounted).toBe(false);
     expect(pane.current().props.sessionGone).toBeFalsy();
     await pane.unmount();
+  });
+
+  test("only the server's own answer counts: a 404 from anything else changes nothing", async () => {
+    const pane = await renderPane(DREAM);
+    await pane.report(open(DREAM), true);
+    try {
+      for (const answer of [
+        // A route a stale page no longer matches, as the API server says it.
+        async () =>
+          new Response(JSON.stringify({ detail: "Not Found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          }),
+        // A proxy or the web server's own page.
+        async () => new Response("<html><body>404</body></html>", { status: 404 }),
+      ]) {
+        await lookups(answer, async (fetched) => {
+          await settle(() => {
+            void pane.client.invalidateQueries({ queryKey: ["session", WINDOW] });
+          });
+          await settle(() => {});
+          expect(fetched).toEqual([ROW]);
+        });
+        expect(pane.current().props.sessionGone).toBeFalsy();
+      }
+      await pane.show(false);
+      expect(mounts).toHaveLength(1);
+      expect(pane.current().unmounted).toBe(false);
+    } finally {
+      await pane.unmount();
+    }
+  });
+
+  test("deleted while this tab missed the data frame: a newer list without it is enough", async () => {
+    const pane = await renderPane(DREAM);
+    await pane.report(open(DREAM), true);
+    await pane.show(false);
+    try {
+      await lookups(
+        async () => gone(),
+        async (fetched) => {
+          // The session list a screen polls comes back without the session;
+          // nothing told this tab the row changed.
+          await settle(() => {
+            pane.client.setQueryData(["sessions"], [], { updatedAt: Date.now() + 1_000 });
+          });
+          await settle(() => {});
+          expect(fetched).toEqual([ROW]);
+          expect(mounts).toHaveLength(1);
+          expect(mounts[0].unmounted).toBe(true);
+        },
+      );
+    } finally {
+      await pane.unmount();
+    }
+  });
+
+  test("a list that merely lacks it costs one lookup, and a session that exists stays", async () => {
+    const pane = await renderPane(DREAM);
+    await pane.report(open(DREAM), true);
+    await pane.show(false);
+    try {
+      await lookups(
+        async () =>
+          new Response(JSON.stringify(row(DREAM)), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        async (fetched) => {
+          await settle(() => {
+            pane.client.setQueryData(["sessions"], [], { updatedAt: Date.now() + 1_000 });
+          });
+          await settle(() => {});
+          await settle(() => {});
+          expect(fetched).toEqual([ROW]);
+        },
+      );
+      expect(mounts).toHaveLength(1);
+      expect(pane.current().unmounted).toBe(false);
+      expect(pane.current().props.sessionGone).toBeFalsy();
+    } finally {
+      await pane.unmount();
+    }
+  });
+
+  test("let go of and shown again in one render, it is still let go of when the pane goes", async () => {
+    // StrictMode runs a new pane's effects twice, as a development build
+    // does: its claim, its release, its claim again, all in one render.
+    const pane = await renderPane(DREAM, { strict: true });
+    await pane.report(open(DREAM), true);
+    try {
+      await lookups(
+        async () => gone(),
+        async () => {
+          await settle(() => {
+            void pane.client.invalidateQueries({ queryKey: ["session", WINDOW] });
+          });
+          await settle(() => {});
+          expect(pane.current().props.sessionGone).toBe(true);
+          // Another pane takes this one's place.
+          await pane.replace();
+          await settle(() => {});
+          expect(pane.current().unmounted).toBe(false);
+          await pane.show(false);
+          await settle(() => {});
+          // Nothing is left parked: every terminal mounted for it has gone.
+          expect(mounts.filter((mount) => !mount.unmounted)).toHaveLength(0);
+        },
+      );
+    } finally {
+      await pane.unmount();
+    }
   });
 });
 

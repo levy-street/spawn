@@ -367,9 +367,10 @@ export function ConnectingOverlay({
  * "Connection paused" reads as something that will pass. When the host's
  * answer for this run is that it does not run the session, it will not pass
  * without Restart, so the strip says that instead (#190), rather than
- * covering the corner chip that said it.
+ * covering the corner chip that said it. Required, null when there is no such
+ * answer, so a caller cannot leave it out.
  */
-export function ReconnectBanner({ notRunningNotice }: { notRunningNotice?: string | null }) {
+export function ReconnectBanner({ notRunningNotice }: { notRunningNotice: string | null }) {
   return (
     <div
       role="status"

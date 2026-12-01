@@ -259,12 +259,17 @@ export function LiveTerminalProvider({ children }: { children: ReactNode }) {
  * heard of a move the row has not (its data frame lost to a dropped alert
  * socket, say), the row is refetched rather than trusted for ever. Only
  * refetched: a list response that left the server before the move can arrive
- * after it, and must never send a terminal back to the host it left.
+ * after it, and must never send a terminal back to the host it left. A newer
+ * list without the session at all is refetched for too: the session was
+ * deleted while this tab missed the data frame that said so, and only the
+ * row's own lookup can say it is gone (#189). A list that is merely behind
+ * costs one lookup that answers 200.
  *
- * `gone` is the row's lookup answering that the session does not exist —
- * the 404 a deleted session gets, read from the first failed attempt rather
- * than after the retry. A lookup that fails any other way (a network error, a
- * 5xx) says nothing about the session and is not `gone`.
+ * `gone` is the row's lookup giving the server's own answer that the session
+ * does not exist, read from the first failed attempt rather than after the
+ * retry. A lookup that fails any other way — a network error, a 5xx, a 404
+ * from anything but the sessions route — says nothing about the session and
+ * is not `gone`.
  */
 function useIncarnationHost(sessionId: string): { hostId: string | null; gone: boolean } {
   const queryClient = useQueryClient();
@@ -282,19 +287,25 @@ function useIncarnationHost(sessionId: string): { hostId: string | null; gone: b
     enabled: false,
   });
   const hostId = row.data?.host_id ?? null;
+  const listed = list.data?.some((item) => item.id === sessionId) ?? true;
   const listedHostId = list.data?.find((item) => item.id === sessionId)?.host_id ?? null;
   const listIsNewer = list.dataUpdatedAt > row.dataUpdatedAt;
   useEffect(() => {
-    if (!listIsNewer || listedHostId === null || hostId === null || listedHostId === hostId) {
-      return;
-    }
+    if (!listIsNewer || hostId === null) return;
+    if (listed && (listedHostId === null || listedHostId === hostId)) return;
     void queryClient.invalidateQueries({ queryKey: ["session", sessionId], exact: true });
-  }, [hostId, listIsNewer, listedHostId, queryClient, sessionId]);
+  }, [hostId, listIsNewer, listed, listedHostId, queryClient, sessionId]);
   return { hostId, gone: answeredGone(row.error) || answeredGone(row.failureReason) };
 }
 
+/** The sessions route's answer for a session it does not have, or that is
+ *  not this account's: `HTTPException(404, detail="session not found")` in
+ *  `server/spawn_server/routes/sessions.py`, which `api()` keeps as
+ *  `ApiError.detail`. */
+const SESSION_NOT_FOUND = "session not found";
+
 function answeredGone(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 404;
+  return error instanceof ApiError && error.status === 404 && error.detail === SESSION_NOT_FOUND;
 }
 
 function PooledTerminal({
@@ -323,9 +334,10 @@ function PooledTerminal({
   // runs, and a deleted session never comes back.
   const [gone, setGone] = useState(answeredGoneNow);
   if (answeredGoneNow && !gone) setGone(true);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: host re-runs it for each pool entry this terminal is drawn into — one let go of and claimed again in the same render is a new entry under the same key, which this component and its latch outlive
   useEffect(() => {
     if (gone) onGone(sessionId);
-  }, [gone, onGone, sessionId]);
+  }, [gone, host, onGone, sessionId]);
   // The incarnation this pool entry shows. Learning the first host is not a
   // move — the terminal mounted before the row loaded keeps going — but each
   // change from one known host to another is: a new generation, a new
