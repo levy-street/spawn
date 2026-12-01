@@ -537,12 +537,18 @@ again), and that peer is retired the same way. A peer the daemon is
 already closing has, as a rule, left the host map before its association
 stopped, and the watch does nothing for it. The exception is a protocol-1
 host peer whose handler refuses a channel: the handler closes the
-connection while the peer is still in the map, and the watch can then be
-what retires it and tells the server `unavailable`, which is true of a
-connection that is gone and which the reaper, ignoring a closed
-connection, would not say. A device's own close ends the association too
-when word of it arrives (a DTLS close_notify, an SCTP ABORT), and that peer
-is retired the same way, ahead of the reaper's grace. A session close hands its announcements back
+connection while the peer is still in the map, and the watch or the host
+reaper, which retires a host peer whose connection closes while it is
+still in the map, retires it — whichever hears first, with the same code
+and message — and tells the server `unavailable`, which is true of a
+connection that is gone. A device's own close ends the association too
+when word of it arrives (a DTLS close_notify, an SCTP ABORT or SHUTDOWN),
+and that peer is retired the same way, ahead of the reaper's grace, as
+`acceptor_ended`: what the transport reports cannot tell it from an
+association this side ended (`on_error` is given `ErrStreamClosed`
+whatever the cause, the vendored SCTP keeps none, and the DTLS crate gives
+a close_notify the error of any fatal alert), so a code of its own needs a
+typed close cause from both or a word from the device before it closes. A session close hands its announcements back
 (`Announcements`, sent on drop if never sent) for the caller in `run.rs` to
 send once the exit or the replacement is on the wire: sent earlier, a device
 re-offers into a session that is not running, is refused with `failed`, and
@@ -560,8 +566,14 @@ which refusal (`not_approved`, `capacity`, `bad_offer`, `session_ended`,
 `never_connected`, `other`) or which loss (`never_connected`,
 `disconnected`, `ice_failed`, `acceptor_ended`, `pending_full`,
 `superseded`, `session_ended`). The status and its message are what they
-were; the code only says why — so the connect timer's "never connected" is
-`disconnected` for a peer that had connected and is between paths. Two words
+were; the code only says why. The connect timer (`RTC_CONNECT_TIMEOUT`)
+retires only a peer that has never connected, as `never_connected`; a peer
+that has connected is left to the handler that follows its connection
+state, whatever that state is when the timer fires: a lost path gets the
+disconnected grace as at any other time, a failure is retired at once, an
+ICE restart that never completes fails in ICE's own time, and a host peer
+whose connection closed while it is in the host map is retired as it
+closes. Two words
 are narrower than they sound. `not_approved` is a verdict on the offering
 device and nothing else: an unsigned offer where signatures are required,
 or a signed one no pin and no chain admitted — a revoked key, a device this
