@@ -679,8 +679,11 @@ The native jobs build disposable locally signed Release apps containing a test-o
 driver around the real app transport and WebViews. A private UDP TURN path
 proves actual packet loss and outage. The canary runs baseline holdback,
 candidate soak, live update/recovery and failed-start rollback with real
-worker-owned sessions. See `docs/DEVICE_CONNECTIONS.md` and
-`docs/CONNECTION_CANARY.md` for the assertions and limitations. This gate uses
+worker-owned sessions. See `docs/DEVICE_CONNECTIONS.md`,
+`docs/NATIVE_ACCEPTANCE.md` and `docs/CONNECTION_CANARY.md` for the assertions
+and limitations. The native runner and its CI-only tools live in
+`scripts/native-acceptance/`, so changing them owes no phone update; what enters
+the test app's build (`mobile/e2e/`) is part of the `mobile/` tree. This gate uses
 isolated hosts and simulator/emulator evidence; it does not claim a physical
 radio handover test or a selective rollout to production users.
 

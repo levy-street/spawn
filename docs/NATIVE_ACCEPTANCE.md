@@ -8,6 +8,16 @@ workflow calls it with full candidate and deployed-baseline commit SHAs; manual
 `workflow_dispatch` accepts the same inputs. The native suite exercises the
 candidate. Its baseline field records acceptance cohort provenance only.
 
+What enters or builds the app lives in `mobile/e2e/`: the controller
+(`native-controller.tsx`), the RTC observation hook (`native-peer-probe.js`),
+the build copy's preparation (`prepare-native-acceptance.mjs`,
+`instrument-worker.mjs`) and `build-native-acceptance.sh`, which runs it. A
+change there changes the phone's tree. The runner that drives the installed app
+(`run-native-acceptance.py`), the Android disk and build-cleanup tools, the
+evidence sanitizer and their tests run only in CI and live in
+`scripts/native-acceptance/`, beside the fixture and suite in `scripts/`;
+changing them owes no phone update.
+
 The real SPAWN D app runs with its normal providers, authenticated account gate,
 shared daemon registry, `TerminalSurface`, `HostTransportSurface`, WebViews,
 secure storage, crypto, and native app lifecycle. A fixture controller mounts
@@ -50,7 +60,7 @@ cleanup completes; the workflow's existing cleanup deadline still applies.
 
 ## Build isolation
 
-`prepare-native-acceptance.mjs` copies `mobile/` into a **new directory outside
+`mobile/e2e/prepare-native-acceptance.mjs` copies `mobile/` into a **new directory outside
 mobile/** and runs `npm ci` there. It requires a clean tracked checkout at the
 candidate SHA and copies only tracked files; ignored local configuration and
 credentials cannot enter the bundle. It leaves the source checkout and its existing
@@ -85,12 +95,12 @@ CI. `ExitOnOutOfMemoryError` makes the Gradle JVM exit if memory is
 exhausted again. The build still runs Release lint and targets only x86_64.
 After the isolated fixture prepares its private executable copies, the
 Android job cleans its Cargo compilation outputs. After a successful APK build,
-`compact-android-build.py` stages the APK beside its build metadata and removes
+`scripts/native-acceptance/compact-android-build.py` stages the APK beside its build metadata and removes
 only that run's generated `android/` and `node_modules/` directories before SDK
 installation. It requires the disposable `RUNNER_TEMP/native-app` directory;
 required SDKs, fixture executables and evidence remain available.
 
-`android-disk-preflight.py` requires 15 GiB before either compilation and
+`scripts/native-acceptance/android-disk-preflight.py` requires 15 GiB before either compilation and
 16 GiB before emulator setup on every involved filesystem. On the disposable
 Ubuntu 24.04 runner it reclaims only the explicitly named unused preinstalled
 tools when less than 40 GiB is free. Before/after free-space measurements avoid
@@ -98,7 +108,7 @@ recursive tool-size scans; the guard refuses other hosts. Android uses the hoste
 macOS uses the installed Xcode and simulator runtimes. The workflow installs
 coturn on both platforms and Ninja for Android compilation. No persistent CI
 account, operator home or production credential is involved. See
-[`CI_RUNNERS.md`](../../docs/CI_RUNNERS.md) for the current runner map.
+[`CI_RUNNERS.md`](CI_RUNNERS.md) for the current runner map.
 
 The emulator threshold reserves room for downloads, extraction, writable AVD
 data and logs. On 2026-09-11 the official API 35 Google APIs x86_64 r9 image and
@@ -171,7 +181,7 @@ For Android use `--client-host 10.0.2.2`. Export `SPAWN_ACCEPTANCE_API_URL` and
 
 ```bash
 bash mobile/e2e/build-native-acceptance.sh ios /tmp/spawn-native-ios
-python3 mobile/e2e/run-native-acceptance.py --platform ios \
+python3 scripts/native-acceptance/run-native-acceptance.py --platform ios \
   --build /tmp/spawn-native-ios --ready-file /tmp/spawn-native-ready.json \
   --output /tmp/spawn-native-evidence
 ```

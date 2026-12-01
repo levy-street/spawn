@@ -374,6 +374,7 @@ an iOS simulator and an Android emulator for the exact candidate commit. The
 driver exists only in a disposable build copy; it uses the real authenticated
 providers, terminal and host-tool surfaces, WebViews, daemon and session workers.
 No production account, host or mobile signing identity is needed.
+`docs/NATIVE_ACCEPTANCE.md` has the build, runner and controller rules.
 
 The fixture checks two sessions and two host tools sharing one peer, surface
 detach/reopen, short and long background intervals, process restart, account

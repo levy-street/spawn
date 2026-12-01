@@ -71,21 +71,28 @@ scripts/, docs/   build helpers and app-specific notes
   the owner's request (`connect`, `hardReconnect`) is still immediate. The
   host transport's own reconnect budget (`terminal/transport/`) is separate.
 - Tests colocate in the nearest `__tests__/` directory (jest).
-- `e2e/NATIVE_ACCEPTANCE.md` describes the GitHub-hosted iOS simulator and Android
-  emulator acceptance job. Its controller and RTC observation hook enter only a
+- `docs/NATIVE_ACCEPTANCE.md` (at the repository root) describes the GitHub-hosted
+  iOS simulator and Android emulator acceptance job. Besides the local Expo Go
+  screenshot tour (`run-verify.sh`, `flows/`), `e2e/` keeps only what enters or
+  builds that job's app: the controller, the RTC observation hook,
+  `prepare-native-acceptance.mjs`, `instrument-worker.mjs` and
+  `build-native-acceptance.sh`. The controller and RTC observation hook enter only a
   disposable build copy, using the actual app providers and native WebViews.
   Opening measurements separate renderer, channel, replay paint and confirmed
   input readiness for never-viewed and reopened sessions on a ready parent.
   `e2e/instrument-worker.mjs` inserts fixture probes at real document boundaries
   and parses every script before compilation; its Node regression uses the
   generated worker, including the HTML strings inside bundled xterm code.
-  The Android job removes generated build directories after preserving the APK
-  and metadata; `e2e/test-compact-android-build.py` checks cleanup boundaries.
-  Its hosted disk preflight reclaims only named unused tools on the disposable
-  Ubuntu runner when less than 40 GiB is free and measures build/emulator headroom
-  without recursively scanning tool trees. Local machines are refused;
-  `e2e/test-android-disk-preflight.py` tests these boundaries.
-  `e2e/test-native-runner.py` checks bounded installation, diagnostics and failure
+  The runner that drives the installed app, the Android disk and build-cleanup
+  tools, the evidence sanitizer and their tests are CI-only and live in
+  `scripts/native-acceptance/`, outside this tree, so changing them publishes
+  no phone update. The Android job removes generated build directories after
+  preserving the APK and metadata; `test-compact-android-build.py` there checks
+  cleanup boundaries. Its hosted disk preflight reclaims only named unused tools
+  on the disposable Ubuntu runner when less than 40 GiB is free and measures
+  build/emulator headroom without recursively scanning tool trees. Local
+  machines are refused; `test-android-disk-preflight.py` tests these boundaries.
+  `test-native-runner.py` checks bounded installation, diagnostics and failure
   reporting. These checks run through the root test matrix.
   The restored-login regression uses the real AuthGate and verifies that the
   controller does not retire an already-restored account during process relaunch.
@@ -252,7 +259,8 @@ bash e2e/build-native-acceptance.sh ios /tmp/spawn-native-ios  # local fixture r
 
 The native command requires Xcode (or use `android` with the Android SDK), an
 authenticated loopback acceptance fixture, and the environment described in
-`e2e/NATIVE_ACCEPTANCE.md`. `.github/workflows/native-acceptance.yml` runs both
+`docs/NATIVE_ACCEPTANCE.md` at the repository root.
+`.github/workflows/native-acceptance.yml` runs both
 platforms against an exact candidate commit with real UDP relay faults. Jest,
 Metro exports, Expo Go, and generated native projects do not satisfy that gate.
 Fixture preparation copies the daemon pair and exposes build configuration;

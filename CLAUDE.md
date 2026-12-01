@@ -13,7 +13,9 @@ server/   FastAPI API + websockets + Alembic → server/CLAUDE.md
 daemon/   Rust spawnd + spawn-worker         → daemon/CLAUDE.md
 proto/    cross-runtime golden vectors shared by daemon and web crypto
 scripts/  deploy, health, smoke, and guard scripts; test-all.sh runs the lot;
-          ci/ owns hosted-runner guards and isolated fixtures; retired pool tools remain for recovery
+          ci/ owns hosted-runner guards and isolated fixtures; retired pool tools remain for recovery;
+          native-acceptance/ holds the native acceptance runner and its CI-only tools, outside
+          mobile/ so changing them owes no phone update
 infra/    docker-compose and nginx examples
 docs/     design docs; docs/RELEASE.md — the release process,
           docs/WINDOWS_VALIDATION.md — the Windows evidence gate, and
@@ -149,7 +151,7 @@ Local startup diagnostics and scoped device captures preserve setup failures.
 A short-background cycle measured at three seconds or longer is repeated,
 eight cycles at most and none started after the case's first six minutes,
 before the case fails; the suite cannot tell OS latency from app latency.
-`mobile/e2e/NATIVE_ACCEPTANCE.md` has the rules.
+`docs/NATIVE_ACCEPTANCE.md` has the rules.
 Fixture shutdown defers cancellation until worker/API cleanup and its evidence
 write finish; the workflow still enforces a bounded cleanup deadline.
 
