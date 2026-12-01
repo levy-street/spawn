@@ -33,7 +33,7 @@ pytestmark = pytest.mark.usefixtures("inprocess_pubsub")
 
 
 @pytest.mark.parametrize("unusable", [False, True])
-async def test_disabled_lifecycle(app, file_sqlite_client, tmp_path, monkeypatch, unusable, sansio_launch):
+async def test_disabled_lifecycle(app, file_sqlite_client, tmp_path, monkeypatch, unusable):
     settings = get_settings()
     configured = tmp_path / "unusable"
     configured.touch()

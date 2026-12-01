@@ -301,8 +301,8 @@ The pump skips connections whose send lock is held or has waiters. Each
 support send has a 250 ms deadline on that lock. A timeout makes the pump
 resend the current statement on a later pass. An ordinary frame can lose up
 to 250 ms of its two-second deadline waiting for a support send to release the
-lock. The installed sans-I/O backend can leave both frames buffered in the
-transport after their sends return.
+lock. Either frame can remain buffered in the transport after its send
+returns or times out.
 
 Next the pump cancels open requests for accounts whose sharing is off. It then
 checks pending requests against the enabled statement sent on this connection.
@@ -378,10 +378,10 @@ to a dispatched collection.
 `SPAWN_SUPPORT_LOG_DIR` is unset by default. Unset means 404 without reading
 the body, no support file access and no sweep task. To switch on, create an
 empty private directory on local disk outside the checkout and database backups,
-set `SPAWN_SUPPORT_LOG_DIR` to its absolute path, add `--ws websockets-sansio` to the
-server launch command, and restart. This backend writes an automatic Pong
-without competing with a paused application write for a drain waiter.
-Startup checks the launch arguments before a worker prepares the directory
+set `SPAWN_SUPPORT_LOG_DIR` to its absolute path, and restart. The launch command
+keeps uvicorn's default websocket implementation; issue #197 records why support
+logs need no other.
+At startup a worker prepares the directory
 with mode 0700 and checks locking and writing. Under the directory lock, the server marks a
 new or empty directory with the extended attribute `user.spawnd.support-log-store`,
 version `v1`. A populated unmarked directory, including a legacy store, is
