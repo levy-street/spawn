@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { act, fireEvent, waitFor } from "@testing-library/react-native";
-import { AppState } from "react-native";
+import { AppState, StyleSheet, type ViewStyle } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import TerminalScreen from "@/app/terminal/[sessionId]";
+import { ApiError } from "@/data/api/client";
 import { listAgents } from "@/data/api/endpoints/agents";
 import { getHost } from "@/data/api/endpoints/hosts";
 import {
@@ -445,4 +446,89 @@ test("only the current pair's exact refusal explains a running row", async () =>
   await screen.rerender(element());
   await waitFor(() => expect(screen.getByTestId("worker")).toBeOnTheScreen());
   expect(notice()).toBeNull();
+});
+
+/** Bring the current pair to ready, as the daemon does: both channels open,
+ *  the ready event, and the first history answered. */
+async function becomeReady(pair: Awaited<ReturnType<typeof openTerminal>>["pair"]) {
+  await pair("open", "pty");
+  await pair("open", "ctl");
+  await pair("data", "ctl", {
+    version: 1,
+    kind: "event",
+    event: "ready",
+    upload_capability: "test",
+    agent_generation: 1,
+    upload_max_bytes: 20 * 1024 * 1024,
+    upload_chunk_bytes: 48 * 1024,
+  });
+  const history = [...mockRootCommands]
+    .reverse()
+    .map(controlFrame)
+    .find((request) => request?.operation === "history");
+  if (!history) throw new Error("Missing history request");
+  await pair("data", "ctl", {
+    version: 1,
+    kind: "response",
+    operation: "history",
+    request_id: history.request_id,
+    ok: true,
+    plain: false,
+    pty_offset: 0,
+    total_bytes: 1,
+    chunks: 1,
+  });
+  await pair("data", "ctl", spctFrame(history.request_id, 0, true, Uint8Array.of(32)));
+}
+
+test("a terminal that has been ready says the host does not run its session, not 'Connection paused' (#190)", async () => {
+  const { screen, advance, notice, pair } = await openTerminal();
+  await becomeReady(pair);
+  // Ready: no connection overlay of any kind.
+  expect(screen.queryByTestId(/^connection-state-/)).toBeNull();
+  // The session's process went with its host's last run: the channels close,
+  // and the next attempt is answered with a refusal.
+  await pair("close");
+  await advance(500);
+  expect(mockAttachments).toHaveLength(2);
+  await pair("open", "ctl");
+  await pair("data", "ctl", frame);
+  await pair("close");
+  expect(notice()).toBeOnTheScreen();
+  expect(screen.getByText(hint)).toBeOnTheScreen();
+  expect(screen.queryByText("Connection paused")).toBeNull();
+  // The compact bar of a terminal that has drawn output, across its foot, not
+  // a card over it: the output above stays on screen to copy.
+  const bar = StyleSheet.flatten(
+    screen.getByTestId("connection-state-reconnecting").props["style"],
+  ) as ViewStyle;
+  expect(bar.bottom).toBe(0);
+  expect(bar.top).toBeUndefined();
+  expect(screen.getByTestId("worker")).toBeOnTheScreen();
+  await screen.unmount();
+});
+
+test("a session the server no longer has takes its terminal with it; nothing attaches again (#189)", async () => {
+  const { screen, session, advance, notice, pair } = await openTerminal();
+  try {
+    await pair("open", "ctl");
+    await pair("data", "ctl", frame);
+    await pair("close");
+    expect(notice()).toBeOnTheScreen();
+    // Closed on another device: its data frame refetches the row, and the
+    // server answers that the session does not exist.
+    jest
+      .mocked(getSession)
+      .mockRejectedValue(new ApiError(404, "http_404", "session not found", "session not found"));
+    await act(() => screen.queryClient.invalidateQueries({ queryKey: qk.session(session.id) }));
+    await advance(1);
+    expect(screen.getByText("Terminal unavailable")).toBeOnTheScreen();
+    expect(screen.queryByTestId("worker")).toBeNull();
+    const attempts = mockAttachments.length;
+    await advance(60 * 60_000);
+    expect(mockAttachments).toHaveLength(attempts);
+    await screen.unmount();
+  } finally {
+    jest.mocked(getSession).mockResolvedValue(session);
+  }
 });

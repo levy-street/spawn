@@ -244,3 +244,53 @@ test("shared host reconnect leaves copying available and keeps Retry at host lev
   expect(screen.queryByText("Retry")).toBeNull();
   expect(screen.getByTestId("connection-state-failed").props["pointerEvents"]).toBe("none");
 });
+
+describe("a terminal that has been ready, whose host does not run its session (#190)", () => {
+  const NOTICE = "This session is no longer running on the host.";
+  const HINT = "Choose Restart from the window menu to start it again.";
+
+  function overlayWith(props: {
+    notRunningNotice?: string;
+    sharedConnectionUnavailable?: boolean;
+  }) {
+    return (
+      <ThemeProvider>
+        <ConnectionStateOverlay
+          hasEverBeenReady
+          onRetry={jest.fn()}
+          sharedConnectionReady={!props.sharedConnectionUnavailable}
+          state="reconnecting"
+          {...props}
+        />
+      </ThemeProvider>
+    );
+  }
+
+  test("says so in the bar at the foot, never 'Connection paused'", async () => {
+    const view = await render(overlayWith({ notRunningNotice: NOTICE }));
+    expect(screen.getByText(NOTICE)).toBeOnTheScreen();
+    expect(screen.getByText(HINT)).toBeOnTheScreen();
+    expect(screen.queryByText("Connection paused")).toBeNull();
+    // A bar across the foot, not a card over the output: what was drawn
+    // above it stays on screen to select and copy.
+    const style = bannerStyle("connection-state-reconnecting");
+    expect(style.bottom).toBe(0);
+    expect(style.top).toBeUndefined();
+
+    // Read while the host's connection is reported down, the notice still
+    // wins, and touches pass through as they do under "Connection paused".
+    await view.rerender(
+      overlayWith({ notRunningNotice: NOTICE, sharedConnectionUnavailable: true }),
+    );
+    expect(screen.getByText(NOTICE)).toBeOnTheScreen();
+    expect(screen.queryByText("Connection paused")).toBeNull();
+    expect(screen.getByTestId("connection-state-reconnecting").props["pointerEvents"]).toBe("none");
+
+    // Without that answer, a host connection that is down is "Connection paused" as before.
+    await view.rerender(overlayWith({ sharedConnectionUnavailable: true }));
+    expect(screen.getByText("Connection paused")).toBeOnTheScreen();
+    expect(screen.getByText("Your terminal output is still available to copy.")).toBeOnTheScreen();
+    expect(screen.queryByText(NOTICE)).toBeNull();
+    expect(screen.getByTestId("connection-state-reconnecting").props["pointerEvents"]).toBe("none");
+  });
+});
