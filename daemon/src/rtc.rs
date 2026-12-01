@@ -14403,6 +14403,8 @@ mod tests {
         for _ in 0..32 {
             tokio::task::yield_now().await;
         }
+        // The peers the timer left are live, and aged from their admission.
+        assert_eq!(sessions.outcomes().await.oldest_secs, Some(31));
         let said = next_status(&mut rx);
         assert!(
             rx.try_recv().is_err(),
@@ -14630,6 +14632,16 @@ mod tests {
             assert_eq!(
                 sessions.outcomes().await.retired,
                 BTreeMap::from([("disconnected".to_owned(), 1)])
+            );
+            // Once its teardown has run, no peer is live.
+            tokio::time::advance(Duration::from_millis(101)).await;
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                sessions.outcomes().await.oldest_secs,
+                None,
+                "{scope:?}: no peer is live"
             );
         }
         sessions.reported_states.lock().unwrap().clear();
