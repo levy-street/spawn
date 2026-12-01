@@ -3476,14 +3476,15 @@ pub(super) mod tests {
     /// more refused windows than the bound, every close hanging, no slot
     /// waits on a close and the bound never fills.
     ///
-    /// Each step waits for the condition it checks, never for a fixed time:
-    /// a busy runner stretches every step, and fixed windows (seven seconds
-    /// for the closes, ten for the attach) failed on hosted runners that
-    /// passed the same test on a re-run (#127). `PATIENCE` is only how long
-    /// a condition that never comes is waited for.
+    /// Each step waits for what it checks and goes on as soon as that is so,
+    /// within the bound the test claims: a refusal reaches its close within
+    /// ten seconds, every hung close is given up by its deadline (two
+    /// seconds' slack after the last one's), and a live window then answers
+    /// within ten seconds. Hosted runners twice saw that last answer take
+    /// longer (#127); why is not known, and the failure names the
+    /// connection's state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn refusals_whose_close_hangs_never_hold_a_slot() {
-        const PATIENCE: Duration = Duration::from_secs(60);
         #[cfg(unix)]
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         #[cfg(windows)]
@@ -3519,7 +3520,7 @@ pub(super) mod tests {
                 .await
                 .unwrap();
             // A channel past a full bound is refused at once: no close.
-            let reached = tokio::time::timeout(PATIENCE, close.wait_entered())
+            let reached = tokio::time::timeout(Duration::from_secs(10), close.wait_entered())
                 .await
                 .is_ok();
             held.push(pair.pending_channels.load(Ordering::Acquire));
@@ -3529,14 +3530,16 @@ pub(super) mod tests {
                 break;
             }
         }
-        // A hung close lets its stall go when it is given up, at its deadline.
-        let given_up = tokio::time::timeout(PATIENCE, async {
-            while hung.iter().any(|close| Arc::strong_count(close) > 1) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .is_ok();
+        // A hung close lets its stall go when it is given up, at its deadline:
+        // the last one's is at most `REFUSAL_CLOSE_DEADLINE` from now.
+        let given_up =
+            tokio::time::timeout(REFUSAL_CLOSE_DEADLINE + Duration::from_secs(2), async {
+                while hung.iter().any(|close| Arc::strong_count(close) > 1) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok();
         // Every slot went back before its close; none comes back later.
         let pending = pair.pending_channels.load(Ordering::Acquire);
         let live = Uuid::new_v4();
@@ -3550,7 +3553,7 @@ pub(super) mod tests {
             .create_data_channel(&format!("spawn.ctl/{suffix}"), None)
             .await
             .unwrap();
-        let attached = control_answers(&ctl, PATIENCE).await;
+        let attached = control_answers(&ctl, Duration::from_secs(10)).await;
         let connection = pc.connection_state();
         rtc.close_all().await;
         let _ = pc.close().await;
