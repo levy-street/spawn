@@ -385,6 +385,18 @@ class WebViewHostTransport implements StreamingHostTransport {
     // and will offer one on whatever network there is now: it is left alone,
     // where a restart request would end it and wait five minutes more.
     if (this.#tryNowIfWaiting() || (this.#slow && this.#state === "signalling")) return;
+    // Waiting for its next quick attempt it holds no peer either: asked to
+    // restart one, the worker reports "RTCPeerConnection closed before the
+    // session retired.", which the host card would show until the attempt.
+    // The new network is a reason to make that attempt now, in the
+    // foreground; in the background the wait stands.
+    if (this.#state === "reconnecting" && this.#reconnectTimer !== null) {
+      if (this.#isForeground()) {
+        this.#clearReconnectTimer();
+        this.#reconnect();
+      }
+      return;
+    }
     if (!this.#workerStarted || this.#state === "closed" || this.#state === "failed") return;
     this.#refreshConfigBefore(() => {
       if (!this.#workerStarted || this.#state === "closed" || this.#state === "failed") return;
@@ -1782,8 +1794,12 @@ class WebViewHostTransport implements StreamingHostTransport {
   /** Slow attempts happen only while someone could be waiting for them: the
    *  app is in the foreground and the server lists the host as online. */
   #mayTrySlowly(): boolean {
+    return this.#isForeground() && this.#listedOnline;
+  }
+
+  #isForeground(): boolean {
     const foreground = this.options.isForeground ?? (() => AppState.currentState !== "background");
-    return foreground() && this.#listedOnline;
+    return foreground();
   }
 
   /**

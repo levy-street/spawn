@@ -168,7 +168,10 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   Retry (the host card's, or an empty terminal's) tries at once; so, in place
   of the waiting attempt and only in the foreground for a host listed online,
   do the host being listed online again, a network change and a reconfirmed
-  approval. A first connection that was never answered still fails after 25
+  approval. A network change while waiting for a quick reconnect likewise makes
+  it now, in the foreground only; the worker holds no peer then and is never
+  asked to restart one (`networkChanged`). On a connected peer a network change
+  is still an ICE restart. A first connection that was never answered still fails after 25
   seconds, a host tool's own channel that cannot be restored still fails, and
   what always failed at once still does: the signalling socket failing or the
   server signing this device out, a configuration, answer or hello that fails

@@ -605,7 +605,7 @@ function bundledHostWorker(bridge: WiredBridge, signal: FakeSignal) {
  * with fake timers on and every peer under its own session id. `retire` puts
  * back everything it replaced.
  */
-async function replacingHost() {
+async function replacingHost(options: { isForeground?: () => boolean } = {}) {
   const ids = jest.mocked(randomBytes);
   let drawn = 0;
   ids.mockImplementation((length: number) => {
@@ -616,12 +616,17 @@ async function replacingHost() {
   const bridge = new WiredBridge();
   const signal = new FakeSignal();
   const worker = bundledHostWorker(bridge, signal);
+  let signals = 0;
   const transport = createHostTransport({
     hostId: HOST_ID,
     hostIdentityPublicKey: "host-key",
     bridge,
-    openSignal: () => signal,
+    openSignal: () => {
+      signals += 1;
+      return signal;
+    },
     probeTrustResult: async () => ({ status: "trusted", directlyPinned: true, confirmed: true }),
+    ...(options.isForeground === undefined ? {} : { isForeground: options.isForeground }),
   });
   const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
   const connects = () =>
@@ -647,6 +652,8 @@ async function replacingHost() {
     worker,
     transport,
     connects,
+    /** Signalling sockets opened: one per connection attempt. */
+    signals: () => signals,
     /** Each rebuild the worker asked native for: when, and the row's count. */
     asked,
     retire,
@@ -1985,6 +1992,88 @@ describe("HostTransport waiting five minutes for its next attempt", () => {
       expect(host.signals()).toBe(attempts + 2);
     } finally {
       host.restore();
+    }
+  });
+});
+
+describe("HostTransport network change while reconnecting", () => {
+  /** The host ends the newest peer: the bundled worker drops it, and native
+   *  waits for its next quick attempt. */
+  async function peerEnded(host: Awaited<ReturnType<typeof replacingHost>>) {
+    host.signal.emit({
+      type: "rtc.status",
+      session_id: host.connects().at(-1)?.rtcSessionId,
+      scope_type: "host",
+      scope_id: HOST_ID,
+      protocol: "spawn.host.ctl",
+      protocol_version: 2,
+      status: "unavailable",
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(host.transport.state).toBe("reconnecting");
+  }
+
+  test("a network change while waiting for a quick attempt tries at once, in the foreground, and never reaches the worker", async () => {
+    // The bundled worker, so that what it would do with a network change is its own.
+    let foreground = true;
+    const host = await replacingHost({ isForeground: () => foreground });
+    const { bridge, signal, transport } = host;
+    const told: TransportError[] = [];
+    transport.on("error", (error) => told.push(error));
+    const restarts = () => bridge.sent.filter((message) => message.type === "network-changed");
+    try {
+      await peerEnded(host);
+      const attempts = host.signals();
+      const before = told.length;
+      // In the background the wait stands, and the worker is not asked.
+      foreground = false;
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(restarts()).toHaveLength(0);
+      expect(transport.state).toBe("reconnecting");
+      expect(host.signals()).toBe(attempts);
+      // In the foreground the next attempt is made now, in place of the wait.
+      foreground = true;
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(restarts()).toHaveLength(0);
+      expect(host.signals()).toBe(attempts + 1);
+      expect(transport.state).toBe("signalling");
+      // Nothing is said: no internal text about a peer the worker never held.
+      expect(told.slice(before)).toEqual([]);
+      expect(transport.lastError?.message).not.toMatch(/RTCPeerConnection/);
+      // The attempt goes on as any other, on one timer: its connect deadline.
+      signal.emit(HOST_RTC_CONFIG);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("connecting");
+      await host.up();
+      expect(told.slice(before)).toEqual([]);
+    } finally {
+      host.retire();
+    }
+  });
+
+  test("a network change on a connected peer still asks the worker for an ICE restart", async () => {
+    const host = await replacingHost();
+    const { bridge, transport } = host;
+    const told: TransportError[] = [];
+    transport.on("error", (error) => told.push(error));
+    try {
+      const attempts = host.signals();
+      let signs = 0;
+      bridge.onMessage((message) => {
+        if (message.type === "sign-request") signs += 1;
+      });
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(bridge.sent.filter((message) => message.type === "network-changed")).toHaveLength(1);
+      // The worker offers again on the peer it holds: a restart, not a new attempt.
+      expect(signs).toBe(1);
+      expect(host.signals()).toBe(attempts);
+      expect(transport.state).toBe("ready");
+      expect(told).toEqual([]);
+    } finally {
+      host.retire();
     }
   });
 });
