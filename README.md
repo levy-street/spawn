@@ -179,7 +179,7 @@ Then run each process in its own terminal:
 cd server
 uv sync
 uv run alembic upgrade head
-uv run uvicorn spawn_server.main:app --reload --port 8000 --ws websockets-sansio
+uv run uvicorn spawn_server.main:app --reload --port 8000
 ```
 
 ```bash

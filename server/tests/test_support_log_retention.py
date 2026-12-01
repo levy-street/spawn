@@ -398,7 +398,7 @@ async def test_stalled_cleanup_leaves_later_deletions_to_the_orphan_sweep(client
 
 
 @pytest_asyncio.fixture
-async def lifespan_db(tmp_path, monkeypatch, sansio_launch):
+async def lifespan_db(tmp_path, monkeypatch):
     monkeypatch.setattr(get_settings(), "database_url", f"sqlite+aiosqlite:///{tmp_path / 'app.db'}")
     engine = init_engine()
     try:
@@ -426,7 +426,6 @@ async def assert_unknown_paths(app):
 
 async def test_disabled_routes_match_unknown_paths(lifespan_db, no_sweeps, monkeypatch, caplog):
     monkeypatch.setattr(get_settings(), "support_log_dir", None)
-    monkeypatch.setattr(support_log_files, "_uses_sansio", Mock(side_effect=AssertionError))
     monkeypatch.setattr(support_log_files, "_store", lambda _: pytest.fail("unexpected store"))
     caplog.set_level(logging.INFO, logger="spawn.support_log")
     app = main.create_app()
@@ -558,40 +557,16 @@ async def test_bad_configuration_logs_once_and_stays_off(
     assert not list(tmp_path.glob(".support-*"))
 
 
-@pytest.mark.parametrize("argv", [
-    [], ["--ws", "websockets"], ["--ws=auto"], ["--ws=websockets-sansio", "--ws", "auto"],
-    ["--root-path", "--ws=websockets-sansio"], ["--", "--ws=websockets-sansio"],
-])
-async def test_backend_refusal_disables_the_whole_feature(
-    lifespan_db, no_sweeps, tmp_path, monkeypatch, caplog, argv
-):
+@pytest.mark.parametrize("first_usable", [True, False])
+async def test_each_lifespan_checks_storage(lifespan_db, tmp_path, monkeypatch, first_usable):
     directory = tmp_path / "storage"
     monkeypatch.setattr(get_settings(), "support_log_dir", str(directory))
-    # Leave the marked directory from a previous, successful launch in place.
-    store = await support_log_files.prepare_store()
-    store.close()
-    monkeypatch.setenv("UVICORN_WS", "websockets-sansio")
-    monkeypatch.setattr(sys, "argv", [sys.argv[0], *argv])
-    monkeypatch.setattr(support_log_files, "_store", Mock(side_effect=AssertionError))
-    caplog.clear()
-    caplog.set_level(logging.INFO, logger="spawn.support_log")
-    app = main.create_app()
-    async with app.router.lifespan_context(app):
-        assert get_store(app) is None and not hasattr(app.state, "support_log_pump")
-        await assert_unknown_paths(app)
-        assert await support_log_cli.run(["accounts"]) == 8
-    assert [(r.levelno, r.message) for r in caplog.records if r.name == "spawn.support_log"] == [
-        (logging.ERROR, "SPAWN D support logs require --ws websockets-sansio")
-    ]
-
-
-@pytest.mark.parametrize(("first_usable", "argv"), [
-    (True, ["--ws", "websockets-sansio"]), (False, ["--ws=websockets-sansio"]),
-])
-async def test_each_lifespan_checks_storage(lifespan_db, tmp_path, monkeypatch, first_usable, argv):
-    directory = tmp_path / "storage"
-    monkeypatch.setattr(get_settings(), "support_log_dir", str(directory))
-    monkeypatch.setattr(sys, "argv", [sys.argv[0], *argv])
+    # Launched as production is: uvicorn's default websocket implementation, no --ws option.
+    monkeypatch.delenv("UVICORN_WS", raising=False)
+    monkeypatch.setattr(sys, "argv", [
+        "uvicorn", "spawn_server.main:app", "--workers", "1",
+        "--ws-ping-interval", "20", "--ws-ping-timeout", "20",
+    ])
     app = main.create_app()
     for usable in (first_usable, not first_usable):
         if usable:
@@ -609,6 +584,9 @@ async def test_each_lifespan_checks_storage(lifespan_db, tmp_path, monkeypatch, 
                 await assert_unknown_paths(app)
         assert get_store(app) is None
         if usable:
+            # A prepared directory with no server running: the operator command
+            # says so rather than queueing a request nothing will dispatch.
+            assert await support_log_cli.run(["accounts"]) == 8
             (directory / support_log_files.READY_PIPE).unlink()
             directory.rmdir()
         else:

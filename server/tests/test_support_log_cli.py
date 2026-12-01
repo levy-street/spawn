@@ -23,7 +23,7 @@ from tests.test_support_log_uploads import BODY
 
 
 @pytest.fixture
-async def configured(tmp_path, monkeypatch, sansio_launch):
+async def configured(tmp_path, monkeypatch):
     monkeypatch.setattr(get_settings(), "support_log_dir", str(tmp_path / "bundles"))
     store = await prepare_store()
     try:
@@ -316,7 +316,7 @@ async def test_show_escapes_controls_and_raw_requires_redirection(
 
 
 async def test_unrelated_directory_is_untouched_by_commands_startup_and_sweep(
-    app, monkeypatch, tmp_path, capsys, sansio_launch
+    app, monkeypatch, tmp_path, capsys
 ):
     import os
 

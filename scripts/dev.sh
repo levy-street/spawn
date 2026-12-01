@@ -396,8 +396,7 @@ trap 'exit 143' TERM
 
 printf '== starting API at %s ==\n' "$api_url"
 launch_group "$repo_root/server" \
-  uv run uvicorn spawn_server.main:app --reload --host "$api_host" --port "$api_port" \
-  --ws websockets-sansio
+  uv run uvicorn spawn_server.main:app --reload --host "$api_host" --port "$api_port"
 child_pids+=("$launched_pid")
 child_labels+=("API")
 

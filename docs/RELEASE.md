@@ -1745,10 +1745,10 @@ default-false `hosts.support_log_capable` column. Old server code tolerates all
 three additions. Leave `SPAWN_SUPPORT_LOG_DIR` unset to keep support logs off.
 To switch them on, create an empty private directory (mode 0700) on local
 disk outside the checkout and database backups. Set `SPAWN_SUPPORT_LOG_DIR` to
-its absolute path, add `--ws websockets-sansio` to the server launch command,
-and restart the server. This backend can answer a daemon Ping while an
-application write is paused without closing the connection.
-Startup checks the launch flag before a worker checks the directory's locking
+its absolute path and restart the server. The launch command stays as it is,
+on uvicorn's default websocket implementation; issue #197 records why support
+logs need no other.
+At startup a worker checks the directory's locking
 and writing. A failure logs one error and keeps storage
 off for that lifespan. The apps still need to sign the owner's statement before
 collection is possible. Read the support log section of `docs/TRUST.md` before
