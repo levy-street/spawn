@@ -201,7 +201,8 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   (#201): until the worker has started, no signalling frame (the server's
   25-second keepalive among them) is sent to it. A root whose document has
   not loaded a minute after it was prepared fails with "Terminal worker
-  document is not ready."
+  document is not ready."; a minute the runtime held while the app was
+  suspended starts again on return instead.
   Native acceptance selects an iPhone runtime matching the active Xcode simulator
   SDK; an explicit `--device UUID` opts into another installed runtime.
   Identity retirement repeats five account-switch round trips with live WebViews,

@@ -113,6 +113,8 @@ const STALLED_AFTER_REBUILDS = 3;
  *  fails. A WebView created by an account switch can take most of a minute
  *  to load on a busy device (#201: 36 to 45 s on hosted simulators). */
 const WORKER_DOCUMENT_TIMEOUT_MS = 60_000;
+/** A timer this much past its time was held by a suspended app, not slow. */
+const SUSPENDED_TIMER_SLACK_MS = 5_000;
 const CONNECTION_LOST: TransportError = {
   code: "connection_lost",
   message: "The host connection was lost. Retry the request when it reconnects.",
@@ -341,22 +343,32 @@ class WebViewHostTransport implements StreamingHostTransport {
   #awaitWorkerDocument(epoch: number): void {
     const { bridge } = this.options;
     if (!bridge.whenReady) return;
-    this.#clearDocumentTimer();
-    const timer = setTimeout(() => {
-      if (this.#documentTimer !== timer) return;
-      this.#documentTimer = null;
-      if (epoch !== this.#prepareEpoch || this.#workerStarted) return;
-      this.#fail("worker_not_ready", WORKER_NOT_READY_MESSAGE);
-    }, WORKER_DOCUMENT_TIMEOUT_MS);
-    this.#documentTimer = timer;
+    this.#armDocumentTimer(epoch);
     // A retired document rejects; whoever retired it closed this connection
     // first, which clears the timer.
     bridge.whenReady().then(
       () => {
-        if (this.#documentTimer === timer) this.#clearDocumentTimer();
+        if (epoch === this.#prepareEpoch) this.#clearDocumentTimer();
       },
       () => {},
     );
+  }
+
+  #armDocumentTimer(epoch: number): void {
+    this.#clearDocumentTimer();
+    const due = Date.now() + WORKER_DOCUMENT_TIMEOUT_MS;
+    this.#documentTimer = setTimeout(() => {
+      this.#documentTimer = null;
+      if (epoch !== this.#prepareEpoch || this.#workerStarted) return;
+      // The runtime holds timers while the app is suspended and runs the
+      // overdue ones on return. A document left loading behind the app (the
+      // background rule waits for it to load) had no minute: it gets one now.
+      if (Date.now() - due > SUSPENDED_TIMER_SLACK_MS) {
+        this.#armDocumentTimer(epoch);
+        return;
+      }
+      this.#fail("worker_not_ready", WORKER_NOT_READY_MESSAGE);
+    }, WORKER_DOCUMENT_TIMEOUT_MS);
   }
 
   #clearDocumentTimer(): void {
@@ -1332,8 +1344,9 @@ class WebViewHostTransport implements StreamingHostTransport {
       }
       if (matchesActiveBinding && status === "failed" && !noRoom) this.#handleRtcRefusal();
     }
+    let verified: unknown;
     try {
-      const verified = verifyAnswerFrame(
+      verified = verifyAnswerFrame(
         value,
         this.options.hostIdentityPublicKey,
         this.#browserKey ?? "",
@@ -1344,21 +1357,26 @@ class WebViewHostTransport implements StreamingHostTransport {
           protocolVersion: 2,
         },
       );
-      // A worker that has not started has no peer for a frame to belong to:
-      // its document may still be loading, and the server's 25-second
-      // keepalive sent to it failed the connection for good (#201). Once the
-      // document is ready, `open` gives it `init`, then `connect` with the
-      // cached configuration: nothing it needs is lost.
-      if (!this.#workerStarted) return;
-      this.#send({
-        v: TERMINAL_BRIDGE_VERSION,
-        type: "signal-frame",
-        frame: verified,
-      });
     } catch (error) {
       this.#fail(
         "signal_verification",
         error instanceof Error ? error.message : "Host RTC answer verification failed.",
+      );
+      return;
+    }
+    // A worker that has not started has no peer for a frame to belong to:
+    // its document may still be loading, and the server's 25-second
+    // keepalive sent to it failed the connection for good (#201). Once the
+    // document is ready, `open` gives it `init`, then `connect` with the
+    // cached configuration: nothing it needs is lost.
+    if (!this.#workerStarted) return;
+    try {
+      this.#send({ v: TERMINAL_BRIDGE_VERSION, type: "signal-frame", frame: verified });
+    } catch (error) {
+      // The bridge refused the frame: its document is gone or not loaded.
+      this.#fail(
+        "worker_bridge",
+        error instanceof Error ? error.message : "Terminal worker bridge failed.",
       );
     }
   }
