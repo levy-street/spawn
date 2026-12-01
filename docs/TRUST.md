@@ -160,10 +160,9 @@ that carries no message, and on a session offer's `failed`, which says only
 that negotiation failed, the word is new to the server: it says whether the
 offer was refused for want of room, as unusable, because its session backend
 was gone, or for some other reason. Elsewhere the host's message already says
-as much, with two exceptions: a connection the connect timer retires as "never
-connected" after it had connected is `disconnected`, and a refusal worded as an
-unapproved device is `other` when the fault was the host's own and `bad_offer`
-when the offer's sender could not be read. The server's own answers to an offer
+as much, with one exception: a refusal worded as an unapproved device is
+`other` when the fault was the host's own and `bad_offer` when the offer's
+sender could not be read. The server's own answers to an offer
 carry `host_offline` or `capacity` the same way.
 Host-agent availability flows expose the definition target, installed
 path/version data, and errors. Historical install output/errors, policy, and

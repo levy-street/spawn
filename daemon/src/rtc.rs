@@ -33,7 +33,9 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::{OnDataChannelHdlrFn, RTCPeerConnection};
+use webrtc::peer_connection::{
+    OnDataChannelHdlrFn, OnPeerConnectionStateChangeHdlrFn, RTCPeerConnection,
+};
 
 #[path = "rtc_pair.rs"]
 mod pair;
@@ -220,6 +222,10 @@ pub struct RtcSessions {
     injected_cleanup_panics: Arc<Mutex<HashSet<String>>>,
     #[cfg(test)]
     sender_close_gates: Arc<Mutex<TestSenderCloseGateMap>>,
+    /// The connection states a test reported, by transport address, for
+    /// the reaper to read in place of the transport's own.
+    #[cfg(test)]
+    reported_states: Arc<std::sync::Mutex<HashMap<usize, RTCPeerConnectionState>>>,
 }
 
 #[derive(Clone, Default)]
@@ -407,7 +413,7 @@ impl RtcSessions {
     /// named the pair, whether its path was relayed.
     fn note_retired(&self, scope: &'static str, signal_id: &str, code: RtcCode, life: &PeerLife) {
         self.outcomes.retired[code as usize].fetch_add(1, Ordering::Relaxed);
-        if !life.connected.load(Ordering::Acquire) {
+        if !life.has_connected() {
             return;
         }
         let lived_secs = life.born.elapsed().as_secs();
@@ -486,15 +492,9 @@ impl PeerLife {
         }
     }
 
-    /// The code for a peer the connect timer found not connected: one that
-    /// had connected and is between paths now lost it; one that never did
-    /// never connected.
-    fn unconnected_code(&self) -> RtcCode {
-        if self.connected.load(Ordering::Acquire) {
-            RtcCode::Disconnected
-        } else {
-            RtcCode::NeverConnected
-        }
+    /// Whether the peer has connected at any time since it was admitted.
+    fn has_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
     }
 }
 
@@ -2029,9 +2029,9 @@ impl RtcSessions {
             tokio::spawn(async move {
                 tokio::time::sleep(RTC_CONNECT_TIMEOUT).await;
                 let Some(pc) = weak.upgrade() else { return };
-                if pc.connection_state() != RTCPeerConnectionState::Connected {
+                if sessions.never_connected(&pc, &life) {
                     let reason = RetireReason {
-                        code: life.unconnected_code(),
+                        code: RtcCode::NeverConnected,
                         message: "never connected",
                     };
                     sessions
@@ -2040,8 +2040,26 @@ impl RtcSessions {
                 }
             });
         }
+        pc.on_peer_connection_state_change(self.host_reaper_handler(signal_id, weak, life));
+    }
+
+    /// The host reaper's half that follows the connection's state, and owns
+    /// every peer that has connected: a failed connection is retired at
+    /// once, a disconnected one if it is still disconnected after the grace,
+    /// and one that closed while its peer is still in the host map at once.
+    /// The daemon's own closes take a peer out of the map before they close
+    /// it, so the last is a protocol-1 host peer whose handler refused a
+    /// channel (`install_host_data_channel_handler`), which the acceptor
+    /// watch retires too when it hears first; both say the same. An ICE
+    /// restart that never completes is `failed` in ICE's own time.
+    fn host_reaper_handler(
+        &self,
+        signal_id: String,
+        weak: Weak<RTCPeerConnection>,
+        life: Arc<PeerLife>,
+    ) -> OnPeerConnectionStateChangeHdlrFn {
         let sessions = self.clone();
-        pc.on_peer_connection_state_change(Box::new(move |state| {
+        Box::new(move |state| {
             let sessions = sessions.clone();
             let signal_id = signal_id.clone();
             let weak = weak.clone();
@@ -2054,36 +2072,70 @@ impl RtcSessions {
                         life.connected(relayed);
                     }
                 }
-                let delay = match state {
-                    RTCPeerConnectionState::Failed => Some(Duration::ZERO),
-                    RTCPeerConnectionState::Disconnected => Some(RTC_DISCONNECTED_GRACE),
-                    _ => None,
+                let (delay, reason) = match state {
+                    RTCPeerConnectionState::Failed => (
+                        Duration::ZERO,
+                        RetireReason {
+                            code: RtcCode::IceFailed,
+                            message: "failed",
+                        },
+                    ),
+                    RTCPeerConnectionState::Disconnected => (
+                        RTC_DISCONNECTED_GRACE,
+                        RetireReason {
+                            code: RtcCode::Disconnected,
+                            message: "stayed disconnected",
+                        },
+                    ),
+                    RTCPeerConnectionState::Closed => (
+                        Duration::ZERO,
+                        RetireReason {
+                            code: RtcCode::AcceptorEnded,
+                            message: "data channel acceptor ended",
+                        },
+                    ),
+                    _ => return,
                 };
-                let Some(delay) = delay else { return };
                 let Some(pc) = weak.upgrade() else { return };
+                // From a task of its own: a close's state change is reported
+                // from inside that close.
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
-                    if delay.is_zero()
-                        || pc.connection_state() == RTCPeerConnectionState::Disconnected
+                    if state != RTCPeerConnectionState::Disconnected
+                        || sessions.reaper_state(&pc) == RTCPeerConnectionState::Disconnected
                     {
-                        let reason = if delay.is_zero() {
-                            RetireReason {
-                                code: RtcCode::IceFailed,
-                                message: "failed",
-                            }
-                        } else {
-                            RetireReason {
-                                code: RtcCode::Disconnected,
-                                message: "stayed disconnected",
-                            }
-                        };
                         sessions
                             .retire_host_if_same(&signal_id, &pc, Some(reason))
                             .await;
                     }
                 });
             })
-        }));
+        })
+    }
+
+    /// Whether the connect timer retires this peer: it has never connected
+    /// and is not connected now (the handler that marks a connection may
+    /// not have run yet). A peer that has connected is never the connect
+    /// timer's, whatever its state when the timer fires; it is the state
+    /// handler's.
+    fn never_connected(&self, pc: &Arc<RTCPeerConnection>, life: &PeerLife) -> bool {
+        !life.has_connected() && self.reaper_state(pc) != RTCPeerConnectionState::Connected
+    }
+
+    /// A peer's connection state as its reaper reads it. A test reports the
+    /// states of a transport that never leaves `new` on its own
+    /// (`report_state`), and the reaper reads what it reported.
+    fn reaper_state(&self, pc: &Arc<RTCPeerConnection>) -> RTCPeerConnectionState {
+        #[cfg(test)]
+        if let Some(state) = self
+            .reported_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(Arc::as_ptr(pc) as usize))
+        {
+            return *state;
+        }
+        pc.connection_state()
     }
 
     /// Retire a host peer whose data channel acceptor has ended. The
@@ -2099,15 +2151,15 @@ impl RtcSessions {
     /// association stopped, and for it this does nothing. The exception is
     /// a protocol-1 host peer whose handler refuses a channel
     /// (`install_host_data_channel_handler`): it closes the connection with
-    /// the peer still in the map, and this can then be what retires it and
-    /// says `unavailable`, which is true of a connection that is gone and
-    /// which the reaper, ignoring a closed connection, would not say. Whether
-    /// it runs depends on whether the acceptor sees its association close
-    /// before the transport's stop wakes it. A device's own close ends the
-    /// association too when word of it arrives — a DTLS close_notify, an
-    /// SCTP ABORT — so this is also what retires such a peer, ahead of the
-    /// reaper's grace; it is logged at info, and the vendored SCTP's own
-    /// warning beside it says which it was.
+    /// the peer still in the map, and whichever of this and the reaper hears
+    /// first retires it and says `unavailable`, which is true of a
+    /// connection that is gone, with the same code and message. Whether this
+    /// hears of it depends on whether the acceptor sees its association
+    /// close before the transport's stop wakes it; the reaper hears of every
+    /// close. A device's own close ends the association too when word of it
+    /// arrives — a DTLS close_notify, an SCTP ABORT — so this is also what
+    /// retires such a peer, ahead of the reaper's grace; it is logged at
+    /// info, and the vendored SCTP's own warning beside it says which it was.
     fn install_host_acceptor_watch(&self, pc: &Arc<RTCPeerConnection>, signal_id: String) {
         let sessions = self.clone();
         let weak = Arc::downgrade(pc);
@@ -2454,7 +2506,7 @@ impl RtcSessions {
             tokio::spawn(async move {
                 tokio::time::sleep(RTC_CONNECT_TIMEOUT).await;
                 let Some(pc) = weak.upgrade() else { return };
-                if pc.connection_state() != RTCPeerConnectionState::Connected {
+                if sessions.never_connected(&pc, &life) {
                     tracing::debug!(
                         session_id = %binding.session_id,
                         signal_id = %binding.signal_id,
@@ -2462,7 +2514,7 @@ impl RtcSessions {
                     );
                     let deadline = close.initiate();
                     let reason = RetireReason {
-                        code: life.unconnected_code(),
+                        code: RtcCode::NeverConnected,
                         message: "never connected",
                     };
                     sessions
@@ -2472,8 +2524,24 @@ impl RtcSessions {
             });
         }
 
+        pc.on_peer_connection_state_change(self.session_reaper_handler(binding, weak, close, life));
+    }
+
+    /// The session reaper's half that follows the connection's state, and
+    /// owns every peer that has connected: a failed connection is retired at
+    /// once and a disconnected one if it is still disconnected after the
+    /// grace. An ICE restart that never completes is `failed` in ICE's own
+    /// time. A session peer's connection closes only after a close has
+    /// claimed the peer, so a closed one is that close's.
+    fn session_reaper_handler(
+        &self,
+        binding: RtcSignalBinding,
+        weak: Weak<RTCPeerConnection>,
+        close: Arc<PeerCloseCoordinator>,
+        life: Arc<PeerLife>,
+    ) -> OnPeerConnectionStateChangeHdlrFn {
         let sessions = self.clone();
-        pc.on_peer_connection_state_change(Box::new(move |state| {
+        Box::new(move |state| {
             let sessions = sessions.clone();
             let binding = binding.clone();
             let weak = weak.clone();
@@ -2517,7 +2585,7 @@ impl RtcSessions {
                         let Some(pc) = weak.upgrade() else { return };
                         tokio::spawn(async move {
                             tokio::time::sleep(RTC_DISCONNECTED_GRACE).await;
-                            if pc.connection_state() == RTCPeerConnectionState::Disconnected {
+                            if sessions.reaper_state(&pc) == RTCPeerConnectionState::Disconnected {
                                 let deadline = close.initiate();
                                 tracing::debug!(
                                     session_id = %binding.session_id,
@@ -2537,7 +2605,7 @@ impl RtcSessions {
                     _ => {}
                 }
             })
-        }));
+        })
     }
 
     /// The reaper's close of a session peer that died on its own: the server
@@ -14213,23 +14281,87 @@ mod tests {
         let _ = pc.close().await;
     }
 
-    /// The connect timer retires two host peers. The one that had connected,
-    /// on a relayed pair, and lost its path is `disconnected` — its message
-    /// is still the timer's "never connected" — and is warned of once with
-    /// how long it lived and its path; the one that never connected is
-    /// `never_connected` and warned of not at all. Both are counted.
+    /// A host peer in the host map with its reaper, as `create_host_answer`
+    /// leaves one. Returns its life, which the state handler marks.
+    async fn insert_reaped_host_peer(
+        sessions: &RtcSessions,
+        signal_id: &str,
+        pc: &Arc<RTCPeerConnection>,
+    ) -> Arc<PeerLife> {
+        let life = Arc::new(PeerLife::default());
+        sessions.host_peers.lock().await.insert(
+            signal_id.to_owned(),
+            HostRtcPeer {
+                pair: None,
+                pc: Arc::clone(pc),
+                binding: HostRtcBinding {
+                    host_id: Uuid::new_v4(),
+                    binding_nonce: "d".repeat(32),
+                    binding_generation: 1,
+                    protocol: HOST_CONTROL_LABEL.to_owned(),
+                    protocol_version: RTC_PROTOCOL_VERSION,
+                },
+                admission: sessions.peer_admission.try_acquire().unwrap(),
+                life: Arc::clone(&life),
+            },
+        );
+        sessions.install_host_reaper(pc, signal_id.to_owned(), Arc::clone(&life));
+        life
+    }
+
+    /// The state a transport is in, for the reaper to read; a test transport
+    /// never leaves `new` on its own.
+    fn set_reported_state(
+        sessions: &RtcSessions,
+        pc: &Arc<RTCPeerConnection>,
+        state: RTCPeerConnectionState,
+    ) {
+        sessions
+            .reported_states
+            .lock()
+            .unwrap()
+            .insert(Arc::as_ptr(pc) as usize, state);
+    }
+
+    /// Report `state` as the transport would: the reaper reads it from now
+    /// on, and `handler`, the reaper's own, hears of the change.
+    async fn report_state(
+        sessions: &RtcSessions,
+        pc: &Arc<RTCPeerConnection>,
+        handler: &mut OnPeerConnectionStateChangeHdlrFn,
+        state: RTCPeerConnectionState,
+    ) {
+        set_reported_state(sessions, pc, state);
+        handler(state).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The connect timer retires only a peer that never connected — with
+    /// `never_connected` and its message, "never connected", and no warning
+    /// — and counts it. A peer that has connected is the state handler's
+    /// whatever its state when the timer fires, and so is one whose
+    /// connection is up but whose handler has not marked it yet.
     #[tokio::test(start_paused = true)]
-    async fn the_connect_timer_retires_by_what_became_of_a_peer_and_warns_of_a_connected_one() {
+    async fn the_connect_timer_retires_only_a_peer_that_never_connected() {
         let (logged, guard) = pair::tests::capture_warnings("spawnd::rtc", None);
         let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let sessions = RtcSessions::new();
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(16);
         sessions.signaling.install(tx);
         sessions.deferred_pruned.store(true, Ordering::Release);
+        let connected_once = [
+            ("lost-its-path", RTCPeerConnectionState::Disconnected),
+            ("restarting-ice", RTCPeerConnectionState::Connecting),
+            ("new-again", RTCPeerConnectionState::New),
+            ("failed", RTCPeerConnectionState::Failed),
+            ("closed", RTCPeerConnectionState::Closed),
+        ];
         // Every transport first, so nothing awaited after the first reaper's
         // timer is set can let the paused clock run on to it.
         let mut transports = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..connected_once.len() + 2 {
             transports.push(Arc::new(
                 APIBuilder::new()
                     .build()
@@ -14238,77 +14370,319 @@ mod tests {
                     .unwrap(),
             ));
         }
-        let mut peers = Vec::new();
-        for (signal_id, pc) in ["lost-its-path", "never-came"].into_iter().zip(transports) {
-            let life = Arc::new(PeerLife::default());
-            sessions.host_peers.lock().await.insert(
-                signal_id.to_owned(),
-                HostRtcPeer {
-                    pair: None,
-                    pc: Arc::clone(&pc),
-                    binding: HostRtcBinding {
-                        host_id: Uuid::new_v4(),
-                        binding_nonce: "d".repeat(32),
-                        binding_generation: 1,
-                        protocol: HOST_CONTROL_LABEL.to_owned(),
-                        protocol_version: RTC_PROTOCOL_VERSION,
-                    },
-                    admission: sessions.peer_admission.try_acquire().unwrap(),
-                    life: Arc::clone(&life),
-                },
-            );
-            sessions.install_host_reaper(&pc, signal_id.to_owned(), Arc::clone(&life));
-            peers.push((pc, life));
+        let mut transports = transports.into_iter();
+        let never_came = transports.next().unwrap();
+        insert_reaped_host_peer(&sessions, "never-came", &never_came).await;
+        let unmarked = transports.next().unwrap();
+        insert_reaped_host_peer(&sessions, "up-unmarked", &unmarked).await;
+        set_reported_state(&sessions, &unmarked, RTCPeerConnectionState::Connected);
+        let mut kept = vec![("up-unmarked", unmarked)];
+        for ((signal_id, state), pc) in connected_once.into_iter().zip(transports) {
+            let life = insert_reaped_host_peer(&sessions, signal_id, &pc).await;
+            // What the state handler records when a peer connects; then the
+            // state the transport is in when the timer fires.
+            life.connected(Some(false));
+            set_reported_state(&sessions, &pc, state);
+            kept.push((signal_id, pc));
         }
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(sessions.outcomes().await.oldest_secs, Some(5));
-        // What the state handler records when the first peer connects.
-        peers[0].1.connected(Some(true));
-        tokio::time::advance(RTC_CONNECT_TIMEOUT - Duration::from_secs(4)).await;
+        tokio::time::advance(RTC_CONNECT_TIMEOUT + Duration::from_secs(1)).await;
         for _ in 0..32 {
             tokio::task::yield_now().await;
         }
-        let mut said = [next_status(&mut rx), next_status(&mut rx)];
-        said.sort_by_key(|status| status["session_id"].as_str().unwrap().to_owned());
+        let said = next_status(&mut rx);
+        assert!(
+            rx.try_recv().is_err(),
+            "one status, for the peer that never connected"
+        );
         let lines = logged.lines();
         drop(guard);
 
-        assert_eq!(said[0]["session_id"], "lost-its-path");
-        assert_eq!(said[0]["status"], "unavailable");
-        assert_eq!(said[0]["message"], "never connected");
-        assert_eq!(said[0]["code"], "disconnected");
-        assert_eq!(said[1]["session_id"], "never-came");
-        assert_eq!(said[1]["status"], "unavailable");
-        assert_eq!(said[1]["message"], "never connected");
-        assert_eq!(said[1]["code"], "never_connected");
+        assert_eq!(said["session_id"], "never-came");
+        assert_eq!(said["status"], "unavailable");
+        assert_eq!(said["message"], "never connected");
+        assert_eq!(said["code"], "never_connected");
         let retired: Vec<_> = lines
             .iter()
             .filter(|line| line.contains("rtc peer retired"))
             .collect();
-        assert_eq!(retired.len(), 1, "{lines:#?}");
-        assert!(
-            retired[0].ends_with(
-                "rtc peer retired scope=\"host\" signal_id=\"lost-its-path\" rtc_code=\"disconnected\" lived_secs=31 relayed=true"
-            ),
-            "{}",
-            retired[0]
-        );
+        assert!(retired.is_empty(), "{lines:#?}");
+        {
+            let hosts = sessions.host_peers.lock().await;
+            assert!(!hosts.contains_key("never-came"));
+            for (signal_id, _) in &kept {
+                assert!(hosts.contains_key(*signal_id), "{signal_id} was retired");
+            }
+        }
         let outcomes = sessions.outcomes().await;
-        assert_eq!(outcomes.oldest_secs, None, "no peer is live");
         assert_eq!(
             outcomes.retired,
-            BTreeMap::from([
-                ("disconnected".to_owned(), 1),
-                ("never_connected".to_owned(), 1)
-            ])
+            BTreeMap::from([("never_connected".to_owned(), 1)])
         );
         assert!(outcomes.refused.is_empty());
-        for (pc, _) in peers {
+        sessions.reported_states.lock().unwrap().clear();
+        let _ = never_came.close().await;
+        for (_, pc) in kept {
             let _ = pc.close().await;
         }
+    }
+
+    /// Which reaper a path-loss test drives.
+    #[derive(Clone, Copy, Debug)]
+    enum Reaped {
+        Host,
+        Session,
+    }
+
+    async fn reaped_in_service(sessions: &RtcSessions, scope: Reaped, signal_id: &str) -> bool {
+        match scope {
+            Reaped::Host => sessions.host_peers.lock().await.contains_key(signal_id),
+            Reaped::Session => sessions.peers.lock().await.contains_key(signal_id),
+        }
+    }
+
+    /// Run the paused clock on to `secs` after `started`, and let what that
+    /// woke run.
+    async fn advance_to(started: tokio::time::Instant, secs: u64) {
+        let until = started + Duration::from_secs(secs);
+        tokio::time::advance(until.duration_since(tokio::time::Instant::now())).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A peer that connected at second 1, on a relayed pair, and lost its
+    /// path at second 27, three seconds before the connect timer fires. The
+    /// timer leaves it to the disconnected grace, which a loss at any other
+    /// time gets: back on a path at second 35, it is in service at second
+    /// 40 and after the grace has run out; never back, it is retired when
+    /// the grace runs out at second 42, as `disconnected` and "stayed
+    /// disconnected", and warned of once.
+    async fn lose_the_path_before_the_connect_timer(scope: Reaped, reconnects: bool) {
+        let (logged, guard) = pair::tests::capture_warnings("spawnd::rtc", None);
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let started = tokio::time::Instant::now();
+        let sessions = RtcSessions::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        sessions.signaling.install(tx);
+        sessions.deferred_pruned.store(true, Ordering::Release);
+        let registry = SessionRegistry::new();
+        let session_id = Uuid::new_v4();
+        let (session, _commands) = insert_test_worker(&registry, session_id);
+        let signal_id = "lost-its-path";
+        let (pc, life, mut handler) = match scope {
+            Reaped::Host => {
+                let pc = Arc::new(
+                    APIBuilder::new()
+                        .build()
+                        .new_peer_connection(RTCConfiguration::default())
+                        .await
+                        .unwrap(),
+                );
+                let life = insert_reaped_host_peer(&sessions, signal_id, &pc).await;
+                let handler = sessions.host_reaper_handler(
+                    signal_id.to_owned(),
+                    Arc::downgrade(&pc),
+                    Arc::clone(&life),
+                );
+                (pc, life, handler)
+            }
+            Reaped::Session => {
+                let control = registry.control_for_binding(session).unwrap();
+                let generation = "generation";
+                let (pc, close, _fence) =
+                    insert_synthetic_peer(&sessions, signal_id, generation, session, control).await;
+                let life = Arc::clone(&sessions.peers.lock().await[signal_id].life);
+                let binding = RtcSignalBinding {
+                    signal_id: signal_id.to_owned(),
+                    binding_nonce: "b".repeat(32),
+                    generation: generation.to_owned(),
+                    session_id,
+                };
+                sessions.install_reaper(
+                    &pc,
+                    binding.clone(),
+                    Arc::clone(&close),
+                    Arc::clone(&life),
+                );
+                let handler = sessions.session_reaper_handler(
+                    binding,
+                    Arc::downgrade(&pc),
+                    close,
+                    Arc::clone(&life),
+                );
+                (pc, life, handler)
+            }
+        };
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let at = |secs| advance_to(started, secs);
+        let in_service = || reaped_in_service(&sessions, scope, signal_id);
+
+        at(1).await;
+        report_state(
+            &sessions,
+            &pc,
+            &mut handler,
+            RTCPeerConnectionState::Connected,
+        )
+        .await;
+        // The relayed pair its connect line would have named.
+        life.connected(Some(true));
+        at(27).await;
+        report_state(
+            &sessions,
+            &pc,
+            &mut handler,
+            RTCPeerConnectionState::Disconnected,
+        )
+        .await;
+        at(31).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "{scope:?}: retired at the connect timer"
+        );
+        assert!(
+            in_service().await,
+            "{scope:?}: retired at the connect timer"
+        );
+        if reconnects {
+            at(35).await;
+            report_state(
+                &sessions,
+                &pc,
+                &mut handler,
+                RTCPeerConnectionState::Connected,
+            )
+            .await;
+            at(40).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "{scope:?}: retired after reconnecting"
+            );
+            assert!(in_service().await, "{scope:?}: retired after reconnecting");
+            at(45).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "{scope:?}: retired by a grace it outlived"
+            );
+            assert!(
+                in_service().await,
+                "{scope:?}: retired by a grace it outlived"
+            );
+            let lines = logged.lines();
+            drop(guard);
+            assert!(
+                !lines.iter().any(|line| line.contains("rtc peer retired")),
+                "{scope:?}: {lines:#?}"
+            );
+            assert!(sessions.outcomes().await.retired.is_empty());
+        } else {
+            at(41).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "{scope:?}: retired before the grace ran out"
+            );
+            assert!(
+                in_service().await,
+                "{scope:?}: retired before the grace ran out"
+            );
+            at(42).await;
+            let said = next_status(&mut rx);
+            assert!(rx.try_recv().is_err(), "{scope:?}: one status");
+            let lines: Vec<_> = logged
+                .lines()
+                .into_iter()
+                .filter(|line| line.contains("rtc peer retired"))
+                .collect();
+            drop(guard);
+            assert_eq!(said["session_id"], signal_id);
+            assert_eq!(said["status"], "unavailable");
+            assert_eq!(said["message"], "stayed disconnected");
+            assert_eq!(said["code"], "disconnected");
+            let scope_name = match scope {
+                Reaped::Host => "host",
+                Reaped::Session => "session",
+            };
+            assert_eq!(said["scope_type"], scope_name);
+            assert_eq!(lines.len(), 1, "{scope:?}: {lines:#?}");
+            assert!(
+                lines[0].ends_with(&format!(
+                    "rtc peer retired scope=\"{scope_name}\" signal_id=\"{signal_id}\" rtc_code=\"disconnected\" lived_secs=42 relayed=true"
+                )),
+                "{}",
+                lines[0]
+            );
+            assert_eq!(
+                sessions.outcomes().await.retired,
+                BTreeMap::from([("disconnected".to_owned(), 1)])
+            );
+        }
+        sessions.reported_states.lock().unwrap().clear();
+        let _ = pc.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_peer_back_on_a_path_after_the_connect_timer_stays_in_service() {
+        lose_the_path_before_the_connect_timer(Reaped::Host, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_peer_that_lost_its_path_before_the_connect_timer_is_the_graces() {
+        lose_the_path_before_the_connect_timer(Reaped::Host, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_peer_back_on_a_path_after_the_connect_timer_stays_in_service() {
+        lose_the_path_before_the_connect_timer(Reaped::Session, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_peer_that_lost_its_path_before_the_connect_timer_is_the_graces() {
+        lose_the_path_before_the_connect_timer(Reaped::Session, false).await;
+    }
+
+    /// A host peer whose connection closes while it is still in the host
+    /// map — a protocol-1 peer whose handler refused a channel — is retired
+    /// as it closes, after the connect timer as before it, whether or not
+    /// its acceptor heard; and with what the acceptor watch would say.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_peer_whose_connection_closes_in_the_map_is_retired_as_it_closes() {
+        let sessions = RtcSessions::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        sessions.signaling.install(tx);
+        sessions.deferred_pruned.store(true, Ordering::Release);
+        let pc = Arc::new(
+            APIBuilder::new()
+                .build()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let life = insert_reaped_host_peer(&sessions, "closed-in-map", &pc).await;
+        life.connected(None);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(RTC_CONNECT_TIMEOUT + Duration::from_secs(10)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(rx.try_recv().is_err());
+        let _ = pc.close().await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let said = next_status(&mut rx);
+        assert!(rx.try_recv().is_err(), "one status");
+        assert_eq!(said["session_id"], "closed-in-map");
+        assert_eq!(said["status"], "unavailable");
+        assert_eq!(said["message"], "data channel acceptor ended");
+        assert_eq!(said["code"], "acceptor_ended");
+        assert!(sessions.host_peers.lock().await.is_empty());
     }
 
     /// A peer whose path the connect line could not name is warned of
