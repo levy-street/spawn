@@ -1,11 +1,12 @@
 /**
  * What a terminal that has drawn nothing yet says about its host's
- * connection, rendered for real with React DOM. Web unit tests run under bun
+ * connection, and what one that has drawn output says while its channel is
+ * down, rendered for real with React DOM. Web unit tests run under bun
  * with no DOM, so a small one is put in place below: enough of Node, Element,
  * Text and Document for React DOM to mount and update the overlay, and to
  * read back the words a person sees.
  */
-import { afterAll, afterEach, beforeAll, expect, jest, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, jest, test } from "bun:test";
 import type { ComponentProps } from "react";
 import { CANNOT_OPEN_MESSAGE, REBUILDING_MESSAGE } from "@/lib/channel-watch";
 import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
@@ -288,4 +289,44 @@ test("a host with no room says so, never as a blocked or refused connection", as
   const both = await overlay({ noRoom: true, cannotOpen: true, onRetry() {} });
   expect(both.textContent).toContain(HOST_FULL_MESSAGE);
   expect(both.textContent).not.toContain(CANNOT_OPEN_MESSAGE);
+});
+
+describe("the banner over a terminal that has drawn output (#190)", () => {
+  const NOT_RUNNING = "This session is no longer running on the host.";
+  const PAUSED = "Connection paused. Your terminal output is still available to copy.";
+
+  async function banner(notRunningNotice: string | null) {
+    const container = fakeDocument.createElement("div");
+    const root = m.createRoot(container as unknown as HTMLElement);
+    unmounts.push(() =>
+      m.act(async () => {
+        root.unmount();
+      }),
+    );
+    await m.act(async () => {
+      root.render(m.createElement(m.overlay.ReconnectBanner, { notRunningNotice }));
+    });
+    return card(container);
+  }
+
+  test("with the host's answer that it does not run the session, says that and not 'Connection paused'", async () => {
+    const shown = await banner(NOT_RUNNING);
+    expect(shown?.textContent).toBe(`${NOT_RUNNING} ${m.overlay.RESTART_HINT}`);
+    expect(shown?.textContent).not.toContain("Connection paused");
+    // The output under it is still there to select and copy.
+    expect(shown?.getAttribute("class")).toContain("pointer-events-none");
+  });
+
+  test("without it, a dropped connection says 'Connection paused' as before", async () => {
+    const shown = await banner(null);
+    expect(shown?.textContent).toBe(PAUSED);
+    expect(shown?.getAttribute("data-testid")).toBe("terminal-reconnect-banner");
+    expect(shown?.getAttribute("class")).toContain("pointer-events-none");
+  });
+
+  test("the overlay is not where a terminal with output says it", async () => {
+    // A painted terminal's overlay steps aside, so the banner is the place.
+    const shown = await overlay({ painted: true, notRunningNotice: NOT_RUNNING });
+    expect(card(shown)).toBeNull();
+  });
 });
