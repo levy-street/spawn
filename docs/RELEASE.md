@@ -1755,7 +1755,10 @@ At startup a worker checks the directory's locking
 and writing. A failure logs one error and keeps storage
 off for that lifespan. The apps still need to sign the owner's statement before
 collection is possible. Read the support log section of `docs/TRUST.md` before
-enabling this storage.
+enabling this storage. The spawnd.dev deployment has had this storage on since
+2026-12-01 (directory `/var/lib/spawn-support-logs`, set in the host's
+`server/.env`, which is not in this repository); a rebuilt host needs the
+directory and the setting again.
 
 With the server's settings, run `python -m spawn_server.support_log_cli accounts`
 from the server directory to see accounts with sharing on. Use `collect` with

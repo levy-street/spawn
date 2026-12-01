@@ -62,8 +62,12 @@ the final screenshot and `finish`, waits 10 seconds for each, and then stops
 the fixture. A screenshot on a loaded macOS runner has taken 19 seconds, so the
 runner's next request can be refused after the suite has finished. A refused
 connection ends the run with the verdict only when `evidence.json` holds a
-completed verdict for this candidate: passed exits 0, failed still fails. Any
-other error, or a refusal without such a verdict, still fails the job.
+completed verdict for this candidate and this fixture run (`run_id`, matching
+the ready file's `runId`). A pass counts only once the fixture has also recorded
+`cleanup_passed: true`, which it writes after its API has stopped: the runner
+reads the file for up to 30 seconds and exits 0 when it appears. A failed
+verdict, a pass whose cleanup is not recorded in time or is rewritten as failed,
+any other error, or a refusal without such a verdict still fails the job.
 
 ## Build isolation
 
@@ -145,12 +149,17 @@ recording tokens or request content. Provisioning gives the fixture daemon
 180 seconds to register (`daemon_registered` in `fixture-lifecycle.jsonl`
 records how long it took; the macOS runner hashes the unoptimized pair into
 its release store before the daemon's first log line). Once provisioning is
-ready, app boot has its own 180-second limit. The runner launches the app once;
-when its first boot report fails (on a loaded runner the fixture once answered
-the app's device request after 20 seconds, past the app's 15-second request
-timeout), the suite has the runner relaunch it once inside the same limit and
-records the first failure as `boot_relaunched_after`. A second failed boot, or
-none, fails the run and starts no connection cases. A hosted emulator can still be bringing its network up when the app
+ready, app boot has its own 180-second limit. The runner launches the app once.
+When the first boot report fails because one of the app's requests to the
+fixture got no answer (`ControlUnanswered`; on a loaded runner the fixture once
+answered the app's device request after 20 seconds, past the app's 15-second
+request timeout), the suite has the runner relaunch it once inside the same
+limit and records the first failure as `boot_relaunched_after`. The release
+gate keeps that note in `acceptance.json` and prints it as a workflow warning.
+Any other failed boot is the product's and fails at once: a relaunch keeps
+storage and takes the restored-login path, so it could hide a fault only a
+first launch reaches. A second failed boot, or none, fails the run and starts
+no connection cases. A hosted emulator can still be bringing its network up when the app
 starts, so the controller retries its first bootstrap request (backoff from
 0.5 to 4 seconds) while the request gets no HTTP answer, and logs each retry as
 a `bootstrap-retry` startup phase. The last attempt is scheduled to start
@@ -256,7 +265,9 @@ The native runner consumes `GET /__acceptance/native-command`: `background`
 (optional `durationMs` up to 30000), `background-cycle` (the same delay followed
 by immediate foreground activation before reporting completion), `foreground`, `relaunch`, `screenshot`
 (optional `name`), and `finish` (`status:"passed"|"failed"`, optional `reason`).
-It exits with the fixture's finish verdict. HTTP control stays outside the UDP
+It exits with the fixture's finish verdict, or, when the fixture has stopped and
+refuses it, with the verdict and cleanup record in `evidence.json` as described
+above. HTTP control stays outside the UDP
 proxy, so a broken RTC path remains observable and recoverable by the suite.
 
 Events POST to `/__acceptance/event` with `type`, optional `commandId`, `status`,

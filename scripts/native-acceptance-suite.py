@@ -14,6 +14,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 NATIVE_BOOT_TIMEOUT_SECONDS = 180
+# How the app's controller reports one of its requests to this fixture that
+# got no HTTP answer (mobile/e2e/native-controller.tsx, ControlUnanswered).
+HARNESS_UNANSWERED = "ControlUnanswered: Acceptance control /__acceptance/"
 # The app retires its parent connection once it has spent three seconds in the
 # background (mobile/src/terminal/TerminalSurface.tsx, HostTransportSurface.tsx).
 BACKGROUND_GRACE_MS = 3000
@@ -204,6 +207,9 @@ async def exercise(fixture: Any) -> None:
         "suite": "native_connections",
         "status": "running",
         "candidate_commit": fixture.candidate,
+        # The native runner ends a run with this report's verdict only when
+        # the report names the fixture run it is driving.
+        "run_id": fixture.run_id,
         "source_clean": fixture.source_clean,
         "baseline_commit": fixture.args.baseline,
         "physical_device": False,
@@ -356,16 +362,22 @@ async def exercise(fixture: Any) -> None:
             timeout=boot_deadline - time.monotonic(),
             message="native app never booted",
         )
-        if event.get("status") != "passed" and boot_deadline > time.monotonic():
-            # The runner launches the app once. On a loaded runner one of its
-            # startup requests can outlast the app's 15-second request limit
-            # (the fixture answered a device endorsement after 20 seconds), and
-            # the app reports a failed boot. Relaunch it once, inside the same
-            # budget; a second failed boot, or none, still fails the run.
+        boot_error = str(event["details"].get("values", {}).get("error", ""))
+        if (
+            event.get("status") != "passed"
+            and boot_error.startswith(HARNESS_UNANSWERED)
+            and boot_deadline > time.monotonic()
+        ):
+            # The runner launches the app once. On a loaded runner the app's
+            # request to this fixture can outlast its 15-second limit (the
+            # fixture answered a device endorsement after 20 seconds), and the
+            # app reports a failed boot. That one harness failure gets one
+            # relaunch inside the same budget; a second failed boot, or none,
+            # still fails. Any other failed boot is the product's and fails at
+            # once: a relaunch keeps storage and would take the restored-login
+            # path, hiding a fault only a first launch reaches.
             failed_launch = event["details"].get("launchId")
-            report["boot_relaunched_after"] = str(
-                event["details"].get("values", {}).get("error", "failed boot")
-            )[:500]
+            report["boot_relaunched_after"] = boot_error[:500]
             await fixture.command(
                 "relaunch", native=True, timeout=boot_deadline - time.monotonic()
             )

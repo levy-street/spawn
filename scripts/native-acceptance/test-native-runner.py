@@ -455,8 +455,9 @@ class NativeRunnerSetup(unittest.TestCase):
         self.runner.event.assert_called_once_with("finish", {"status": "failed"}, "fixture-command")
 
     def write_evidence(self, **fields):
-        evidence = {"candidate_commit": "candidate", "status": "passed",
-                    "completed_at": "2026-12-01T12:15:14+00:00", **fields}
+        evidence = {"candidate_commit": "candidate", "run_id": "fixture-run", "status": "passed",
+                    "completed_at": "2026-12-01T12:15:14+00:00", "cleanup_passed": True, **fields}
+        evidence = {key: value for key, value in evidence.items() if value is not None}
         (self.runner.args.output / "evidence.json").write_text(json.dumps(evidence))
 
     def refused_after_final_screenshot(self):
@@ -484,7 +485,8 @@ class NativeRunnerSetup(unittest.TestCase):
 
     def test_refusal_without_a_completed_pass_for_this_candidate_still_fails(self):
         for evidence in (None, {"status": "running"}, {"status": "failed"},
-                         {"completed_at": None}, {"candidate_commit": "other"}):
+                         {"completed_at": None}, {"candidate_commit": "other"},
+                         {"run_id": "other-run"}, {"run_id": None}):
             with self.subTest(evidence=evidence):
                 refused = self.refused_after_final_screenshot()
                 path = self.runner.args.output / "evidence.json"
@@ -496,6 +498,43 @@ class NativeRunnerSetup(unittest.TestCase):
                     self.runner.execute()
                 self.assertIs(error.exception, refused)
                 self.runner.capture_failure.assert_called_once()
+
+    def test_a_recorded_pass_waits_for_its_cleanup_record(self):
+        # The fixture records cleanup only after its API has stopped refusing.
+        self.refused_after_final_screenshot()
+        self.write_evidence(cleanup_passed=None)
+        waits = []
+
+        def cleanup_recorded(seconds):
+            waits.append(seconds)
+            self.write_evidence()
+
+        with patch.object(module.time, "sleep", side_effect=cleanup_recorded):
+            self.assertEqual(self.runner.execute(), 0)
+        self.assertEqual(waits, [module.CLEANUP_RECORD_POLL_SECONDS])
+
+    def test_a_pass_whose_cleanup_is_never_recorded_fails_after_its_wait(self):
+        refused = self.refused_after_final_screenshot()
+        self.write_evidence(cleanup_passed=None)
+        with patch.object(module, "CLEANUP_RECORD_TIMEOUT_SECONDS", 0.05), \
+                patch.object(module, "CLEANUP_RECORD_POLL_SECONDS", 0.01):
+            with self.assertRaises(urllib.error.URLError) as error:
+                self.runner.execute()
+        self.assertIs(error.exception, refused)
+        self.runner.capture_failure.assert_called_once()
+
+    def test_a_pass_rewritten_failed_by_cleanup_fails(self):
+        refused = self.refused_after_final_screenshot()
+        self.write_evidence(cleanup_passed=None)
+
+        def cleanup_failed(seconds):
+            self.write_evidence(status="failed", cleanup_passed=False,
+                                failure_reason="cleanup: fixture worker cleanup failed")
+
+        with patch.object(module.time, "sleep", side_effect=cleanup_failed):
+            with self.assertRaises(urllib.error.URLError) as error:
+                self.runner.execute()
+        self.assertIs(error.exception, refused)
 
     def test_other_errors_after_a_recorded_pass_still_fail(self):
         self.refused_after_final_screenshot()

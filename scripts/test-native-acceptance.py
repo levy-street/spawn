@@ -683,7 +683,11 @@ class FixtureBoundaries(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-    def configure_boot(self, *relaunched_boots):
+    def configure_boot(
+        self,
+        *relaunched_boots,
+        error="ControlUnanswered: Acceptance control /__acceptance/device got no answer",
+    ):
         # Hosted evidence: the app's device request outlasted its 15 s limit,
         # the fixture answered it after 20 s, and the first boot report failed.
         self.configure_suite()
@@ -691,10 +695,7 @@ class FixtureBoundaries(unittest.IsolatedAsyncioTestCase):
         self.fixture.phase = "ready"
         self.fixture.source_clean = True
         self.fixture.health = AsyncMock(return_value={"ready": True})
-        self.record_boot(
-            "failed", "first-launch",
-            error="ControlUnanswered: Acceptance control /__acceptance/device got no answer",
-        )
+        self.record_boot("failed", "first-launch", error=error)
         later = list(relaunched_boots)
 
         async def command(action, payload=None, **kwargs):
@@ -732,6 +733,31 @@ class FixtureBoundaries(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.relaunches()), 1)
         report = json.loads((self.fixture.output / "evidence.json").read_text())
         self.assertEqual(report["failure_reason"], "native app boot failed")
+
+    async def test_a_product_boot_error_is_not_relaunched_and_fails_at_once(self):
+        # A relaunch keeps storage and takes the restored-login path, so it
+        # could pass a fault only a first launch reaches.
+        for error in (
+            "Error: Authenticated app did not initialize.",
+            "Error: Fixture candidate differs from the embedded native candidate.",
+            "Error: Acceptance control /__acceptance/device: 503",
+        ):
+            with self.subTest(error=error):
+                self.configure_boot(("passed", "second-launch"), error=error)
+                with self.assertRaisesRegex(AssertionError, "native app boot failed"):
+                    await asyncio.wait_for(suite.exercise(self.fixture), 5)
+                self.assertEqual(self.relaunches(), [])
+                report = json.loads((self.fixture.output / "evidence.json").read_text())
+                self.assertNotIn("boot_relaunched_after", report)
+                self.fixture.events.clear()
+
+    async def test_the_report_names_its_fixture_run(self):
+        self.configure_boot(("passed", "second-launch"))
+        self.fixture.args.transport = "direct"
+        with self.assertRaisesRegex(AssertionError, "direct-only smoke"):
+            await asyncio.wait_for(suite.exercise(self.fixture), 5)
+        report = json.loads((self.fixture.output / "evidence.json").read_text())
+        self.assertEqual(report["run_id"], self.fixture.run_id)
 
     async def test_a_relaunch_that_never_boots_fails_inside_the_same_budget(self):
         self.configure_boot()

@@ -141,7 +141,9 @@ daemon has 180 seconds to register: on the macOS runner it spends half a
 minute hashing the unoptimized pair into its release store before its first
 log line, and the lifecycle log records how long it took.
 After fixture readiness, native app boot has a separate 180-second budget;
-a failed first boot report gets one relaunch inside it.
+a first boot that failed only because a request to the fixture got no answer
+gets one relaunch inside it, and the release gate warns about it. Any other
+failed boot fails at once.
 The app retries an unanswered first bootstrap request (a refusal still fails
 at once); the last attempt is scheduled to start within 60 seconds of the
 first, and each attempt can wait out its 15-second request timeout, so
@@ -155,8 +157,9 @@ before the case fails; the suite cannot tell OS latency from app latency.
 `docs/NATIVE_ACCEPTANCE.md` has the rules.
 Fixture shutdown defers cancellation until worker/API cleanup and its evidence
 write finish; the workflow still enforces a bounded cleanup deadline. A
-runner refused by a fixture that has already recorded a passed verdict exits
-passed; refused without one, it fails.
+runner refused by a fixture that has already recorded, for its own run, a passed
+verdict and then passed cleanup (it waits up to 30 seconds for that record)
+exits passed; refused without both, it fails.
 
 Every workflow uses standard GitHub-hosted runners, as mapped in
 `docs/CI_RUNNERS.md`. `scripts/ci/check-hosted-runners.py` rejects paid runner

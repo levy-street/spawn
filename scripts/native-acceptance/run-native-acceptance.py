@@ -19,6 +19,10 @@ import uuid
 APP_ID = "dev.spawnd.acceptance"
 SIMULATOR_INSTALL_TIMEOUT_SECONDS = 600
 FIXTURE_START_TIMEOUT_SECONDS = 90
+# After a refused request, how long a recorded pass waits for the fixture
+# to record its cleanup, and how often the evidence is read meanwhile.
+CLEANUP_RECORD_TIMEOUT_SECONDS = 30
+CLEANUP_RECORD_POLL_SECONDS = 0.5
 DIAGNOSTIC_STREAM_LIMIT = 32_768
 ACCESSIBILITY_DUMP_LIMIT = 262_144
 
@@ -336,21 +340,32 @@ class Runner:
         final screenshot and `finish`, gives each of those 10 seconds, and then
         stops the fixture. A slow screenshot outlives that wait, so the runner's
         next request is refused although the suite has finished. Only a refused
-        connection, with a completed verdict for this candidate, counts here.
+        connection, with a completed verdict for this fixture run and
+        candidate, counts here; a pass counts once its cleanup is recorded.
         """
         reason = error.reason if isinstance(error, urllib.error.URLError) else error
         if not isinstance(reason, ConnectionRefusedError):
             return None
-        try:
-            evidence = json.loads((self.args.output / "evidence.json").read_text())
-        except (OSError, ValueError):
-            return None
-        if (not isinstance(evidence, dict)
-                or evidence.get("candidate_commit") != self.manifest["candidate_commit"]
-                or not evidence.get("completed_at")
-                or evidence.get("status") not in {"passed", "failed"}):
-            return None
-        return evidence["status"]
+        # The release gate also requires `cleanup_passed`, which the fixture
+        # records only after its API has stopped: a pass waits for it, and a
+        # cleanup failure rewrites the verdict as failed.
+        deadline = time.monotonic() + CLEANUP_RECORD_TIMEOUT_SECONDS
+        while True:
+            try:
+                evidence = json.loads((self.args.output / "evidence.json").read_text())
+            except (OSError, ValueError):
+                return None
+            if (not isinstance(evidence, dict)
+                    or evidence.get("run_id") != self.ready["runId"]
+                    or evidence.get("candidate_commit") != self.manifest["candidate_commit"]
+                    or not evidence.get("completed_at")
+                    or evidence.get("status") not in {"passed", "failed"}):
+                return None
+            if evidence["status"] == "failed" or evidence.get("cleanup_passed") is True:
+                return evidence["status"]
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(CLEANUP_RECORD_POLL_SECONDS)
 
     def collect_logs(self) -> None:
         try:
