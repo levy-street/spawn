@@ -28,7 +28,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
-import { ConnectingOverlay, RESTART_HINT } from "@/components/terminal/ConnectingOverlay";
+import {
+  ConnectingOverlay,
+  RESTART_HINT,
+  ReconnectBanner,
+} from "@/components/terminal/ConnectingOverlay";
 import type { SessionConnectionInfo } from "@/components/terminal/ConnectionChip";
 import {
   LiveTerminalWriteBuffer,
@@ -260,6 +264,10 @@ export interface TerminalProps {
    *  takes control, so it can't disturb another client. Re-activating it
    *  focuses its view within the owning device and fits its container. Default true. */
   active?: boolean;
+  /** The server has answered that this session does not exist: it was
+   *  deleted, here or on another device. Nothing attaches to it again; the
+   *  pool lets go of the terminal once no pane shows it. Default false. */
+  sessionGone?: boolean;
   /** Live transport snapshot (path kind, RTT) for connection indicators. */
   onConnectionInfo?: (info: SessionConnectionInfo) => void;
   onExit?: (exitCode: number | null, signal: string | null) => void;
@@ -286,6 +294,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     onDisplayControl,
     onConnectionInfo,
     active = true,
+    sessionGone = false,
     onExit,
     onAgentNotice,
   },
@@ -1420,6 +1429,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     sessionStatus: sessionIdentityQuery.data,
     enabled:
       socketWanted &&
+      !sessionGone &&
       daemonConnection !== null &&
       sessionIdentityQuery.data?.status !== "exited" &&
       sessionIdentityQuery.data?.status !== "killed",
@@ -3850,13 +3860,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
         </div>
       )}
       {showReconnectBanner && socket.state !== "unauthorized" && socket.state !== "disabled" && (
-        <div
-          role="status"
-          data-testid="terminal-reconnect-banner"
-          className="pointer-events-none absolute inset-x-2 top-2 z-20 rounded-md border border-warning/45 bg-background/95 px-3 py-2 text-center text-xs text-foreground shadow-lg backdrop-blur"
-        >
-          Connection paused. Your terminal output is still available to copy.
-        </div>
+        <ReconnectBanner notRunningNotice={notRunningNotice} />
       )}
       {(uploadReconciliations.length > 0 || uploadReconciliationFault) && (
         <div
