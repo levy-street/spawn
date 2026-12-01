@@ -257,9 +257,10 @@ A phone connection that has been ready is not given up when its quick
 reconnects are spent: it tries every five minutes while in the foreground and
 the host is listed online, and at once on Retry, when the host comes online,
 when the network changes or when approval is reconfirmed. A network change
-during its quick reconnects also makes the next one at once, in the
-foreground, rather than asking the phone's worker to restart a peer it no
-longer holds. A first connection never answered, a tool's own channel, and the
+during its quick reconnects also makes the next one at once, under the same
+conditions and at most once every 30 seconds, rather than asking the phone's
+worker to restart a peer it no longer holds; nor does a change while an
+attempt is still signalling reach the worker. A first connection never answered, a tool's own channel, and the
 failures that always ended a connection still fail.
 
 Each host has one reconnect state and retry action, shown where that host

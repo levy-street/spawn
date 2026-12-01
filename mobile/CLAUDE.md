@@ -75,8 +75,8 @@ scripts/, docs/   build helpers and app-specific notes
   iOS simulator and Android emulator acceptance job. Besides the local Expo Go
   screenshot tour (`run-verify.sh`, `flows/`), `e2e/` keeps only what enters or
   builds that job's app: the controller, the RTC observation hook,
-  `prepare-native-acceptance.mjs`, `instrument-worker.mjs` and
-  `build-native-acceptance.sh`. The controller and RTC observation hook enter only a
+  `prepare-native-acceptance.mjs`, `instrument-worker.mjs` with its test
+  `instrument-worker.test.mjs`, and `build-native-acceptance.sh`. The controller and RTC observation hook enter only a
   disposable build copy, using the actual app providers and native WebViews.
   Opening measurements separate renderer, channel, replay paint and confirmed
   input readiness for never-viewed and reopened sessions on a ready parent.
@@ -169,11 +169,14 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   of the waiting attempt and only in the foreground for a host listed online,
   do the host being listed online again, a network change and a reconfirmed
   approval. A network change while waiting for a quick reconnect likewise makes
-  it now, in the foreground only; the worker holds no peer then and is never
-  asked to restart one (`networkChanged`). On a connected peer a network change
-  is still an ICE restart. A first connection that was never answered still fails after 25
-  seconds, a host tool's own channel that cannot be restored still fails, and
-  what always failed at once still does: the signalling socket failing or the
+  it now, under the same conditions and at most once every 30 seconds per
+  connection. While a connection waits to reconnect or is still signalling, the
+  worker holds no peer for that attempt and a network change never reaches it
+  (`networkChanged`); once the worker holds the attempt's peer (connecting or
+  ready), a network change is still an ICE restart. A first connection that
+  was never answered still fails after 25 seconds, a host tool's own channel
+  that cannot be restored still fails, and what always failed at once still
+  does: the signalling socket failing or the
   server signing this device out, a configuration, answer or hello that fails
   verification, a device the host has not approved, a host or server that must
   be updated, and any error the worker reports as not retryable. At the third

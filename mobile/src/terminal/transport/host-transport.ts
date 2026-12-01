@@ -113,6 +113,9 @@ const STALLED_AFTER_REBUILDS = 3;
  *  fails. A WebView created by an account switch can take most of a minute
  *  to load on a busy device (#201: 36 to 45 s on hosted simulators). */
 const WORKER_DOCUMENT_TIMEOUT_MS = 60_000;
+/** A network change makes a waiting quick reconnect attempt early at most
+ *  this often per connection. */
+const EARLY_ATTEMPT_FLOOR_MS = 30_000;
 /** A timer this much past its time was held by a suspended app, not slow. */
 const SUSPENDED_TIMER_SLACK_MS = 5_000;
 const CONNECTION_LOST: TransportError = {
@@ -241,6 +244,8 @@ class WebViewHostTransport implements StreamingHostTransport {
    *  until the connection is ready again or the owner retries it. */
   #slow = false;
   #listedOnline = true;
+  /** When a network change last made a waiting quick reconnect attempt early. */
+  #earlyAttemptAt: number | null = null;
   /** The person has been told SPAWN D cannot open terminals on this host.
    *  Ready does not end that (a peer whose channels do not open is ready
    *  too); a channel opening does, as the worker reports it. Kept across
@@ -381,17 +386,27 @@ class WebViewHostTransport implements StreamingHostTransport {
     if (this.parent) return;
     // Waiting for its next slow attempt the worker holds no peer to restart
     // (asked to, it would only report one closed): a new network is a reason
-    // to try now instead. A slow attempt still signalling has no peer either,
-    // and will offer one on whatever network there is now: it is left alone,
-    // where a restart request would end it and wait five minutes more.
-    if (this.#tryNowIfWaiting() || (this.#slow && this.#state === "signalling")) return;
-    // Waiting for its next quick attempt it holds no peer either: asked to
-    // restart one, the worker reports "RTCPeerConnection closed before the
-    // session retired.", which the host card would show until the attempt.
-    // The new network is a reason to make that attempt now, in the
-    // foreground; in the background the wait stands.
-    if (this.#state === "reconnecting" && this.#reconnectTimer !== null) {
-      if (this.#isForeground()) {
+    // to try now instead. An attempt still signalling, quick or slow, first
+    // or not, has no peer either: native leaves signalling when it sends the
+    // worker `connect`, before the worker makes the attempt's peer. Asked to
+    // restart one, the worker would report "RTCPeerConnection closed before
+    // the session retired." and end the attempt. It is left alone, to offer
+    // a peer on whatever network there is then, or to fail by its own connect
+    // deadline, as with no network event.
+    if (this.#tryNowIfWaiting() || this.#state === "signalling") return;
+    // Waiting for its next quick attempt the worker holds no peer either. The
+    // new network is a reason to make that attempt now, where a slow one may
+    // be made (in the foreground, for a host listed online), and at most once
+    // every EARLY_ATTEMPT_FLOOR_MS: a flapping network must not open a
+    // signalling socket at every change. Otherwise the wait stands.
+    if (this.#state === "reconnecting") {
+      const now = Date.now();
+      if (
+        this.#reconnectTimer !== null &&
+        this.#mayTrySlowly() &&
+        (this.#earlyAttemptAt === null || now - this.#earlyAttemptAt >= EARLY_ATTEMPT_FLOOR_MS)
+      ) {
+        this.#earlyAttemptAt = now;
         this.#clearReconnectTimer();
         this.#reconnect();
       }
@@ -1794,12 +1809,8 @@ class WebViewHostTransport implements StreamingHostTransport {
   /** Slow attempts happen only while someone could be waiting for them: the
    *  app is in the foreground and the server lists the host as online. */
   #mayTrySlowly(): boolean {
-    return this.#isForeground() && this.#listedOnline;
-  }
-
-  #isForeground(): boolean {
     const foreground = this.options.isForeground ?? (() => AppState.currentState !== "background");
-    return foreground();
+    return foreground() && this.#listedOnline;
   }
 
   /**
