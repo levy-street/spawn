@@ -196,6 +196,12 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   Root initialization waits for the owning WebView document to load, including
   early approval/pin-change retries. A retired document rejects its readiness
   waiters; a stale owner's load event cannot activate a replacement worker.
+  The root's signalling socket opens before that document loads, and an
+  account switch on a busy phone can keep it loading for most of a minute
+  (#201): until the worker has started, no signalling frame (the server's
+  25-second keepalive among them) is sent to it. A root whose document has
+  not loaded a minute after it was prepared fails with "Terminal worker
+  document is not ready."
   Native acceptance selects an iPhone runtime matching the active Xcode simulator
   SDK; an explicit `--device UUID` opts into another installed runtime.
   Identity retirement repeats five account-switch round trips with live WebViews,

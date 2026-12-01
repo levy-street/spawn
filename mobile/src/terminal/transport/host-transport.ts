@@ -15,6 +15,7 @@ import {
   type NativeToWorkerMessage,
   parseWorkerMessage,
   TERMINAL_BRIDGE_VERSION,
+  WORKER_NOT_READY_MESSAGE,
   type WorkerToNativeMessage,
 } from "@/terminal/transport/bridge";
 import {
@@ -108,6 +109,10 @@ const SLOW_RETRY_MS = 5 * 60_000;
 /** Replacements in a row, without a working connection, at which the person
  *  is told that SPAWN D cannot open terminals on the host. */
 const STALLED_AFTER_REBUILDS = 3;
+/** How long a connection waits for its worker's document to load before it
+ *  fails. A WebView created by an account switch can take most of a minute
+ *  to load on a busy device (#201: 36 to 45 s on hosted simulators). */
+const WORKER_DOCUMENT_TIMEOUT_MS = 60_000;
 const CONNECTION_LOST: TransportError = {
   code: "connection_lost",
   message: "The host connection was lost. Retry the request when it reconnects.",
@@ -214,6 +219,7 @@ class WebViewHostTransport implements StreamingHostTransport {
   #prepareEpoch = 0;
   #pinUnsubscribe: (() => void) | null = null;
   #preparePromise: Promise<void> | null = null;
+  #documentTimer: ReturnType<typeof setTimeout> | null = null;
   #workerStarted = false;
   #cachedConfig: CachedRtcConfig | null = null;
   #activeRtcSessionId: string | null = null;
@@ -316,12 +322,47 @@ class WebViewHostTransport implements StreamingHostTransport {
     this.#setState("signalling");
     this.#loadEndorsements(this.#preflightTrust());
     this.#startSignal();
+    this.#awaitWorkerDocument(epoch);
     this.#preparePromise = browserIdentityWire().then(async (browserKey) => {
       await verifyDaemonHost(this.hostId, this.options.hostIdentityPublicKey);
       if (epoch === this.#prepareEpoch) this.#browserKey = browserKey;
     });
     // prepare can start before the WebView loads; open observes the rejection.
     void this.#preparePromise.catch(() => {});
+  }
+
+  /**
+   * The signalling socket opens before the worker's document has loaded, and
+   * can be open a long time before it does (#201). Meanwhile no frame goes to
+   * the worker (`#handleSignalFrame`) and `open` waits for the document. One
+   * that has not loaded within WORKER_DOCUMENT_TIMEOUT_MS fails the
+   * connection with the bridge's own words.
+   */
+  #awaitWorkerDocument(epoch: number): void {
+    const { bridge } = this.options;
+    if (!bridge.whenReady) return;
+    this.#clearDocumentTimer();
+    const timer = setTimeout(() => {
+      if (this.#documentTimer !== timer) return;
+      this.#documentTimer = null;
+      if (epoch !== this.#prepareEpoch || this.#workerStarted) return;
+      this.#fail("worker_not_ready", WORKER_NOT_READY_MESSAGE);
+    }, WORKER_DOCUMENT_TIMEOUT_MS);
+    this.#documentTimer = timer;
+    // A retired document rejects; whoever retired it closed this connection
+    // first, which clears the timer.
+    bridge.whenReady().then(
+      () => {
+        if (this.#documentTimer === timer) this.#clearDocumentTimer();
+      },
+      () => {},
+    );
+  }
+
+  #clearDocumentTimer(): void {
+    if (this.#documentTimer === null) return;
+    clearTimeout(this.#documentTimer);
+    this.#documentTimer = null;
   }
 
   networkChanged(): void {
@@ -474,6 +515,7 @@ class WebViewHostTransport implements StreamingHostTransport {
     this.#parentUnsubscribe?.();
     this.#parentUnsubscribe = null;
     this.#clearConnectWatchdog();
+    this.#clearDocumentTimer();
     this.#clearReconnectTimer();
     this.#connectDeadline = null;
     // Reopening (Retry, or coming back to the foreground) starts a fresh
@@ -1302,6 +1344,12 @@ class WebViewHostTransport implements StreamingHostTransport {
           protocolVersion: 2,
         },
       );
+      // A worker that has not started has no peer for a frame to belong to:
+      // its document may still be loading, and the server's 25-second
+      // keepalive sent to it failed the connection for good (#201). Once the
+      // document is ready, `open` gives it `init`, then `connect` with the
+      // cached configuration: nothing it needs is lost.
+      if (!this.#workerStarted) return;
       this.#send({
         v: TERMINAL_BRIDGE_VERSION,
         type: "signal-frame",
