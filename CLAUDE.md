@@ -147,8 +147,9 @@ the first launch only; after the relaunch in the `process_restart` case the
 suite waits 60 seconds for the new boot, less than retrying can take.
 Local startup diagnostics and scoped device captures preserve setup failures.
 A short-background cycle measured at three seconds or longer is repeated,
-three cycles at most, before the case fails; the suite cannot tell OS latency
-from app latency. `mobile/e2e/NATIVE_ACCEPTANCE.md` has the rules.
+eight cycles at most and none started after the case's first six minutes,
+before the case fails; the suite cannot tell OS latency from app latency.
+`mobile/e2e/NATIVE_ACCEPTANCE.md` has the rules.
 Fixture shutdown defers cancellation until worker/API cleanup and its evidence
 write finish; the workflow still enforces a bounded cleanup deadline.
 

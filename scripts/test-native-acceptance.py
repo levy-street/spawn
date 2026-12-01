@@ -40,12 +40,15 @@ suite = load("native-acceptance-suite")
 class ShortBackgroundAttempts(unittest.IsolatedAsyncioTestCase):
     """An over-long cycle is an unmet precondition; a short one is the verdict."""
 
-    def cycles(self, *results):
+    def cycles(self, *results, seconds=1.0):
+        # Each cycle advances self.clock by `seconds` of simulated wall time.
         script = list(results)
         calls = []
+        self.now = 0.0
 
         async def cycle():
             calls.append(len(calls) + 1)
+            self.now += seconds
             result = script.pop(0)
             if isinstance(result, BaseException):
                 raise result
@@ -58,6 +61,14 @@ class ShortBackgroundAttempts(unittest.IsolatedAsyncioTestCase):
             }
 
         return cycle, calls
+
+    def clock(self):
+        return self.now
+
+    def test_budget_is_eight_attempts_and_six_minutes(self):
+        self.assertEqual(suite.BACKGROUND_GRACE_MS, 3000)
+        self.assertEqual(suite.SHORT_BACKGROUND_ATTEMPTS, 8)
+        self.assertEqual(suite.SHORT_BACKGROUND_BUDGET_SECONDS, 360)
 
     async def test_over_long_cycle_is_repeated_and_every_measurement_recorded(self):
         # The app retired its parent after 3.6 s, as it should: not a verdict.
@@ -74,10 +85,25 @@ class ShortBackgroundAttempts(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_a_late_short_cycle_that_kept_its_parent_passes(self):
+        long = [(3005.0, False), (3094.0, True), (4389.0, False), (10292.0, False), (3528.0, False)]
+        cycle, calls = self.cycles(*long, (2450.0, True), (812.0, True), seconds=40)
+        result = await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(result["measured_background_ms"], 2450.0)
+        self.assertEqual(
+            [item["measured_background_ms"] for item in result["background_attempts"]],
+            [3005.0, 3094.0, 4389.0, 10292.0, 3528.0, 2450.0],
+        )
+        self.assertEqual(
+            [item["within_grace"] for item in result["background_attempts"]],
+            [False, False, False, False, False, True],
+        )
+
     async def test_first_short_cycle_that_retires_the_parent_fails_without_a_retry(self):
         cycle, calls = self.cycles((900.0, False), (900.0, True))
         with self.assertRaisesRegex(
-            AssertionError, r"retired the parent \(attempt 1 of 3; measured 900 ms\)"
+            AssertionError, r"retired the parent \(attempt 1 of 8; measured 900 ms\)"
         ):
             await suite.short_background(cycle)
         self.assertEqual(calls, [1])
@@ -85,18 +111,56 @@ class ShortBackgroundAttempts(unittest.IsolatedAsyncioTestCase):
     async def test_short_cycle_after_an_over_long_one_is_still_judged(self):
         cycle, calls = self.cycles((3646.0, False), (812.0, False), (700.0, True))
         with self.assertRaisesRegex(
-            AssertionError, r"retired the parent \(attempt 2 of 3; measured 3646, 812 ms\)"
+            AssertionError, r"retired the parent \(attempt 2 of 8; measured 3646, 812 ms\)"
         ):
             await suite.short_background(cycle)
         self.assertEqual(calls, [1, 2])
 
-    async def test_no_short_cycle_fails_after_the_bounded_attempts(self):
-        cycle, calls = self.cycles((3646.0, False), (3100.0, False), (4200.0, False), (1.0, True))
+    async def test_a_late_short_cycle_that_retired_its_parent_fails_at_once(self):
+        long = [(3646.0, False), (3100.0, True), (4200.0, False), (3001.0, False)]
+        cycle, calls = self.cycles(*long, (812.0, False), (700.0, True), seconds=40)
         with self.assertRaisesRegex(
             AssertionError,
-            r"exceeded the grace interval on all 3 attempts \(measured 3646, 3100, 4200 ms\)",
+            r"retired the parent \(attempt 5 of 8; measured 3646, 3100, 4200, 3001, 812 ms\)$",
         ):
-            await suite.short_background(cycle)
+            await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3, 4, 5])
+
+    async def test_no_short_cycle_fails_after_the_bounded_attempts(self):
+        long = [3646.0, 3100.0, 4200.0, 3005.0, 3094.0, 4389.0, 10292.0, 3528.0]
+        cycle, calls = self.cycles(*[(value, False) for value in long], (1.0, True), seconds=40)
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"exceeded the grace interval on all 8 attempts "
+            r"\(measured 3646, 3100, 4200, 3005, 3094, 4389, 10292, 3528 ms\)$",
+        ):
+            await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3, 4, 5, 6, 7, 8])
+
+    async def test_the_clock_ends_the_case_before_the_attempt_count(self):
+        # Each cycle takes 100 s; none starts once 360 s have passed.
+        long = [(3646.0, False), (3100.0, False), (4200.0, False), (3005.0, False)]
+        cycle, calls = self.cycles(*long, (812.0, True), seconds=100)
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"exceeded the grace interval on all 4 attempts "
+            r"\(measured 3646, 3100, 4200, 3005 ms\); "
+            r"its 360 s budget was spent after 400 s$",
+        ):
+            await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3, 4])
+
+    async def test_a_cycle_under_way_when_the_budget_runs_out_is_still_judged(self):
+        # The third cycle starts at 240 s and ends at 360 s, the budget.
+        cycle, calls = self.cycles((3646.0, False), (3100.0, False), (812.0, True), seconds=120)
+        result = await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(result["measured_background_ms"], 812.0)
+        cycle, calls = self.cycles((3646.0, False), (3100.0, False), (812.0, False), seconds=120)
+        with self.assertRaisesRegex(
+            AssertionError, r"retired the parent \(attempt 3 of 8; measured 3646, 3100, 812 ms\)$"
+        ):
+            await suite.short_background(cycle, clock=self.clock)
         self.assertEqual(calls, [1, 2, 3])
 
     async def test_a_failure_inside_an_over_long_cycle_is_not_retried(self):
@@ -115,7 +179,7 @@ class ShortBackgroundAttempts(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaisesRegex(
             AssertionError,
-            r"did not recover on one measured peer \(attempt 2 of 3; "
+            r"did not recover on one measured peer \(attempt 2 of 8; "
             r"earlier cycles measured 3646 ms\)",
         ):
             await suite.short_background(cycle)

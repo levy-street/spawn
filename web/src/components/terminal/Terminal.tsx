@@ -28,13 +28,18 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
-import { ConnectingOverlay, RESTART_HINT } from "@/components/terminal/ConnectingOverlay";
+import {
+  ConnectingOverlay,
+  RESTART_HINT,
+  ReconnectBanner,
+} from "@/components/terminal/ConnectingOverlay";
 import type { SessionConnectionInfo } from "@/components/terminal/ConnectionChip";
 import {
   LiveTerminalWriteBuffer,
   PostRenderLiveWriteBuffer,
 } from "@/components/terminal/live-write-buffer";
 import { createRitualSpinner } from "@/components/terminal/ritual-spinner.mjs";
+import { sessionSocketEnabled } from "@/components/terminal/session-socket-enabled";
 import { socketAcceptingInput } from "@/components/terminal/terminal-input";
 import { openTerminalLink } from "@/components/terminal/terminal-link";
 import { type UploadTrack, uploadRatio } from "@/components/terminal/upload-progress";
@@ -61,6 +66,7 @@ import {
 import { type Host, hosts, type Session, sessions } from "@/lib/api";
 import { cachedListItem } from "@/lib/cached-list-item";
 import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
+import { holdInFlight } from "@/lib/in-flight";
 import { appleArrowBytes, detectAppleModifiers } from "@/lib/keyboard-chords";
 import { DirectSessionUploadError } from "@/lib/session-ctl";
 import { paneSizing } from "@/lib/terminal-grid";
@@ -260,6 +266,10 @@ export interface TerminalProps {
    *  takes control, so it can't disturb another client. Re-activating it
    *  focuses its view within the owning device and fits its container. Default true. */
   active?: boolean;
+  /** The server has answered that this session does not exist: it was
+   *  deleted, here or on another device. Nothing attaches to it again; the
+   *  pool lets go of the terminal once no pane shows it. Default false. */
+  sessionGone?: boolean;
   /** Live transport snapshot (path kind, RTT) for connection indicators. */
   onConnectionInfo?: (info: SessionConnectionInfo) => void;
   onExit?: (exitCode: number | null, signal: string | null) => void;
@@ -286,6 +296,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     onDisplayControl,
     onConnectionInfo,
     active = true,
+    sessionGone = false,
     onExit,
     onAgentNotice,
   },
@@ -628,6 +639,10 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
   const [uploadReconciliationFault, setUploadReconciliationFault] = useState<string | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  // Attachments waiting to go with the next prompt are input a reload of the
+  // page would lose: they count as in flight (`lib/in-flight.ts`).
+  const holdingAttachments = pendingAttachments.length > 0;
+  useEffect(() => (holdingAttachments ? holdInFlight() : undefined), [holdingAttachments]);
   // Byte progress of every upload in flight, keyed by upload id. Drives the
   // hairline across the top of the terminal; see UploadProgressBar.
   const [uploadTracks, setUploadTracks] = useState<Record<string, UploadTrack>>({});
@@ -1423,11 +1438,12 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     connection: daemonConnection,
     sessionId,
     sessionStatus: sessionIdentityQuery.data,
-    enabled:
-      socketWanted &&
-      daemonConnection !== null &&
-      sessionIdentityQuery.data?.status !== "exited" &&
-      sessionIdentityQuery.data?.status !== "killed",
+    enabled: sessionSocketEnabled({
+      wanted: socketWanted,
+      sessionGone,
+      connected: daemonConnection !== null,
+      status: sessionIdentityQuery.data?.status,
+    }),
     initialSize: socketInitialSize,
     onData: (bytes, dcOffsetAfter) => {
       if (typeof dcOffsetAfter === "number") {
@@ -3859,13 +3875,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
         </div>
       )}
       {showReconnectBanner && socket.state !== "unauthorized" && socket.state !== "disabled" && (
-        <div
-          role="status"
-          data-testid="terminal-reconnect-banner"
-          className="pointer-events-none absolute inset-x-2 top-2 z-20 rounded-md border border-warning/45 bg-background/95 px-3 py-2 text-center text-xs text-foreground shadow-lg backdrop-blur"
-        >
-          Connection paused. Your terminal output is still available to copy.
-        </div>
+        <ReconnectBanner notRunningNotice={notRunningNotice} />
       )}
       {(uploadReconciliations.length > 0 || uploadReconciliationFault) && (
         <div

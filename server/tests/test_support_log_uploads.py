@@ -53,7 +53,7 @@ def bundle_entries(store):
 
 
 @pytest_asyncio.fixture
-async def app(app, tmp_path, monkeypatch, sansio_launch):
+async def app(app, tmp_path, monkeypatch):
     # The shared fixture owns the database. These tests drive retention explicitly.
     monkeypatch.setattr(main, "init_engine", Mock())
     monkeypatch.setattr(main, "dispose_engine", AsyncMock())

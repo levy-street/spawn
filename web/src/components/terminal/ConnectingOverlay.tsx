@@ -359,6 +359,31 @@ export function ConnectingOverlay({
   );
 }
 
+/**
+ * What a terminal that has drawn output says while its channel is down: a
+ * strip across the top that leaves the output under it to be read and
+ * copied, which is why it never takes the pointer.
+ *
+ * "Connection paused" reads as something that will pass. When the host's
+ * answer for this run is that it does not run the session, it will not pass
+ * without Restart, so the strip says that instead (#190), rather than
+ * covering the corner chip that said it. Required, null when there is no such
+ * answer, so a caller cannot leave it out.
+ */
+export function ReconnectBanner({ notRunningNotice }: { notRunningNotice: string | null }) {
+  return (
+    <div
+      role="status"
+      data-testid="terminal-reconnect-banner"
+      className="pointer-events-none absolute inset-x-2 top-2 z-20 rounded-md border border-warning/45 bg-background/95 px-3 py-2 text-center text-xs text-foreground shadow-lg backdrop-blur"
+    >
+      {notRunningNotice
+        ? `${notRunningNotice} ${RESTART_HINT}`
+        : "Connection paused. Your terminal output is still available to copy."}
+    </div>
+  );
+}
+
 function Endpoint() {
   return <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/60" />;
 }

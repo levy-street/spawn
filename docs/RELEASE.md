@@ -156,6 +156,26 @@ so if the manifest still holds a build speaking the old name, every daemon in
 the field spends its retry loop downloading a build that is refused just the
 same.
 
+A browser tab left open across releases also reloads itself, and that is not
+a forced update. A page that has known for six hours that the server's web
+build is not its own, has been hidden for five minutes and has nothing of its
+own in flight (an upload, a download, a preview, a launch waiting to be typed,
+an unanswered change, an open dialog or typed text) reloads after a random
+wait of up to five minutes and a fresh check (`web/src/lib/quiet-reload.ts`),
+so old page code does not outlive its fixes for days. The page that reloads
+is never one a person is looking at, and its screen is never taken: shown, it
+gets the ordinary dialog instead. Another tab of the same browser can notice
+it. When the reloading page owns a host's connection for the browser, the
+other tabs lose that connection for one fresh connect, and their terminals
+reattach on their own. Two things bound that: such a page counts as busy
+while any tab's channel on its connection has carried data in the last 30
+seconds, so a transfer that keeps moving is not cut (one that sits silent
+for longer than that still can be), and it waits 10 to 15 minutes where
+the others wait up to five, so the stale tabs that own nothing reload first
+and the connection usually passes to a tab already on the new code or one
+a person is looking at: one drop, not one per stale tab. A protocol bump
+remains the only forced update.
+
 ## Signed daemon releases
 
 Every daemon release has two public metadata files:
@@ -1725,10 +1745,10 @@ default-false `hosts.support_log_capable` column. Old server code tolerates all
 three additions. Leave `SPAWN_SUPPORT_LOG_DIR` unset to keep support logs off.
 To switch them on, create an empty private directory (mode 0700) on local
 disk outside the checkout and database backups. Set `SPAWN_SUPPORT_LOG_DIR` to
-its absolute path, add `--ws websockets-sansio` to the server launch command,
-and restart the server. This backend can answer a daemon Ping while an
-application write is paused without closing the connection.
-Startup checks the launch flag before a worker checks the directory's locking
+its absolute path and restart the server. The launch command stays as it is,
+on uvicorn's default websocket implementation; issue #197 records why support
+logs need no other.
+At startup a worker checks the directory's locking
 and writing. A failure logs one error and keeps storage
 off for that lifespan. The apps still need to sign the owner's statement before
 collection is possible. Read the support log section of `docs/TRUST.md` before

@@ -163,6 +163,14 @@ arrived. The task tries that one failure again (issue #170, below). Any other
 failure for a release is not offered to the host again until its owner chooses
 Try again or a newer release is published.
 
+A daemon that registers on the tree its row names (`update_tree`) settles the
+update whatever the row says: the activation write clears the state, its text,
+the tree and the offer time. A daemon still downloading when the release's own
+server restart made it reconnect registers once on its old build, which marks
+the update failed, and then on the new build, which clears it (#191). A
+registration on any other tree marks an update in progress as failed and
+leaves every other row as it is.
+
 On a poll that makes no release pass, the task looks for an interrupted
 update to try again. It does so only for a host whose row says exactly: failed,
 "restarted on the previous binary", for the active release's tree, owned by
@@ -170,9 +178,9 @@ the connection the daemon is on now; whose last offer (`update_requested_at`,
 which every offer sets) is at least an hour old; and whose daemon is still
 behind that release, can update itself and has no mismatched worker pair, with
 automatic updates on. The owner check means only that this connection now owns
-the row. Registration stamps its own connection on the row and leaves a failed
-row's update fields alone, so a failure recorded on any earlier connection is
-tried again too. That connection must have been seen by the task's polls for
+the row. Registration stamps its own connection on the row and, from a daemon
+on any tree but the one the row names, leaves a failed row's update fields
+alone, so a failure recorded on any earlier connection is tried again too. That connection must have been seen by the task's polls for
 sixteen minutes without a break. The task keeps those first-seen times itself,
 in memory, so a connection that drops and returns starts again. An earlier
 attempt on the machine can take about fifteen and a half minutes of the
@@ -293,8 +301,8 @@ The pump skips connections whose send lock is held or has waiters. Each
 support send has a 250 ms deadline on that lock. A timeout makes the pump
 resend the current statement on a later pass. An ordinary frame can lose up
 to 250 ms of its two-second deadline waiting for a support send to release the
-lock. The installed sans-I/O backend can leave both frames buffered in the
-transport after their sends return.
+lock. Either frame can remain buffered in the transport after its send
+returns or times out.
 
 Next the pump cancels open requests for accounts whose sharing is off. It then
 checks pending requests against the enabled statement sent on this connection.
@@ -370,10 +378,10 @@ to a dispatched collection.
 `SPAWN_SUPPORT_LOG_DIR` is unset by default. Unset means 404 without reading
 the body, no support file access and no sweep task. To switch on, create an
 empty private directory on local disk outside the checkout and database backups,
-set `SPAWN_SUPPORT_LOG_DIR` to its absolute path, add `--ws websockets-sansio` to the
-server launch command, and restart. This backend writes an automatic Pong
-without competing with a paused application write for a drain waiter.
-Startup checks the launch arguments before a worker prepares the directory
+set `SPAWN_SUPPORT_LOG_DIR` to its absolute path, and restart. The launch command
+keeps uvicorn's default websocket implementation; issue #197 records why support
+logs need no other.
+At startup a worker prepares the directory
 with mode 0700 and checks locking and writing. Under the directory lock, the server marks a
 new or empty directory with the extended attribute `user.spawnd.support-log-store`,
 version `v1`. A populated unmarked directory, including a legacy store, is

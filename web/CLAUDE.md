@@ -66,6 +66,28 @@ area and must not be reintroduced through a public demo route.
   focused terminal is the exact bug that module exists to prevent, and the
   same file states the arrow sequences the terminal sends for itself, because
   xterm.js's own platform detection is wrong inside this bundle.
+- The release watcher (`components/release/ReleaseWatcher.tsx`) checks
+  `/api/release` every five minutes, when the page is shown, on `online` and on
+  `spawn:client-stale`. A page whose build is not the server's gets the
+  "SPAWN D has been updated" prompt (Later snoozes it for 30 minutes); a
+  protocol refusal gets the forced update's full-screen countdown, the only
+  update ever forced. A page nobody is looking at reloads itself instead
+  (`lib/quiet-reload.ts`), only when it has known for six hours that it is
+  behind, has been hidden for five minutes, has nothing in flight, a fresh
+  check still says so, it is not itself a reload that did not change the
+  build (the latch the forced path shares), and after a random wait of up to
+  five minutes; the reload is called off if the page is shown while the
+  service worker updates. A snooze does not stop it; being shown does. What a
+  reload would lose is known in one place, `lib/in-flight.ts`: code that runs
+  a transfer or holds input a person has not sent counts there, with
+  `holdInFlight` in a `try`/`finally` or `askInFlight` where it already keeps
+  its own account. A new kind of transfer, or a new place that holds unsent
+  input outside a dialog or text field, adds itself there. Other tabs of the
+  browser do notice when the reloading page owns a host's connection: they
+  lose it for one fresh connect. So an owner (`SharedDaemonConnection`, via
+  `askOwnsConnection`) counts as busy while any tab's channel on it has
+  carried data within `RETIRE_QUIET_MS`, and waits 10 to 15 minutes where the
+  others wait 0 to 5, so it reloads after the stale tabs that own nothing.
 - A websocket change: the subprotocol names in `src/lib/ws.ts` and
   `src/lib/alerts.ts` (`spawn.v3`, `spawn.alerts.v1`) are the compatibility
   contract with the server, not a version — a server that requires a different

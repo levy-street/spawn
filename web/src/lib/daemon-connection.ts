@@ -6,6 +6,8 @@ import {
   RemoteDaemonChannel,
 } from "./daemon-channel";
 import type { HostControlClient, HostControlState } from "./hostControl";
+import { askInFlight } from "./in-flight";
+import { askOwnsConnection } from "./quiet-reload";
 import type { SignedRtcRefusalReason } from "./signed-rtc-trust";
 
 export interface DaemonSnapshot {
@@ -215,6 +217,14 @@ export class SharedDaemonConnection implements DaemonConnection {
   private scheduler = new DaemonSendScheduler();
   private heartbeat: ReturnType<typeof setInterval>;
   private closed = false;
+  // A quiet reload of this page (`lib/quiet-reload.ts`) would close every
+  // channel the owner relays, for every tab. While any of them has carried
+  // data within `RETIRE_QUIET_MS`, the quiet moment a retirement waits for,
+  // the page counts as busy; owning at all makes it reload after the others.
+  private readonly stopAskingInFlight = askInFlight(
+    () => this.root !== null && Date.now() - this.trafficAt < RETIRE_QUIET_MS,
+  );
+  private readonly stopTellingOwnership = askOwnsConnection(() => this.root !== null);
   private readonly onHide = () => this.relinquish();
   private readonly onShow = () => this.elect();
   // Shown again: renew the lease now, not on this tab's next timer, which a
@@ -349,6 +359,8 @@ export class SharedDaemonConnection implements DaemonConnection {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.stopAskingInFlight();
+    this.stopTellingOwnership();
     for (const channel of [...this.channels.values()]) channel.close();
     this.post({ type: "depart" });
     this.relinquish();

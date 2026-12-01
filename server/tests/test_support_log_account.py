@@ -89,16 +89,14 @@ async def clear_statement(owner):
         await db.commit()
 
 
-@pytest.mark.parametrize("disabled", ["unset", "unusable", "backend"])
+@pytest.mark.parametrize("disabled", ["unset", "unusable"])
 async def test_disabled_paths_match_master_unknown_path(server, tmp_path, monkeypatch, disabled):
     if disabled == "unset":
         monkeypatch.setattr(get_settings(), "support_log_dir", None)
-    elif disabled == "unusable":
+    else:
         file = tmp_path / "file"
         file.touch()
         monkeypatch.setattr(get_settings(), "support_log_dir", str(file))
-    else:
-        monkeypatch.setattr("sys.argv", ["server"])
     app = server()
     async with main.lifespan(app):
         assert not any("support-log" in p for p in app.openapi()["paths"])

@@ -17,7 +17,7 @@ import { incarnationKey, openIntent } from "@/components/terminal/incarnation";
 import { Terminal, type TerminalHandle } from "@/components/terminal/Terminal";
 import { pendingLaunch } from "@/components/workspace/pending-launch";
 import type { AgentNotice } from "@/lib/agent-notice";
-import { type Session, sessions } from "@/lib/api";
+import { ApiError, type Session, sessions } from "@/lib/api";
 import { cachedListItem } from "@/lib/cached-list-item";
 import type { DisplayControlState } from "@/lib/ws";
 
@@ -68,6 +68,8 @@ type PoolEntry = {
   handleRef: { current: TerminalHandle | null };
   token: symbol | null;
   lastAt: number;
+  /** The server has answered that this session does not exist. */
+  gone: boolean;
 };
 
 export function LiveTerminalProvider({ children }: { children: ReactNode }) {
@@ -121,7 +123,7 @@ export function LiveTerminalProvider({ children }: { children: ReactNode }) {
       if (!entry) {
         const host = document.createElement("div");
         host.style.display = "contents";
-        entry = { host, handleRef: { current: null }, token, lastAt: nextClock() };
+        entry = { host, handleRef: { current: null }, token, lastAt: nextClock(), gone: false };
         entriesRef.current.set(sessionId, entry);
         setWarmIds((ids) => (ids.includes(sessionId) ? ids : [...ids, sessionId]));
       }
@@ -134,14 +136,36 @@ export function LiveTerminalProvider({ children }: { children: ReactNode }) {
     [enforceLimit, nextClock],
   );
 
-  const release = useCallback((sessionId: string, token: symbol) => {
-    const entry = entriesRef.current.get(sessionId);
-    if (!entry || entry.token !== token) return; // superseded by a newer claim
-    entry.token = null;
-    const park = parkRef.current;
-    if (park && entry.host.parentElement !== park) park.appendChild(entry.host);
-    setClaimed((m) => (m[sessionId] ? { ...m, [sessionId]: false } : m));
-  }, []);
+  const release = useCallback(
+    (sessionId: string, token: symbol) => {
+      const entry = entriesRef.current.get(sessionId);
+      if (!entry || entry.token !== token) return; // superseded by a newer claim
+      entry.token = null;
+      // A session the server no longer has is not kept warm: there is
+      // nothing anywhere for it to reconnect to.
+      if (entry.gone) {
+        evict(sessionId);
+        return;
+      }
+      const park = parkRef.current;
+      if (park && entry.host.parentElement !== park) park.appendChild(entry.host);
+      setClaimed((m) => (m[sessionId] ? { ...m, [sessionId]: false } : m));
+    },
+    [evict],
+  );
+
+  // The session was deleted, here or on another device (#189). A parked
+  // terminal goes now; one a pane still shows has stopped attaching and goes
+  // when that pane lets go of it.
+  const onGone = useCallback(
+    (sessionId: string) => {
+      const entry = entriesRef.current.get(sessionId);
+      if (!entry) return;
+      entry.gone = true;
+      evict(sessionId);
+    },
+    [evict],
+  );
 
   const getHandle = useCallback(
     (sessionId: string) => entriesRef.current.get(sessionId)?.handleRef.current ?? null,
@@ -217,6 +241,7 @@ export function LiveTerminalProvider({ children }: { children: ReactNode }) {
               onDisplay={onDisplay}
               onAgentNotice={onAgentNotice}
               onIncarnationEnd={onIncarnationEnd}
+              onGone={onGone}
             />
           );
         })}
@@ -234,9 +259,19 @@ export function LiveTerminalProvider({ children }: { children: ReactNode }) {
  * heard of a move the row has not (its data frame lost to a dropped alert
  * socket, say), the row is refetched rather than trusted for ever. Only
  * refetched: a list response that left the server before the move can arrive
- * after it, and must never send a terminal back to the host it left.
+ * after it, and must never send a terminal back to the host it left. A newer
+ * list without the session at all is refetched for too: the session was
+ * deleted while this tab missed the data frame that said so, and only the
+ * row's own lookup can say it is gone (#189). A list that is merely behind
+ * costs one lookup that answers 200.
+ *
+ * `gone` is the row's lookup giving the server's own answer that the session
+ * does not exist, read from the first failed attempt rather than after the
+ * retry. A lookup that fails any other way — a network error, a 5xx, a 404
+ * from anything but the sessions route — says nothing about the session and
+ * is not `gone`.
  */
-function useIncarnationHost(sessionId: string): string | null {
+function useIncarnationHost(sessionId: string): { hostId: string | null; gone: boolean } {
   const queryClient = useQueryClient();
   const row = useQuery({
     queryKey: ["session", sessionId],
@@ -252,15 +287,25 @@ function useIncarnationHost(sessionId: string): string | null {
     enabled: false,
   });
   const hostId = row.data?.host_id ?? null;
+  const listed = list.data?.some((item) => item.id === sessionId) ?? true;
   const listedHostId = list.data?.find((item) => item.id === sessionId)?.host_id ?? null;
   const listIsNewer = list.dataUpdatedAt > row.dataUpdatedAt;
   useEffect(() => {
-    if (!listIsNewer || listedHostId === null || hostId === null || listedHostId === hostId) {
-      return;
-    }
+    if (!listIsNewer || hostId === null) return;
+    if (listed && (listedHostId === null || listedHostId === hostId)) return;
     void queryClient.invalidateQueries({ queryKey: ["session", sessionId], exact: true });
-  }, [hostId, listIsNewer, listedHostId, queryClient, sessionId]);
-  return hostId;
+  }, [hostId, listIsNewer, listed, listedHostId, queryClient, sessionId]);
+  return { hostId, gone: answeredGone(row.error) || answeredGone(row.failureReason) };
+}
+
+/** The sessions route's answer for a session it does not have, or that is
+ *  not this account's: `HTTPException(404, detail="session not found")` in
+ *  `server/spawn_server/routes/sessions.py`, which `api()` keeps as
+ *  `ApiError.detail`. */
+const SESSION_NOT_FOUND = "session not found";
+
+function answeredGone(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404 && error.detail === SESSION_NOT_FOUND;
 }
 
 function PooledTerminal({
@@ -272,6 +317,7 @@ function PooledTerminal({
   onDisplay,
   onAgentNotice,
   onIncarnationEnd,
+  onGone,
 }: {
   sessionId: string;
   active: boolean;
@@ -281,8 +327,17 @@ function PooledTerminal({
   onDisplay: (sessionId: string, state: DisplayControlState) => void;
   onAgentNotice: (sessionId: string, notice: AgentNotice | null) => void;
   onIncarnationEnd: (sessionId: string) => void;
+  onGone: (sessionId: string) => void;
 }) {
-  const hostId = useIncarnationHost(sessionId);
+  const { hostId, gone: answeredGoneNow } = useIncarnationHost(sessionId);
+  // Latched: a refetch of a row that has no data clears its error while it
+  // runs, and a deleted session never comes back.
+  const [gone, setGone] = useState(answeredGoneNow);
+  if (answeredGoneNow && !gone) setGone(true);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: host re-runs it for each pool entry this terminal is drawn into — one let go of and claimed again in the same render is a new entry under the same key, which this component and its latch outlive
+  useEffect(() => {
+    if (gone) onGone(sessionId);
+  }, [gone, host, onGone, sessionId]);
   // The incarnation this pool entry shows. Learning the first host is not a
   // move — the terminal mounted before the row loaded keeps going — but each
   // change from one known host to another is: a new generation, a new
@@ -325,6 +380,7 @@ function PooledTerminal({
         mobileReturnBytes={MOBILE_PROMPT_NEWLINE}
         imagePasteMode="bracketed-path"
         active={active}
+        sessionGone={gone}
         onConnectionInfo={(info) => onInfo(sessionId, info)}
         onDisplayControl={(state) => onDisplay(sessionId, state)}
         onAgentNotice={(notice) => onAgentNotice(sessionId, notice)}

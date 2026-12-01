@@ -12,7 +12,6 @@ import logging
 import os
 import re
 import stat
-import sys
 import tempfile
 import threading
 import uuid
@@ -319,21 +318,6 @@ def _store(directory: str) -> SupportLogFiles:
     return SupportLogFiles(root)
 
 
-def _uses_sansio(argv: list[str]) -> bool:
-    try:
-        from click.core import ParameterSource
-        from uvicorn import main as uvicorn_cli
-
-        # Distinguish an explicit option from an environment default or another option's value.
-        with uvicorn_cli.make_context("uvicorn", argv.copy(), resilient_parsing=True) as ctx:
-            return (
-                ctx.get_parameter_source("ws") is ParameterSource.COMMANDLINE
-                and ctx.params.get("ws") == "websockets-sansio"
-            )
-    except Exception:
-        return False
-
-
 def _open_ready_pipe(parent, flags):
     fd = os.open(READY_PIPE, flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
     try:
@@ -360,9 +344,6 @@ def _prepare_server_store(directory):
 async def prepare_store() -> SupportLogFiles | None:
     directory = get_settings().support_log_dir
     if not directory:
-        return None
-    if not _uses_sansio(sys.argv[1:]):
-        log.error("SPAWN D support logs require --ws websockets-sansio")
         return None
     log.info("Checking support log storage")
     try:
