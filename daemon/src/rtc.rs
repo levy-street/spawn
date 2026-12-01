@@ -2101,6 +2101,18 @@ impl RtcSessions {
                 // from inside that close.
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
+                    // A close the daemon started took its peer out of the map
+                    // first and owns it: nothing to say, not even at debug.
+                    if state == RTCPeerConnectionState::Closed
+                        && !sessions
+                            .host_peers
+                            .lock()
+                            .await
+                            .get(&signal_id)
+                            .is_some_and(|peer| Arc::ptr_eq(&peer.pc, &pc))
+                    {
+                        return;
+                    }
                     if state != RTCPeerConnectionState::Disconnected
                         || sessions.reaper_state(&pc) == RTCPeerConnectionState::Disconnected
                     {
