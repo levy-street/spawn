@@ -13,6 +13,8 @@ export const TERMINAL_BRIDGE_VERSION = 1 as const;
 export const BRIDGE_EVENT_BATCH_MS = 8;
 export const BRIDGE_EVENT_BATCH_BYTES = 32 * 1024;
 export const BRIDGE_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
+/** What a send to a worker whose document has not loaded yet is told. */
+export const WORKER_NOT_READY_MESSAGE = "Terminal worker document is not ready.";
 
 export interface SignalTranscriptRequest {
   signalKind: "offer" | "answer";
@@ -450,7 +452,7 @@ export class WorkerBridge {
 
   send(message: NativeToWorkerMessage): void {
     if (!this.#sender) throw new BridgeProtocolError("Terminal worker is not attached.");
-    if (!this.#ready) throw new BridgeProtocolError("Terminal worker document is not ready.");
+    if (!this.#ready) throw new BridgeProtocolError(WORKER_NOT_READY_MESSAGE);
     this.#sender(serializeNativeMessage(message));
   }
 

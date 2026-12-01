@@ -196,6 +196,13 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   Root initialization waits for the owning WebView document to load, including
   early approval/pin-change retries. A retired document rejects its readiness
   waiters; a stale owner's load event cannot activate a replacement worker.
+  The root's signalling socket opens before that document loads, and an
+  account switch on a busy phone can keep it loading for most of a minute
+  (#201): until the worker has started, no signalling frame (the server's
+  25-second keepalive among them) is sent to it. A root whose document has
+  not loaded a minute after it was prepared fails with "Terminal worker
+  document is not ready."; a minute the runtime held while the app was
+  suspended starts again on return instead.
   Native acceptance selects an iPhone runtime matching the active Xcode simulator
   SDK; an explicit `--device UUID` opts into another installed runtime.
   Identity retirement repeats five account-switch round trips with live WebViews,
@@ -216,10 +223,10 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   cycle measured at three seconds or longer is repeated, not judged; the suite
   measures the app's own lifecycle callbacks, so it cannot tell OS latency from
   app latency. It checks that shells survived and the app recovered, then
-  repeats the cycle (three cycles at most) and judges the first short one. It
-  fails if every cycle is too slow. On a run that repeated a cycle, the case
-  does not cover a fault that only the app's first background after opening
-  its sessions would show.
+  repeats the cycle (eight cycles at most, none started after the case's
+  first six minutes) and judges the first short one. It fails if every cycle
+  is too slow. On a run that repeated a cycle, the case does not cover a fault
+  that only the app's first background after opening its sessions would show.
   The bounded lifecycle journal retains actual callbacks through suspension; missing,
   reordered or replaced observations fail
   acceptance rather than depending on diagnostic HTTP delivery.

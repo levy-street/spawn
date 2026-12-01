@@ -9,7 +9,7 @@ import * as deviceTrust from "@/data/trust/device-trust";
 import { createHostPinStore, type HostPin } from "@/data/trust/host-pins";
 import { randomBytes } from "@/lib/crypto/bootstrap";
 import type { NativeToWorkerMessage, WorkerToNativeMessage } from "@/terminal/transport/bridge";
-import { decodeBridgeBytes, encodeBridgeBytes } from "@/terminal/transport/bridge";
+import { decodeBridgeBytes, encodeBridgeBytes, WorkerBridge } from "@/terminal/transport/bridge";
 import { HOST_FILE_MAX_BYTES, HOST_STREAM_CHUNK_BYTES } from "@/terminal/transport/host-ctl-codec";
 import { createHostTransport } from "@/terminal/transport/host-transport";
 import type {
@@ -152,7 +152,7 @@ function respond(bridge: FakeBridge, request: { requestId: string }, result: unk
 
 /** The worker's peer is up: the daemon's hello on the root, then ready. */
 function greet(
-  bridge: FakeBridge,
+  bridge: Pick<FakeBridge, "emit">,
   options?: { capabilities?: readonly string[]; omitCapabilities?: boolean },
 ): void {
   bridge.emit({
@@ -742,6 +742,174 @@ describe("HostTransport signalling", () => {
       loaded();
       await settled;
     }
+  });
+
+  describe("a worker document that loads late (#201)", () => {
+    /** The real bridge, attached as the host surface attaches it: before its
+     *  document has loaded, so a send throws until `load`. */
+    function lateDocument() {
+      const bridge = new WorkerBridge();
+      const sent: NativeToWorkerMessage[] = [];
+      const sender = (raw: string) => {
+        sent.push(JSON.parse(raw) as NativeToWorkerMessage);
+      };
+      bridge.attach(sender, false);
+      return {
+        bridge,
+        sent,
+        load: () => bridge.setReady(sender, true),
+        unload: () => bridge.setReady(sender, false),
+        emit: (message: WorkerToNativeMessage) => bridge.receive(JSON.stringify(message)),
+      };
+    }
+    function lateTransport(bridge: WorkerBridge, signal: FakeSignal) {
+      const transport = createHostTransport({
+        hostId: HOST_ID,
+        hostIdentityPublicKey: "host-key",
+        bridge,
+        openSignal: () => signal,
+        probeTrustResult: async () => ({
+          status: "trusted",
+          directlyPinned: true,
+          confirmed: true,
+        }),
+      });
+      const errors: TransportError[] = [];
+      transport.on("error", (error) => errors.push(error));
+      return { transport, errors };
+    }
+    /** The server's keepalive on /ws/host, every 25 seconds. */
+    const KEEPALIVE = { type: "ping", ts: 1 };
+
+    test("an open made before the document loads outlives the server's keepalive and connects once it loads", async () => {
+      jest.useFakeTimers();
+      const worker = lateDocument();
+      const signal = new FakeSignal();
+      const { transport, errors } = lateTransport(worker.bridge, signal);
+      const opened = transport.open().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      try {
+        await jest.advanceTimersByTimeAsync(0);
+        signal.emit(HOST_RTC_CONFIG);
+        await jest.advanceTimersByTimeAsync(25_000);
+        signal.emit(KEEPALIVE);
+        await jest.advanceTimersByTimeAsync(20_000);
+        expect(transport.state).toBe("signalling");
+        expect(errors).toEqual([]);
+        expect(worker.sent).toEqual([]);
+
+        worker.load();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(worker.sent.map((message) => message.type)).toEqual(["init", "connect"]);
+        greet(worker);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(transport.state).toBe("ready");
+        expect(await opened).toBeNull();
+        // A started worker gets every frame, as before; the minute is over.
+        signal.emit(KEEPALIVE);
+        expect(worker.sent.at(-1)).toEqual({ v: 1, type: "signal-frame", frame: KEEPALIVE });
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(transport.state).toBe("ready");
+        expect(errors).toEqual([]);
+      } finally {
+        transport.close();
+        await opened;
+        jest.useRealTimers();
+      }
+    });
+
+    test("a document that never loads fails the connection in the bridge's own words after a minute", async () => {
+      jest.useFakeTimers();
+      const worker = lateDocument();
+      const signal = new FakeSignal();
+      const { transport, errors } = lateTransport(worker.bridge, signal);
+      try {
+        // As the host surface does once it holds the worker, before any load.
+        transport.prepare?.();
+        await jest.advanceTimersByTimeAsync(0);
+        signal.emit(HOST_RTC_CONFIG);
+        await jest.advanceTimersByTimeAsync(25_000);
+        signal.emit(KEEPALIVE);
+        await jest.advanceTimersByTimeAsync(25_000);
+        signal.emit(KEEPALIVE);
+        await jest.advanceTimersByTimeAsync(9_999);
+        expect(transport.state).toBe("signalling");
+        expect(errors).toEqual([]);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(transport.state).toBe("failed");
+        expect(errors).toEqual([
+          {
+            code: "worker_not_ready",
+            message: "Terminal worker document is not ready.",
+            retryable: false,
+          },
+        ]);
+        expect(worker.sent).toEqual([]);
+      } finally {
+        transport.close();
+        jest.useRealTimers();
+      }
+    });
+
+    test("a minute held by a suspended app starts again on return instead of failing at once", async () => {
+      jest.useFakeTimers();
+      const worker = lateDocument();
+      const signal = new FakeSignal();
+      const { transport, errors } = lateTransport(worker.bridge, signal);
+      try {
+        transport.prepare?.();
+        await jest.advanceTimersByTimeAsync(30_000);
+        // Suspended for two minutes: the clock moves on, the timers do not.
+        jest.setSystemTime(Date.now() + 120_000);
+        // Back in the app, the overdue timer runs, two minutes late.
+        await jest.advanceTimersByTimeAsync(30_000);
+        expect(transport.state).toBe("signalling");
+        expect(errors).toEqual([]);
+        // The document gets its minute from the return.
+        await jest.advanceTimersByTimeAsync(59_999);
+        expect(transport.state).toBe("signalling");
+        await jest.advanceTimersByTimeAsync(1);
+        expect(transport.state).toBe("failed");
+        expect(errors.map((error) => error.code)).toEqual(["worker_not_ready"]);
+      } finally {
+        transport.close();
+        jest.useRealTimers();
+      }
+    });
+
+    test("a started worker whose bridge refuses a frame fails as a bridge failure, not a verification failure", async () => {
+      jest.useFakeTimers();
+      const worker = lateDocument();
+      const signal = new FakeSignal();
+      const { transport, errors } = lateTransport(worker.bridge, signal);
+      const opened = transport.open().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      try {
+        await jest.advanceTimersByTimeAsync(0);
+        signal.emit(HOST_RTC_CONFIG);
+        worker.load();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(worker.sent.map((message) => message.type)).toEqual(["init", "connect"]);
+        worker.unload();
+        signal.emit(KEEPALIVE);
+        expect(transport.state).toBe("failed");
+        expect(errors).toEqual([
+          {
+            code: "worker_bridge",
+            message: "Terminal worker document is not ready.",
+            retryable: false,
+          },
+        ]);
+      } finally {
+        transport.close();
+        await opened;
+        jest.useRealTimers();
+      }
+    });
   });
 
   test("an unavailable initial offer waits for worker teardown and delayed reconnect", async () => {
