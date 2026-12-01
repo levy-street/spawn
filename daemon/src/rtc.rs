@@ -2155,16 +2155,18 @@ impl RtcSessions {
     /// first retires it and says `unavailable`, which is true of a
     /// connection that is gone, with the same code and message. Whether this
     /// hears of it depends on whether the acceptor sees its association
-    /// close before the transport's stop wakes it; the reaper hears of every
-    /// close. A device's own close ends the association too when word of it
-    /// arrives — an SCTP ABORT or SHUTDOWN, a DTLS close_notify — so this is
-    /// also what retires such a peer, ahead of the reaper's grace, logged at
-    /// info and as `acceptor_ended`. Nothing here tells that close from one
-    /// of this side's: the handler is given `ErrStreamClosed` however the
-    /// association ended, the vendored SCTP keeps no cause (it warns of an
-    /// ABORT and of a read that failed, and of a SHUTDOWN not at all), and
-    /// the DTLS crate ends a read on a close_notify with the error it gives
-    /// any fatal alert, one this side raised included.
+    /// close before the transport's stop wakes it; the reaper hears of it
+    /// once the close reports `closed`, which that close, stopping the
+    /// association first, does without the device's help. A device's own
+    /// close ends the association too when word of it arrives — an SCTP
+    /// ABORT or SHUTDOWN, a DTLS close_notify — so this is also what retires
+    /// such a peer, ahead of the reaper's grace, logged at info and as
+    /// `acceptor_ended`. Nothing here tells that close from one of this
+    /// side's: the handler is given `ErrStreamClosed` however the association
+    /// ended, the vendored SCTP keeps no cause (it warns of an ABORT and of a
+    /// read that failed, and of a SHUTDOWN not at all), and the DTLS crate
+    /// ends a read on a close_notify with the error it gives any fatal
+    /// alert, one this side raised included.
     fn install_host_acceptor_watch(&self, pc: &Arc<RTCPeerConnection>, signal_id: String) {
         let sessions = self.clone();
         let weak = Arc::downgrade(pc);
@@ -5699,7 +5701,11 @@ fn install_host_data_channel_handler(
                 && dc.max_retransmits().is_none();
             if dc.label() != HOST_CONTROL_LABEL || !reliable {
                 let _ = dc.close().await;
-                let _ = pc.close().await;
+                // The association first, as every close the daemon owns: the
+                // connection's close begins with each channel's shutdown,
+                // which waits behind a writer a silent device never gives
+                // room, and would report `closed` to nobody until it got it.
+                pair::stop_then_close(&pc).await;
                 return;
             }
             if accepted.swap(true, Ordering::AcqRel) {
