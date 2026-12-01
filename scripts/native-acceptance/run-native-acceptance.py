@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 import uuid
@@ -204,13 +205,28 @@ class Runner:
             # initializes a cold system app and can dominate the measured gap.
             # Warm only that control app before the fixture or test app starts.
             self.platform_phase(platform_info, "warming_background_target")
-            self.simctl("launch", self.device, "com.apple.Preferences")
+            self.warm_settings()
         self.platform_phase(platform_info, "starting_fixture")
         self.start_fixture()
         self.platform_phase(platform_info, "launching")
         self.launch()
         self.platform_phase(platform_info, "launched")
         self.event("launch", platform_info)
+
+    def warm_settings(self) -> None:
+        # The first Settings launch after a cold boot took 12 to 55 seconds on
+        # passing hosted runs, after the boot wait above had already finished.
+        # Issued about 30 seconds after that wait, it has also hung past its
+        # limit with the home screen showing. A timed-out launch is tried once
+        # more, with the same limit; any other failure, or a second timeout,
+        # still fails setup.
+        for attempt in (1, 2):
+            try:
+                self.simctl("launch", self.device, "com.apple.Preferences")
+                return
+            except subprocess.TimeoutExpired:
+                if attempt == 2:
+                    raise
 
     def launch(self) -> None:
         if self.args.platform == "android":
@@ -313,6 +329,29 @@ class Runner:
             raise ValueError(f"Unknown native runner action: {action}")
         return {"completed": True}
 
+    def recorded_verdict(self, error: BaseException) -> str | None:
+        """The suite's own verdict, when the fixture refused because it had finished.
+
+        The suite writes its verdict to evidence.json before it asks for the
+        final screenshot and `finish`, gives each of those 10 seconds, and then
+        stops the fixture. A slow screenshot outlives that wait, so the runner's
+        next request is refused although the suite has finished. Only a refused
+        connection, with a completed verdict for this candidate, counts here.
+        """
+        reason = error.reason if isinstance(error, urllib.error.URLError) else error
+        if not isinstance(reason, ConnectionRefusedError):
+            return None
+        try:
+            evidence = json.loads((self.args.output / "evidence.json").read_text())
+        except (OSError, ValueError):
+            return None
+        if (not isinstance(evidence, dict)
+                or evidence.get("candidate_commit") != self.manifest["candidate_commit"]
+                or not evidence.get("completed_at")
+                or evidence.get("status") not in {"passed", "failed"}):
+            return None
+        return evidence["status"]
+
     def collect_logs(self) -> None:
         try:
             if self.args.platform == "android":
@@ -352,6 +391,13 @@ class Runner:
                     raise
             raise TimeoutError("Native acceptance fixture did not finish within the runner budget")
         except Exception as error:
+            if self.recorded_verdict(error) == "passed":
+                try:
+                    self.diagnostic({"fixture": "stopped after recording a passed verdict",
+                        "error": self.redact(str(error))})
+                except Exception:
+                    pass
+                return 0
             try:
                 self.capture_failure()
             except Exception:

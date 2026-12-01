@@ -348,11 +348,39 @@ async def exercise(fixture: Any) -> None:
             message="native fixture was never provisioned",
         )
         await fixture.health()
+        boot_deadline = time.monotonic() + min(
+            fixture.args.timeout, NATIVE_BOOT_TIMEOUT_SECONDS
+        )
         event = await eventually(
             boot,
-            timeout=min(fixture.args.timeout, NATIVE_BOOT_TIMEOUT_SECONDS),
+            timeout=boot_deadline - time.monotonic(),
             message="native app never booted",
         )
+        if event.get("status") != "passed" and boot_deadline > time.monotonic():
+            # The runner launches the app once. On a loaded runner one of its
+            # startup requests can outlast the app's 15-second request limit
+            # (the fixture answered a device endorsement after 20 seconds), and
+            # the app reports a failed boot. Relaunch it once, inside the same
+            # budget; a second failed boot, or none, still fails the run.
+            failed_launch = event["details"].get("launchId")
+            report["boot_relaunched_after"] = str(
+                event["details"].get("values", {}).get("error", "failed boot")
+            )[:500]
+            await fixture.command(
+                "relaunch", native=True, timeout=boot_deadline - time.monotonic()
+            )
+
+            async def relaunched() -> dict[str, Any] | None:
+                latest = await boot()
+                if latest and latest["details"].get("launchId") != failed_launch:
+                    return latest
+                return None
+
+            event = await eventually(
+                relaunched,
+                timeout=boot_deadline - time.monotonic(),
+                message="native app never booted after one relaunch",
+            )
         metadata = event["details"]
         require(
             fixture.source_clean,

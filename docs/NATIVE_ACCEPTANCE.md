@@ -57,6 +57,13 @@ The disposable build runs the same `npm ci` postinstall patching as store builds
 Fixture shutdown finishes worker/API cleanup and records its result even if the
 runner sends SIGTERM after the cases finish. Cancellation is deferred until this
 cleanup completes; the workflow's existing cleanup deadline still applies.
+The suite writes its verdict to `evidence.json` before it asks the runner for
+the final screenshot and `finish`, waits 10 seconds for each, and then stops
+the fixture. A screenshot on a loaded macOS runner has taken 19 seconds, so the
+runner's next request can be refused after the suite has finished. A refused
+connection ends the run with the verdict only when `evidence.json` holds a
+completed verdict for this candidate: passed exits 0, failed still fails. Any
+other error, or a refusal without such a verdict, still fails the job.
 
 ## Build isolation
 
@@ -120,7 +127,11 @@ they do not replace native runtime acceptance.
 
 The iOS runner allows one 600-second installation attempt after its bounded
 300-second boot wait; a cold hosted run exceeded the previous 120-second
-installation limit. The cause of that timeout was not captured. Simulator
+installation limit. The cause of that timeout was not captured. The Settings
+warm-up that follows installation is the first app launch after a cold boot:
+it took 12 to 55 seconds on passing runs and has hung past its 120-second limit
+when issued about 30 seconds after the boot wait finished, so a timed-out
+warm-up launch is tried once more with the same limit. Simulator
 selection is now saved before boot/install in `native-platform.json`, and
 `native-runner.jsonl` records command timing, free disk space, separate stdout
 and stderr, and failures with credentials redacted. Setup failures report a
@@ -134,8 +145,12 @@ recording tokens or request content. Provisioning gives the fixture daemon
 180 seconds to register (`daemon_registered` in `fixture-lifecycle.jsonl`
 records how long it took; the macOS runner hashes the unoptimized pair into
 its release store before the daemon's first log line). Once provisioning is
-ready, app boot has its own 180-second limit; failure starts no connection
-cases. A hosted emulator can still be bringing its network up when the app
+ready, app boot has its own 180-second limit. The runner launches the app once;
+when its first boot report fails (on a loaded runner the fixture once answered
+the app's device request after 20 seconds, past the app's 15-second request
+timeout), the suite has the runner relaunch it once inside the same limit and
+records the first failure as `boot_relaunched_after`. A second failed boot, or
+none, fails the run and starts no connection cases. A hosted emulator can still be bringing its network up when the app
 starts, so the controller retries its first bootstrap request (backoff from
 0.5 to 4 seconds) while the request gets no HTTP answer, and logs each retry as
 a `bootstrap-retry` startup phase. The last attempt is scheduled to start
