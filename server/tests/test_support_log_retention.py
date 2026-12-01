@@ -584,6 +584,9 @@ async def test_each_lifespan_checks_storage(lifespan_db, tmp_path, monkeypatch, 
                 await assert_unknown_paths(app)
         assert get_store(app) is None
         if usable:
+            # A prepared directory with no server running: the operator command
+            # says so rather than queueing a request nothing will dispatch.
+            assert await support_log_cli.run(["accounts"]) == 8
             (directory / support_log_files.READY_PIPE).unlink()
             directory.rmdir()
         else:
