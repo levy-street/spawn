@@ -679,8 +679,11 @@ The native jobs build disposable locally signed Release apps containing a test-o
 driver around the real app transport and WebViews. A private UDP TURN path
 proves actual packet loss and outage. The canary runs baseline holdback,
 candidate soak, live update/recovery and failed-start rollback with real
-worker-owned sessions. See `docs/DEVICE_CONNECTIONS.md` and
-`docs/CONNECTION_CANARY.md` for the assertions and limitations. This gate uses
+worker-owned sessions. See `docs/DEVICE_CONNECTIONS.md`,
+`docs/NATIVE_ACCEPTANCE.md` and `docs/CONNECTION_CANARY.md` for the assertions
+and limitations. The native runner and its CI-only tools live in
+`scripts/native-acceptance/`, so changing them owes no phone update; what enters
+the test app's build (`mobile/e2e/`) is part of the `mobile/` tree. This gate uses
 isolated hosts and simulator/emulator evidence; it does not claim a physical
 radio handover test or a selective rollout to production users.
 
@@ -1752,7 +1755,10 @@ At startup a worker checks the directory's locking
 and writing. A failure logs one error and keeps storage
 off for that lifespan. The apps still need to sign the owner's statement before
 collection is possible. Read the support log section of `docs/TRUST.md` before
-enabling this storage.
+enabling this storage. The spawnd.dev deployment has had this storage on since
+2026-12-01 (directory `/var/lib/spawn-support-logs`, set in the host's
+`server/.env`, which is not in this repository); a rebuilt host needs the
+directory and the setting again.
 
 With the server's settings, run `python -m spawn_server.support_log_cli accounts`
 from the server directory to see accounts with sharing on. Use `collect` with

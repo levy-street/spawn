@@ -124,6 +124,26 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "failed/skipped"):
             self.verify()
 
+    def test_a_boot_relaunch_is_kept_in_the_summary_and_announced(self):
+        value = report("ios")
+        value["boot_relaunched_after"] = (
+            "ControlUnanswered: Acceptance control /__acceptance/device got no answer\n"
+            "::error::injected"
+        )
+        self.write("ios", value)
+        printed = io.StringIO()
+        with patch("sys.stdout", printed):
+            result = self.verify()
+        self.assertEqual(
+            result["reports"]["ios"]["boot_relaunched_after"], value["boot_relaunched_after"]
+        )
+        self.assertNotIn("boot_relaunched_after", result["reports"]["android"])
+        self.assertEqual(gate.validate_aggregate(result, CANDIDATE, BASELINE), result)
+        lines = printed.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("::warning::ios native acceptance passed after"))
+        self.assertIn("got no answer%0A::error::injected", lines[0])
+
     def test_missing_platform_and_duplicate_platform_refuse(self):
         (self.directory / "android" / "evidence.json").unlink()
         with self.assertRaisesRegex(ValueError, "absent"):

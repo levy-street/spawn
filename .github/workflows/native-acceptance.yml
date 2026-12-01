@@ -67,7 +67,7 @@ jobs:
       - name: Reserve hosted Android build and emulator disk space
         if: matrix.platform == 'android'
         timeout-minutes: 10
-        run: python3 mobile/e2e/android-disk-preflight.py prepare
+        run: python3 scripts/native-acceptance/android-disk-preflight.py prepare
       - name: Install Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -106,7 +106,7 @@ jobs:
         working-directory: daemon
         run: |
           if [[ "$NATIVE_PLATFORM" == android ]]; then
-            python3 ../mobile/e2e/android-disk-preflight.py build
+            python3 ../scripts/native-acceptance/android-disk-preflight.py build
           fi
           cargo build --locked --bin spawnd --bin spawn-worker
       - name: Verify real fixture integration before native build
@@ -195,7 +195,7 @@ jobs:
           dependency_files() { find "$HOME/.gradle/caches/modules-2/files-2.1" -type f 2>/dev/null | wc -l || true; }
           restored_files="$(dependency_files)"
           for attempt in 1 2 3; do
-            python3 mobile/e2e/android-disk-preflight.py build
+            python3 scripts/native-acceptance/android-disk-preflight.py build
             status=0
             bash mobile/e2e/build-native-acceptance.sh "$NATIVE_PLATFORM" "$ACCEPTANCE_BUILD" 2>&1 \
               | tee "$build_log" || status=$?
@@ -226,12 +226,12 @@ jobs:
         if: matrix.platform == 'android'
         timeout-minutes: 5
         run: |
-          python3 mobile/e2e/compact-android-build.py "$ACCEPTANCE_BUILD" "$RUNNER_TEMP"
-          python3 mobile/e2e/android-disk-preflight.py emulator
+          python3 scripts/native-acceptance/compact-android-build.py "$ACCEPTANCE_BUILD" "$RUNNER_TEMP"
+          python3 scripts/native-acceptance/android-disk-preflight.py emulator
       - name: Run iOS simulator acceptance
         if: matrix.platform == 'ios'
         run: |
-          python3 mobile/e2e/run-native-acceptance.py --platform ios \
+          python3 scripts/native-acceptance/run-native-acceptance.py --platform ios \
             --build "$ACCEPTANCE_BUILD" --ready-file "$ACCEPTANCE_READY" \
             --output "$ACCEPTANCE_OUTPUT" --timeout 1800
       - name: Enable Android emulator acceleration
@@ -250,7 +250,7 @@ jobs:
           profile: pixel_7
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: python3 mobile/e2e/run-native-acceptance.py --platform android --build "$ACCEPTANCE_BUILD" --ready-file "$ACCEPTANCE_READY" --output "$ACCEPTANCE_OUTPUT" --timeout 1800
+          script: python3 scripts/native-acceptance/run-native-acceptance.py --platform android --build "$ACCEPTANCE_BUILD" --ready-file "$ACCEPTANCE_READY" --output "$ACCEPTANCE_OUTPUT" --timeout 1800
       - name: Stop isolated fixture
         id: stop_fixture
         if: always()
@@ -273,7 +273,7 @@ jobs:
         id: sanitize
         if: always() && steps.stop_fixture.outcome == 'success'
         run: |
-          python3 mobile/e2e/sanitize-native-evidence.py \
+          python3 scripts/native-acceptance/sanitize-native-evidence.py \
             --output "$ACCEPTANCE_OUTPUT" --ready-file "$ACCEPTANCE_READY"
       - name: Upload native acceptance evidence
         if: always() && steps.sanitize.outcome == 'success'

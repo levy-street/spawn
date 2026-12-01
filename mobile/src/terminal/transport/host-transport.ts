@@ -113,6 +113,9 @@ const STALLED_AFTER_REBUILDS = 3;
  *  fails. A WebView created by an account switch can take most of a minute
  *  to load on a busy device (#201: 36 to 45 s on hosted simulators). */
 const WORKER_DOCUMENT_TIMEOUT_MS = 60_000;
+/** A network change makes a waiting quick reconnect attempt early at most
+ *  this often per connection. */
+const EARLY_ATTEMPT_FLOOR_MS = 30_000;
 /** A timer this much past its time was held by a suspended app, not slow. */
 const SUSPENDED_TIMER_SLACK_MS = 5_000;
 const CONNECTION_LOST: TransportError = {
@@ -241,6 +244,8 @@ class WebViewHostTransport implements StreamingHostTransport {
    *  until the connection is ready again or the owner retries it. */
   #slow = false;
   #listedOnline = true;
+  /** When a network change last made a waiting quick reconnect attempt early. */
+  #earlyAttemptAt: number | null = null;
   /** The person has been told SPAWN D cannot open terminals on this host.
    *  Ready does not end that (a peer whose channels do not open is ready
    *  too); a channel opening does, as the worker reports it. Kept across
@@ -383,8 +388,40 @@ class WebViewHostTransport implements StreamingHostTransport {
     // (asked to, it would only report one closed): a new network is a reason
     // to try now instead. A slow attempt still signalling has no peer either,
     // and will offer one on whatever network there is now: it is left alone,
-    // where a restart request would end it and wait five minutes more.
+    // where ending it would wait five minutes more.
     if (this.#tryNowIfWaiting() || (this.#slow && this.#state === "signalling")) return;
+    // A quick attempt still signalling may be waiting on a socket the old
+    // network took with it, which nothing else ends before the attempt's
+    // 25-second connect limit. It is ended here, through the reconnect a
+    // failed attempt takes (the same backoff and budget), so a fresh
+    // signalling socket opens on that backoff (half a second for the first
+    // retry, doubling after each). The worker is not asked: the attempt has
+    // no peer yet (native leaves signalling when it sends
+    // `connect`), and the worker would only report one closed. A connection
+    // not yet opened (its worker's document still loading) has no attempt in
+    // flight, and is left to the check below, as before.
+    if (this.#state === "signalling" && this.#workerStarted) {
+      this.#scheduleReconnect();
+      return;
+    }
+    // Waiting for its next quick attempt the worker holds no peer either. The
+    // new network is a reason to make that attempt now, where a slow one may
+    // be made (in the foreground, for a host listed online), and at most once
+    // every EARLY_ATTEMPT_FLOOR_MS: a flapping network must not open a
+    // signalling socket at every change. Otherwise the wait stands.
+    if (this.#state === "reconnecting") {
+      const now = Date.now();
+      if (
+        this.#reconnectTimer !== null &&
+        this.#mayTrySlowly() &&
+        (this.#earlyAttemptAt === null || now - this.#earlyAttemptAt >= EARLY_ATTEMPT_FLOOR_MS)
+      ) {
+        this.#earlyAttemptAt = now;
+        this.#clearReconnectTimer();
+        this.#reconnect();
+      }
+      return;
+    }
     if (!this.#workerStarted || this.#state === "closed" || this.#state === "failed") return;
     this.#refreshConfigBefore(() => {
       if (!this.#workerStarted || this.#state === "closed" || this.#state === "failed") return;

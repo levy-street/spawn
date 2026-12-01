@@ -71,21 +71,28 @@ scripts/, docs/   build helpers and app-specific notes
   the owner's request (`connect`, `hardReconnect`) is still immediate. The
   host transport's own reconnect budget (`terminal/transport/`) is separate.
 - Tests colocate in the nearest `__tests__/` directory (jest).
-- `e2e/NATIVE_ACCEPTANCE.md` describes the GitHub-hosted iOS simulator and Android
-  emulator acceptance job. Its controller and RTC observation hook enter only a
+- `docs/NATIVE_ACCEPTANCE.md` (at the repository root) describes the GitHub-hosted
+  iOS simulator and Android emulator acceptance job. Besides the local Expo Go
+  screenshot tour (`run-verify.sh`, `flows/`), `e2e/` keeps only what enters or
+  builds that job's app: the controller, the RTC observation hook,
+  `prepare-native-acceptance.mjs`, `instrument-worker.mjs` with its test
+  `instrument-worker.test.mjs`, and `build-native-acceptance.sh`. The controller and RTC observation hook enter only a
   disposable build copy, using the actual app providers and native WebViews.
   Opening measurements separate renderer, channel, replay paint and confirmed
   input readiness for never-viewed and reopened sessions on a ready parent.
   `e2e/instrument-worker.mjs` inserts fixture probes at real document boundaries
   and parses every script before compilation; its Node regression uses the
   generated worker, including the HTML strings inside bundled xterm code.
-  The Android job removes generated build directories after preserving the APK
-  and metadata; `e2e/test-compact-android-build.py` checks cleanup boundaries.
-  Its hosted disk preflight reclaims only named unused tools on the disposable
-  Ubuntu runner when less than 40 GiB is free and measures build/emulator headroom
-  without recursively scanning tool trees. Local machines are refused;
-  `e2e/test-android-disk-preflight.py` tests these boundaries.
-  `e2e/test-native-runner.py` checks bounded installation, diagnostics and failure
+  The runner that drives the installed app, the Android disk and build-cleanup
+  tools, the evidence sanitizer and their tests are CI-only and live in
+  `scripts/native-acceptance/`, outside this tree, so changing them publishes
+  no phone update. The Android job removes generated build directories after
+  preserving the APK and metadata; `test-compact-android-build.py` there checks
+  cleanup boundaries. Its hosted disk preflight reclaims only named unused tools
+  on the disposable Ubuntu runner when less than 40 GiB is free and measures
+  build/emulator headroom without recursively scanning tool trees. Local
+  machines are refused; `test-android-disk-preflight.py` tests these boundaries.
+  `test-native-runner.py` checks bounded installation, diagnostics and failure
   reporting. These checks run through the root test matrix.
   The restored-login regression uses the real AuthGate and verifies that the
   controller does not retire an already-restored account during process relaunch.
@@ -161,9 +168,18 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   Retry (the host card's, or an empty terminal's) tries at once; so, in place
   of the waiting attempt and only in the foreground for a host listed online,
   do the host being listed online again, a network change and a reconfirmed
-  approval. A first connection that was never answered still fails after 25
-  seconds, a host tool's own channel that cannot be restored still fails, and
-  what always failed at once still does: the signalling socket failing or the
+  approval. A network change while waiting for a quick reconnect likewise makes
+  it now, under the same conditions and at most once every 30 seconds per
+  connection. A quick attempt still signalling is ended by a network change
+  and retried on the usual backoff with a fresh signalling socket, since its
+  socket may be on the network that went; a slow one is left to finish. While
+  waiting or signalling the worker holds no peer for the attempt, and the
+  change never reaches it (`networkChanged`); once the worker holds the
+  attempt's peer (connecting or ready), a network change is still an ICE
+  restart. A first connection that
+  was never answered still fails after 25 seconds, a host tool's own channel
+  that cannot be restored still fails, and what always failed at once still
+  does: the signalling socket failing or the
   server signing this device out, a configuration, answer or hello that fails
   verification, a device the host has not approved, a host or server that must
   be updated, and any error the worker reports as not retryable. At the third
@@ -252,7 +268,8 @@ bash e2e/build-native-acceptance.sh ios /tmp/spawn-native-ios  # local fixture r
 
 The native command requires Xcode (or use `android` with the Android SDK), an
 authenticated loopback acceptance fixture, and the environment described in
-`e2e/NATIVE_ACCEPTANCE.md`. `.github/workflows/native-acceptance.yml` runs both
+`docs/NATIVE_ACCEPTANCE.md` at the repository root.
+`.github/workflows/native-acceptance.yml` runs both
 platforms against an exact candidate commit with real UDP relay faults. Jest,
 Metro exports, Expo Go, and generated native projects do not satisfy that gate.
 Fixture preparation copies the daemon pair and exposes build configuration;

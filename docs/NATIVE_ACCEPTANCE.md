@@ -8,6 +8,16 @@ workflow calls it with full candidate and deployed-baseline commit SHAs; manual
 `workflow_dispatch` accepts the same inputs. The native suite exercises the
 candidate. Its baseline field records acceptance cohort provenance only.
 
+What enters or builds the app lives in `mobile/e2e/`: the controller
+(`native-controller.tsx`), the RTC observation hook (`native-peer-probe.js`),
+the build copy's preparation (`prepare-native-acceptance.mjs`,
+`instrument-worker.mjs`) and `build-native-acceptance.sh`, which runs it. A
+change there changes the phone's tree. The runner that drives the installed app
+(`run-native-acceptance.py`), the Android disk and build-cleanup tools, the
+evidence sanitizer and their tests run only in CI and live in
+`scripts/native-acceptance/`, beside the fixture and suite in `scripts/`;
+changing them owes no phone update.
+
 The real SPAWN D app runs with its normal providers, authenticated account gate,
 shared daemon registry, `TerminalSurface`, `HostTransportSurface`, WebViews,
 secure storage, crypto, and native app lifecycle. A fixture controller mounts
@@ -47,10 +57,21 @@ The disposable build runs the same `npm ci` postinstall patching as store builds
 Fixture shutdown finishes worker/API cleanup and records its result even if the
 runner sends SIGTERM after the cases finish. Cancellation is deferred until this
 cleanup completes; the workflow's existing cleanup deadline still applies.
+The suite writes its verdict to `evidence.json` before it asks the runner for
+the final screenshot and `finish`, waits 10 seconds for each, and then stops
+the fixture. A screenshot on a loaded macOS runner has taken 19 seconds, so the
+runner's next request can be refused after the suite has finished. A refused
+connection ends the run with the verdict only when `evidence.json` holds a
+completed verdict for this candidate and this fixture run (`run_id`, matching
+the ready file's `runId`). A pass counts only once the fixture has also recorded
+`cleanup_passed: true`, which it writes after its API has stopped: the runner
+reads the file for up to 30 seconds and exits 0 when it appears. A failed
+verdict, a pass whose cleanup is not recorded in time or is rewritten as failed,
+any other error, or a refusal without such a verdict still fails the job.
 
 ## Build isolation
 
-`prepare-native-acceptance.mjs` copies `mobile/` into a **new directory outside
+`mobile/e2e/prepare-native-acceptance.mjs` copies `mobile/` into a **new directory outside
 mobile/** and runs `npm ci` there. It requires a clean tracked checkout at the
 candidate SHA and copies only tracked files; ignored local configuration and
 credentials cannot enter the bundle. It leaves the source checkout and its existing
@@ -85,12 +106,12 @@ CI. `ExitOnOutOfMemoryError` makes the Gradle JVM exit if memory is
 exhausted again. The build still runs Release lint and targets only x86_64.
 After the isolated fixture prepares its private executable copies, the
 Android job cleans its Cargo compilation outputs. After a successful APK build,
-`compact-android-build.py` stages the APK beside its build metadata and removes
+`scripts/native-acceptance/compact-android-build.py` stages the APK beside its build metadata and removes
 only that run's generated `android/` and `node_modules/` directories before SDK
 installation. It requires the disposable `RUNNER_TEMP/native-app` directory;
 required SDKs, fixture executables and evidence remain available.
 
-`android-disk-preflight.py` requires 15 GiB before either compilation and
+`scripts/native-acceptance/android-disk-preflight.py` requires 15 GiB before either compilation and
 16 GiB before emulator setup on every involved filesystem. On the disposable
 Ubuntu 24.04 runner it reclaims only the explicitly named unused preinstalled
 tools when less than 40 GiB is free. Before/after free-space measurements avoid
@@ -98,7 +119,7 @@ recursive tool-size scans; the guard refuses other hosts. Android uses the hoste
 macOS uses the installed Xcode and simulator runtimes. The workflow installs
 coturn on both platforms and Ninja for Android compilation. No persistent CI
 account, operator home or production credential is involved. See
-[`CI_RUNNERS.md`](../../docs/CI_RUNNERS.md) for the current runner map.
+[`CI_RUNNERS.md`](CI_RUNNERS.md) for the current runner map.
 
 The emulator threshold reserves room for downloads, extraction, writable AVD
 data and logs. On 2026-09-11 the official API 35 Google APIs x86_64 r9 image and
@@ -110,7 +131,11 @@ they do not replace native runtime acceptance.
 
 The iOS runner allows one 600-second installation attempt after its bounded
 300-second boot wait; a cold hosted run exceeded the previous 120-second
-installation limit. The cause of that timeout was not captured. Simulator
+installation limit. The cause of that timeout was not captured. The Settings
+warm-up that follows installation is the first app launch after a cold boot:
+it took 12 to 55 seconds on passing runs and has hung past its 120-second limit
+when issued about 30 seconds after the boot wait finished, so a timed-out
+warm-up launch is tried once more with the same limit. Simulator
 selection is now saved before boot/install in `native-platform.json`, and
 `native-runner.jsonl` records command timing, free disk space, separate stdout
 and stderr, and failures with credentials redacted. Setup failures report a
@@ -124,8 +149,17 @@ recording tokens or request content. Provisioning gives the fixture daemon
 180 seconds to register (`daemon_registered` in `fixture-lifecycle.jsonl`
 records how long it took; the macOS runner hashes the unoptimized pair into
 its release store before the daemon's first log line). Once provisioning is
-ready, app boot has its own 180-second limit; failure starts no connection
-cases. A hosted emulator can still be bringing its network up when the app
+ready, app boot has its own 180-second limit. The runner launches the app once.
+When the first boot report fails because one of the app's requests to the
+fixture got no answer (`ControlUnanswered`; on a loaded runner the fixture once
+answered the app's device request after 20 seconds, past the app's 15-second
+request timeout), the suite has the runner relaunch it once inside the same
+limit and records the first failure as `boot_relaunched_after`. The release
+gate keeps that note in `acceptance.json` and prints it as a workflow warning.
+Any other failed boot is the product's and fails at once: a relaunch keeps
+storage and takes the restored-login path, so it could hide a fault only a
+first launch reaches. A second failed boot, or none, fails the run and starts
+no connection cases. A hosted emulator can still be bringing its network up when the app
 starts, so the controller retries its first bootstrap request (backoff from
 0.5 to 4 seconds) while the request gets no HTTP answer, and logs each retry as
 a `bootstrap-retry` startup phase. The last attempt is scheduled to start
@@ -171,7 +205,7 @@ For Android use `--client-host 10.0.2.2`. Export `SPAWN_ACCEPTANCE_API_URL` and
 
 ```bash
 bash mobile/e2e/build-native-acceptance.sh ios /tmp/spawn-native-ios
-python3 mobile/e2e/run-native-acceptance.py --platform ios \
+python3 scripts/native-acceptance/run-native-acceptance.py --platform ios \
   --build /tmp/spawn-native-ios --ready-file /tmp/spawn-native-ready.json \
   --output /tmp/spawn-native-evidence
 ```
@@ -231,7 +265,9 @@ The native runner consumes `GET /__acceptance/native-command`: `background`
 (optional `durationMs` up to 30000), `background-cycle` (the same delay followed
 by immediate foreground activation before reporting completion), `foreground`, `relaunch`, `screenshot`
 (optional `name`), and `finish` (`status:"passed"|"failed"`, optional `reason`).
-It exits with the fixture's finish verdict. HTTP control stays outside the UDP
+It exits with the fixture's finish verdict, or, when the fixture has stopped and
+refuses it, with the verdict and cleanup record in `evidence.json` as described
+above. HTTP control stays outside the UDP
 proxy, so a broken RTC path remains observable and recoverable by the suite.
 
 Events POST to `/__acceptance/event` with `type`, optional `commandId`, `status`,

@@ -256,9 +256,13 @@ key also recreates its host and terminal workers, even within the same account.
 A phone connection that has been ready is not given up when its quick
 reconnects are spent: it tries every five minutes while in the foreground and
 the host is listed online, and at once on Retry, when the host comes online,
-when the network changes or when approval is reconfirmed. A first connection
-never answered, a tool's own channel, and the failures that always ended a
-connection still fail.
+when the network changes or when approval is reconfirmed. A network change
+during its quick reconnects also makes the next one at once, under the same
+conditions and at most once every 30 seconds, rather than asking the phone's
+worker to restart a peer it no longer holds. A quick attempt still signalling
+when the network changes is ended and retried with a fresh signalling socket
+on the usual reconnect backoff, again without asking the worker. A first connection never answered, a tool's own channel, and the
+failures that always ended a connection still fail.
 
 Each host has one reconnect state and retry action, shown where that host
 already appears rather than in an app-wide banner: its dot turns `warning` in
@@ -374,6 +378,7 @@ an iOS simulator and an Android emulator for the exact candidate commit. The
 driver exists only in a disposable build copy; it uses the real authenticated
 providers, terminal and host-tool surfaces, WebViews, daemon and session workers.
 No production account, host or mobile signing identity is needed.
+`docs/NATIVE_ACCEPTANCE.md` has the build, runner and controller rules.
 
 The fixture checks two sessions and two host tools sharing one peer, surface
 detach/reopen, short and long background intervals, process restart, account

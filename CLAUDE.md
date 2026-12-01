@@ -13,7 +13,9 @@ server/   FastAPI API + websockets + Alembic → server/CLAUDE.md
 daemon/   Rust spawnd + spawn-worker         → daemon/CLAUDE.md
 proto/    cross-runtime golden vectors shared by daemon and web crypto
 scripts/  deploy, health, smoke, and guard scripts; test-all.sh runs the lot;
-          ci/ owns hosted-runner guards and isolated fixtures; retired pool tools remain for recovery
+          ci/ owns hosted-runner guards and isolated fixtures; retired pool tools remain for recovery;
+          native-acceptance/ holds the native acceptance runner and its CI-only tools, outside
+          mobile/ so changing them owes no phone update
 infra/    docker-compose and nginx examples
 docs/     design docs; docs/RELEASE.md — the release process,
           docs/WINDOWS_VALIDATION.md — the Windows evidence gate, and
@@ -138,7 +140,10 @@ permanently fail acceptance; they are not silently restarted. The fixture
 daemon has 180 seconds to register: on the macOS runner it spends half a
 minute hashing the unoptimized pair into its release store before its first
 log line, and the lifecycle log records how long it took.
-After fixture readiness, native app boot has a separate 180-second budget.
+After fixture readiness, native app boot has a separate 180-second budget;
+a first boot that failed only because a request to the fixture got no answer
+gets one relaunch inside it, and the release gate warns about it. Any other
+failed boot fails at once.
 The app retries an unanswered first bootstrap request (a refusal still fails
 at once); the last attempt is scheduled to start within 60 seconds of the
 first, and each attempt can wait out its 15-second request timeout, so
@@ -149,9 +154,12 @@ Local startup diagnostics and scoped device captures preserve setup failures.
 A short-background cycle measured at three seconds or longer is repeated,
 eight cycles at most and none started after the case's first six minutes,
 before the case fails; the suite cannot tell OS latency from app latency.
-`mobile/e2e/NATIVE_ACCEPTANCE.md` has the rules.
+`docs/NATIVE_ACCEPTANCE.md` has the rules.
 Fixture shutdown defers cancellation until worker/API cleanup and its evidence
-write finish; the workflow still enforces a bounded cleanup deadline.
+write finish; the workflow still enforces a bounded cleanup deadline. A
+runner refused by a fixture that has already recorded, for its own run, a passed
+verdict and then passed cleanup (it waits up to 30 seconds for that record)
+exits passed; refused without both, it fails.
 
 Every workflow uses standard GitHub-hosted runners, as mapped in
 `docs/CI_RUNNERS.md`. `scripts/ci/check-hosted-runners.py` rejects paid runner

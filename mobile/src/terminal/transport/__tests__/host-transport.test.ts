@@ -605,7 +605,7 @@ function bundledHostWorker(bridge: WiredBridge, signal: FakeSignal) {
  * with fake timers on and every peer under its own session id. `retire` puts
  * back everything it replaced.
  */
-async function replacingHost() {
+async function replacingHost(options: { isForeground?: () => boolean } = {}) {
   const ids = jest.mocked(randomBytes);
   let drawn = 0;
   ids.mockImplementation((length: number) => {
@@ -616,12 +616,17 @@ async function replacingHost() {
   const bridge = new WiredBridge();
   const signal = new FakeSignal();
   const worker = bundledHostWorker(bridge, signal);
+  let signals = 0;
   const transport = createHostTransport({
     hostId: HOST_ID,
     hostIdentityPublicKey: "host-key",
     bridge,
-    openSignal: () => signal,
+    openSignal: () => {
+      signals += 1;
+      return signal;
+    },
     probeTrustResult: async () => ({ status: "trusted", directlyPinned: true, confirmed: true }),
+    ...(options.isForeground === undefined ? {} : { isForeground: options.isForeground }),
   });
   const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
   const connects = () =>
@@ -647,6 +652,8 @@ async function replacingHost() {
     worker,
     transport,
     connects,
+    /** Signalling sockets opened: one per connection attempt. */
+    signals: () => signals,
     /** Each rebuild the worker asked native for: when, and the row's count. */
     asked,
     retire,
@@ -1985,6 +1992,264 @@ describe("HostTransport waiting five minutes for its next attempt", () => {
       expect(host.signals()).toBe(attempts + 2);
     } finally {
       host.restore();
+    }
+  });
+});
+
+describe("HostTransport network change while reconnecting", () => {
+  /** The host ends the newest peer: the bundled worker drops it, and native
+   *  waits for its next quick attempt. */
+  async function peerEnded(host: Awaited<ReturnType<typeof replacingHost>>) {
+    host.signal.emit({
+      type: "rtc.status",
+      session_id: host.connects().at(-1)?.rtcSessionId,
+      scope_type: "host",
+      scope_id: HOST_ID,
+      protocol: "spawn.host.ctl",
+      protocol_version: 2,
+      status: "unavailable",
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(host.transport.state).toBe("reconnecting");
+  }
+
+  /** Native and the bundled worker, with what native ever asked the worker to
+   *  restart, and everything the person was told. */
+  async function watched(options: { isForeground?: () => boolean } = {}) {
+    const host = await replacingHost(options);
+    const told: TransportError[] = [];
+    host.transport.on("error", (error) => told.push(error));
+    return {
+      ...host,
+      told,
+      restarts: () => host.bridge.sent.filter((message) => message.type === "network-changed"),
+    };
+  }
+
+  test("a network change while waiting for a quick attempt tries at once, only in the foreground for a host listed online, and never reaches the worker", async () => {
+    // The bundled worker, so that what it would do with a network change is its own.
+    let foreground = true;
+    const host = await watched({ isForeground: () => foreground });
+    const { transport } = host;
+    try {
+      await peerEnded(host);
+      const attempts = host.signals();
+      const before = host.told.length;
+      // In the background the wait stands, and the worker is not asked.
+      foreground = false;
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("reconnecting");
+      // Nor for a host the server lists as offline.
+      foreground = true;
+      transport.setListedOnline?.(false);
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("reconnecting");
+      expect(host.signals()).toBe(attempts);
+      expect(host.restarts()).toHaveLength(0);
+      // In the foreground, listed online: the next attempt is made now.
+      transport.setListedOnline?.(true);
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(host.restarts()).toHaveLength(0);
+      expect(host.signals()).toBe(attempts + 1);
+      expect(transport.state).toBe("signalling");
+      // Nothing is said: no internal text about a peer the worker never held.
+      expect(host.told.slice(before)).toEqual([]);
+      expect(transport.lastError?.message).not.toMatch(/RTCPeerConnection/);
+      // The attempt goes on as any other.
+      host.signal.emit(HOST_RTC_CONFIG);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("connecting");
+      await host.up();
+      expect(host.told.slice(before)).toEqual([]);
+    } finally {
+      host.retire();
+    }
+  });
+
+  test("a network change makes at most one early attempt every 30 seconds", async () => {
+    const host = await watched();
+    const { transport } = host;
+    try {
+      await peerEnded(host);
+      const attempts = host.signals();
+      const early = Date.now();
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(host.signals()).toBe(attempts + 1);
+      // That attempt is refused at once, and native waits for its next one.
+      host.signal.emit(HOST_RTC_CONFIG);
+      await jest.advanceTimersByTimeAsync(0);
+      await peerEnded(host);
+      // Five seconds after the early attempt, with that wait still standing
+      // (the clock moves, no timer runs): the network changes again.
+      jest.setSystemTime(early + 5_000);
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(host.signals()).toBe(attempts + 1);
+      expect(transport.state).toBe("reconnecting");
+      expect(host.restarts()).toHaveLength(0);
+      // Thirty-one seconds after it, a network change makes one again.
+      jest.setSystemTime(early + 31_000);
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(host.signals()).toBe(attempts + 2);
+      expect(transport.state).toBe("signalling");
+      expect(host.restarts()).toHaveLength(0);
+      expect(transport.lastError?.message).not.toMatch(/RTCPeerConnection/);
+    } finally {
+      host.retire();
+    }
+  });
+
+  test("a network change while a quick attempt is signalling ends it, and a fresh socket opens about a second later, with nothing sent to the worker", async () => {
+    // The attempt's socket may be on the network that went away, and nothing
+    // else would end the attempt before its 25-second connect limit.
+    const host = await watched();
+    const { transport } = host;
+    try {
+      await peerEnded(host);
+      // The waiting attempt starts on its own timer (backoff attempt 0).
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(transport.state).toBe("signalling");
+      const attempts = host.signals();
+      const before = host.told.length;
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("reconnecting");
+      expect(host.restarts()).toHaveLength(0);
+      // The plain loss, never the worker's words about a peer it does not hold.
+      expect(host.told.slice(before)).toEqual([
+        {
+          code: "connection_lost",
+          message: "The host connection was lost. Retry the request when it reconnects.",
+          retryable: true,
+        },
+      ]);
+      // Backoff attempt 1: 0.7 to 1.3 seconds, then one fresh socket.
+      await jest.advanceTimersByTimeAsync(650);
+      expect(host.signals()).toBe(attempts);
+      await jest.advanceTimersByTimeAsync(700);
+      expect(host.signals()).toBe(attempts + 1);
+      expect(transport.state).toBe("signalling");
+      // The fresh attempt ends at its own 25-second limit (25.7 to 26.3 s
+      // after the change), not the ended attempt's (24.35 to 24.65 s).
+      await jest.advanceTimersByTimeAsync(23_800);
+      expect(transport.state).toBe("signalling");
+      expect(host.signals()).toBe(attempts + 1);
+      await jest.advanceTimersByTimeAsync(1_200);
+      expect(transport.state).toBe("reconnecting");
+      expect(host.restarts()).toHaveLength(0);
+    } finally {
+      host.retire();
+    }
+  });
+
+  test("a network change while the first attempt is signalling ends it, and a fresh socket opens half a second later, with nothing sent to the worker", async () => {
+    const bridge = new WiredBridge();
+    const signal = new FakeSignal();
+    const worker = bundledHostWorker(bridge, signal);
+    let signals = 0;
+    const transport = createHostTransport({
+      hostId: HOST_ID,
+      hostIdentityPublicKey: "host-key",
+      bridge,
+      openSignal: () => {
+        signals += 1;
+        return signal;
+      },
+      probeTrustResult: async () => ({ status: "trusted", directlyPinned: true, confirmed: true }),
+    });
+    const told: TransportError[] = [];
+    transport.on("error", (error) => told.push(error));
+    try {
+      const opened = transport.open().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await flush();
+      jest.useFakeTimers();
+      expect(transport.state).toBe("signalling");
+      expect(signals).toBe(1);
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("reconnecting");
+      expect(bridge.sent.filter((message) => message.type === "network-changed")).toHaveLength(0);
+      expect(told.map((error) => error.code)).toEqual(["connection_lost"]);
+      // Backoff attempt 0: 0.35 to 0.65 seconds, then one fresh socket.
+      await jest.advanceTimersByTimeAsync(300);
+      expect(signals).toBe(1);
+      await jest.advanceTimersByTimeAsync(400);
+      expect(signals).toBe(2);
+      expect(transport.state).toBe("signalling");
+      signal.emit(HOST_RTC_CONFIG);
+      await jest.advanceTimersByTimeAsync(0);
+      const connect = bridge.sent.filter((message) => message.type === "connect").at(-1);
+      worker.bringUp(connect?.type === "connect" ? connect.rtcSessionId : "", { hello: true });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(transport.state).toBe("ready");
+      expect(await opened).toBeNull();
+      expect(told.map((error) => error.code)).toEqual(["connection_lost"]);
+    } finally {
+      jest.useRealTimers();
+      transport.close();
+      worker.retire();
+    }
+  });
+
+  test("a network change before the connection is opened, its worker document still loading, changes nothing", async () => {
+    const bridge = Object.assign(new FakeBridge(), {
+      whenReady: () => new Promise<void>(() => {}),
+    });
+    const signal = new FakeSignal();
+    let signals = 0;
+    const transport = createHostTransport({
+      hostId: HOST_ID,
+      hostIdentityPublicKey: "host-key",
+      bridge,
+      openSignal: () => {
+        signals += 1;
+        return signal;
+      },
+    });
+    const told: TransportError[] = [];
+    transport.on("error", (error) => told.push(error));
+    try {
+      transport.prepare?.();
+      await flush();
+      expect(transport.state).toBe("signalling");
+      transport.networkChanged?.();
+      await flush();
+      expect(transport.state).toBe("signalling");
+      expect(signals).toBe(1);
+      expect(told).toEqual([]);
+      expect(bridge.sent).toEqual([]);
+    } finally {
+      transport.close();
+    }
+  });
+
+  test("a network change on a connected peer still asks the worker for an ICE restart", async () => {
+    const host = await watched();
+    const { bridge, transport } = host;
+    try {
+      const attempts = host.signals();
+      let signs = 0;
+      bridge.onMessage((message) => {
+        if (message.type === "sign-request") signs += 1;
+      });
+      transport.networkChanged?.();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(host.restarts()).toHaveLength(1);
+      // The worker offers again on the peer it holds: a restart, not a new attempt.
+      expect(signs).toBe(1);
+      expect(host.signals()).toBe(attempts);
+      expect(transport.state).toBe("ready");
+      expect(host.told).toEqual([]);
+    } finally {
+      host.retire();
     }
   });
 });
