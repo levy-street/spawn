@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import { type AgentRestartResult, restartSessionAgent } from "@/components/launcher/agent-restart";
 import { pendingLaunches } from "@/components/launcher/pending-launch";
@@ -18,6 +18,7 @@ import { cachedListItem } from "@/data/cached-list-item";
 import { restartConversationHooks } from "@/data/queries/conversation";
 import { killSession, removeSessionPanes } from "@/data/queries/session-teardown";
 import { qk } from "@/data/queryKeys";
+import { isRestartConflict } from "@/data/selectors/lost-session-restart";
 import type { AgentDef } from "@/data/types/domain";
 
 /** Definitions change when someone edits them in Settings, not per keystroke. */
@@ -155,14 +156,41 @@ export function useRenameTerminalSession(sessionId: string) {
 }
 
 /**
+ * The session's row read from the server again, never from the cache, for a
+ * decision that must not act on a stale one: the restart a terminal makes by
+ * itself (`components/terminal-ui/lost-session-restart.ts`). Null when the
+ * server answers that it does not have the session; any other failure
+ * rejects.
+ */
+export function useSessionRecheck(sessionId: string): () => Promise<SessionOut | null> {
+  const queryClient = useQueryClient();
+  return useCallback(
+    () =>
+      queryClient
+        .fetchQuery({
+          queryKey: qk.session(sessionId),
+          queryFn: () => getSession(sessionId),
+          staleTime: 0,
+        })
+        .catch((error: unknown) => {
+          if (answeredGone(error, SESSION_NOT_FOUND)) return null;
+          throw error;
+        }),
+    [queryClient, sessionId],
+  );
+}
+
+/**
  * Restart the window as what it was opened as: the session is restarted and,
  * for an agent window, the agent's resume command is queued for the terminal
- * to type the moment the fresh shell connects (`agent-restart.ts`).
+ * to type the moment the fresh shell connects (`agent-restart.ts`). A restart
+ * the terminal makes by itself names the run it means (`expectedStartedAt`);
+ * the menu's names none.
  */
 export function useRestartTerminalSession(sessionId: string) {
   const queryClient = useQueryClient();
-  return useMutation<AgentRestartResult, Error, void>({
-    mutationFn: async () => {
+  return useMutation<AgentRestartResult, Error, string | undefined>({
+    mutationFn: async (expectedStartedAt) => {
       const session = await getSession(sessionId);
       const agents = await queryClient
         .ensureQueryData({ queryKey: qk.agents(), queryFn: listAgents })
@@ -171,7 +199,7 @@ export function useRestartTerminalSession(sessionId: string) {
         session,
         agents,
         restart: async (id) => {
-          const saved = await restartSession(id);
+          const saved = await restartSession(id, expectedStartedAt);
           queryClient.setQueryData(qk.session(id), saved);
           return saved;
         },
@@ -183,6 +211,12 @@ export function useRestartTerminalSession(sessionId: string) {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: qk.sessions() });
+    },
+    onError: (error) => {
+      // Another device restarted or moved it first: the row is read again.
+      if (isRestartConflict(error)) {
+        void queryClient.invalidateQueries({ queryKey: qk.session(sessionId), exact: true });
+      }
     },
   });
 }

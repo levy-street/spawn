@@ -4,7 +4,11 @@ import { useEffect, useRef } from "react";
 import type { SessionConnectionInfo } from "@/components/terminal/ConnectionChip";
 import type { TerminalHandle } from "@/components/terminal/Terminal";
 import { deliverQueuedLaunch, refusalWatch } from "@/components/workspace/launch-delivery";
-import { attachedLaunchHost, pendingLaunch } from "@/components/workspace/pending-launch";
+import {
+  attachedLaunchHost,
+  launchTakesFocus,
+  pendingLaunch,
+} from "@/components/workspace/pending-launch";
 import type { AgentNotice } from "@/lib/agent-notice";
 import type { Session } from "@/lib/api";
 import { agentRunning } from "@/lib/conversation";
@@ -81,6 +85,8 @@ export function usePendingLaunchDrain({
       }
       const connection = connectionRef.current;
       const questions = connection ? askWindowHost(attachedHost, connection, sessionId) : null;
+      // A launch an automatic restart queued leaves focus where it is.
+      const takesFocus = launchTakesFocus(pendingLaunch.peekLaunch(sessionId, attachedHost));
       void deliverQueuedLaunch({
         peek: () => pendingLaunch.peekLaunch(sessionId, attachedHost),
         take: () => pendingLaunch.takeLaunch(sessionId, attachedHost),
@@ -92,7 +98,7 @@ export function usePendingLaunchDrain({
         type: (command) => {
           const typing = getHandle() ?? handle;
           typing.sendInput(`${command}\r`);
-          requestAnimationFrame(() => typing.focus());
+          if (takesFocus) requestAnimationFrame(() => typing.focus());
         },
       })
         .then((delivered) => {

@@ -21,6 +21,9 @@ export interface SessionConnectionInfo extends ConnInfo {
   v3: boolean;
   dcOpen: boolean;
   notRunningNotice?: string | null;
+  /** The run (host and start) the host refused while `notRunningNotice`
+   *  shows, as the terminal attached it; null otherwise. */
+  notRunningRun?: { hostId: string; startedAt: string } | null;
   /** Set when the connection was refused because the host identity could not
    * be verified against a local pin. A refusal is terminal, not a retry. */
   signedRtcRefusal?: SignedRtcRefusalReason | null;

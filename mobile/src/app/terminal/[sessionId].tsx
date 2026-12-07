@@ -16,6 +16,7 @@ import {
   useKillTerminalSession,
   useRenameTerminalSession,
   useRestartTerminalSession,
+  useSessionRecheck,
   useTerminalData,
 } from "@/data/queries/terminal";
 import { restartDetail } from "@/data/selectors/agent";
@@ -52,6 +53,7 @@ export default function TerminalScreen(): React.JSX.Element {
   const data = useTerminalData(sessionId);
   const rename = useRenameTerminalSession(sessionId);
   const restart = useRestartTerminalSession(sessionId);
+  const recheck = useSessionRecheck(sessionId);
   const kill = useKillTerminalSession(sessionId);
   const toast = useToast();
 
@@ -185,7 +187,8 @@ export default function TerminalScreen(): React.JSX.Element {
         onDismiss={() => router.back()}
         onKill={() => killSession(sessionName)}
         onRename={(name) => rename.mutateAsync(name).then(() => undefined)}
-        onRestart={() => restart.mutateAsync()}
+        onRecheck={recheck}
+        onRestart={(expectedStartedAt) => restart.mutateAsync(expectedStartedAt)}
         restartDetail={restartDetail(data.session, data.agents)}
         session={data.session}
       />

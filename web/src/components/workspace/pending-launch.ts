@@ -23,8 +23,23 @@ import { askInFlight } from "@/lib/in-flight";
 export const PENDING_LAUNCH_TTL_MS = 15 * 60 * 1_000;
 
 /** A command and, for a plain Codex, the same with `--no-daemon`
- *  (`queuedLaunch` in agent-command.ts). */
-export type PendingLaunchCommand = { command: string; codexNoDaemon: string | null };
+ *  (`queuedLaunch` in agent-command.ts). `focus: false` marks one queued by a
+ *  restart the window made by itself: typing it leaves keyboard focus where
+ *  it is, since the person may be typing in another pane. */
+export type PendingLaunchCommand = { command: string; codexNoDaemon: string | null; focus?: false };
+
+/** Whether typing `launch` puts keyboard focus on its terminal. */
+export function launchTakesFocus(launch: PendingLaunchCommand | null): boolean {
+  return launch?.focus !== false;
+}
+
+function launchOf(launch: PendingLaunchCommand): PendingLaunchCommand {
+  return {
+    command: launch.command,
+    codexNoDaemon: launch.codexNoDaemon,
+    ...(launch.focus === false ? { focus: false as const } : {}),
+  };
+}
 
 type QueuedLaunch = PendingLaunchCommand & { hostId: string; expiresAt: number };
 
@@ -60,14 +75,9 @@ export const pendingLaunch = {
     launch: string | PendingLaunchCommand,
     now: number = Date.now(),
   ): void {
-    const { command, codexNoDaemon } =
-      typeof launch === "string" ? { command: launch, codexNoDaemon: null } : launch;
-    queued.set(sessionId, {
-      hostId,
-      command,
-      codexNoDaemon,
-      expiresAt: now + PENDING_LAUNCH_TTL_MS,
-    });
+    const queuedLaunch =
+      typeof launch === "string" ? { command: launch, codexNoDaemon: null } : launchOf(launch);
+    queued.set(sessionId, { ...queuedLaunch, hostId, expiresAt: now + PENDING_LAUNCH_TTL_MS });
   },
   /** Whether a command is waiting for the window as it runs on `hostId`,
    *  without claiming it. A pane that has no terminal handle yet asks this
@@ -84,7 +94,7 @@ export const pendingLaunch = {
     now: number = Date.now(),
   ): PendingLaunchCommand | null {
     const launch = waiting(sessionId, hostId, now);
-    return launch ? { command: launch.command, codexNoDaemon: launch.codexNoDaemon } : null;
+    return launch ? launchOf(launch) : null;
   },
   /** Forget a queued command — the launch it was queued for never happened. */
   clear(sessionId: string): void {
@@ -105,7 +115,7 @@ export const pendingLaunch = {
     const launch = waiting(sessionId, hostId, now);
     if (!launch) return null;
     queued.delete(sessionId);
-    return { command: launch.command, codexNoDaemon: launch.codexNoDaemon };
+    return launchOf(launch);
   },
   /**
    * The window has been seen running on `hostId`: a command queued for it as

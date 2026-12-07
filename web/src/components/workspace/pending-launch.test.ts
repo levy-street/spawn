@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { attachedLaunchHost, PENDING_LAUNCH_TTL_MS, pendingLaunch } from "./pending-launch";
+import {
+  attachedLaunchHost,
+  launchTakesFocus,
+  PENDING_LAUNCH_TTL_MS,
+  pendingLaunch,
+} from "./pending-launch";
 
 declare function describe(name: string, callback: () => void): void;
 declare function test(name: string, callback: () => void | Promise<void>): void;
@@ -44,6 +49,25 @@ describe("pendingLaunch", () => {
     assert.equal(pendingLaunch.take("w4", "dream", 1_000 + PENDING_LAUNCH_TTL_MS), null);
     // Gone, not merely hidden.
     assert.equal(pendingLaunch.has("w4", "dream", 1_000), false);
+  });
+
+  test("a launch an automatic restart queued is typed without taking focus", () => {
+    pendingLaunch.set("w6", "dream", { command: "claude --resume x", codexNoDaemon: null }, 0);
+    assert.equal(launchTakesFocus(pendingLaunch.peekLaunch("w6", "dream", 1)), true);
+    pendingLaunch.set(
+      "w6",
+      "dream",
+      { command: "claude --resume x", codexNoDaemon: null, focus: false },
+      0,
+    );
+    assert.equal(launchTakesFocus(pendingLaunch.peekLaunch("w6", "dream", 1)), false);
+    assert.deepEqual(pendingLaunch.takeLaunch("w6", "dream", 1), {
+      command: "claude --resume x",
+      codexNoDaemon: null,
+      focus: false,
+    });
+    // Nothing queued: whatever is typed is the person's own, as before.
+    assert.equal(launchTakesFocus(null), true);
   });
 
   test("a refused launch is forgotten", () => {

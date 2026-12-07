@@ -14,6 +14,8 @@ import {
   restartSession,
 } from "@/data/api/endpoints/sessions";
 import { qk } from "@/data/queryKeys";
+import { resetLostSessionRestartsCache } from "@/data/stores/lost-session-restarts";
+import type { Host, Session } from "@/data/types/domain";
 import type { NativeToWorkerMessage, WorkerBridge } from "@/terminal/transport/bridge";
 import { CONNECT_TIMEOUT_MS, type HostTransportOptions } from "@/terminal/transport/types";
 import { sessionWorkerSource, spctFrame } from "@/terminal/worker/__tests__/worker-harness";
@@ -164,17 +166,22 @@ function terminalScreen() {
   );
 }
 
-async function openTerminal(options: { queryClient?: QueryClient } = {}) {
+async function openTerminal(
+  options: { queryClient?: QueryClient; host?: Partial<Host>; session?: Partial<Session> } = {},
+) {
   jest.useFakeTimers();
   jest.clearAllMocks();
   mockAttachments.length = mockRootCommands.length = 0;
   mockSessionId = FIXTURE_IDS.session;
   AppState.currentState = "active";
-  const session = makeSession();
+  const session = makeSession(options.session);
   jest.mocked(getSession).mockResolvedValue(session);
-  jest.mocked(getHost).mockImplementation(async (id) => makeHost({ id }));
+  jest.mocked(getHost).mockImplementation(async (id) => makeHost({ id, ...options.host }));
   const element = terminalScreen;
-  const screen = await renderWithProviders(element(), options);
+  const screen = await renderWithProviders(
+    element(),
+    options.queryClient ? { queryClient: options.queryClient } : {},
+  );
   await waitFor(() => expect(mockAttachments).toHaveLength(1));
   await fireEvent(screen.getByTestId("worker"), "load");
   const advance = (ms: number) => act(() => jest.advanceTimersByTimeAsync(ms));
@@ -773,5 +780,66 @@ describe("what the server says is gone stays gone until a newer lookup of it suc
     } finally {
       jest.mocked(getHost).mockImplementation(async (id) => makeHost({ id }));
     }
+  });
+});
+
+describe("a session its host has lost restarts by itself", () => {
+  // The host's daemon has reported every exit since before the session started.
+  const reliable = { reliable_exit_reports_since: "2026-08-21T00:00:00.000Z" };
+  beforeEach(() => resetLostSessionRestartsCache());
+  afterAll(() => resetLostSessionRestartsCache());
+
+  test("a refusal on a reliable host: one re-check, then exactly one restart naming the run", async () => {
+    const { screen, session, advance, notice, pair } = await openTerminal({ host: reliable });
+    jest.mocked(restartSession).mockResolvedValue({
+      ...session,
+      status: "starting",
+      started_at: "2026-08-22T00:05:00.000Z",
+    });
+    expect(getSession).toHaveBeenCalledTimes(1);
+    await pair("open", "ctl");
+    await pair("data", "ctl", frame);
+    await waitFor(() => expect(restartSession).toHaveBeenCalledTimes(1));
+    expect(restartSession).toHaveBeenCalledWith(session.id, session.started_at);
+    // The opening read, the re-check, and the restart's own read.
+    expect(getSession).toHaveBeenCalledTimes(3);
+    await advance(1_000);
+    expect(restartSession).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Session restarted.")).toBeOnTheScreen();
+    expect(notice()).toBeNull();
+  });
+
+  test("a host that does not say since when its exits are reliable: nothing by itself", async () => {
+    const { advance, notice, pair } = await openTerminal();
+    await pair("open", "ctl");
+    await pair("data", "ctl", frame);
+    expect(notice()).toBeOnTheScreen();
+    await advance(1_000);
+    expect(getSession).toHaveBeenCalledTimes(1);
+    expect(restartSession).not.toHaveBeenCalled();
+    expect(notice()).toBeOnTheScreen();
+  });
+
+  test("a refusal of an earlier run does not count for the run that replaced it", async () => {
+    // Run 1 started before the host's reliable daemon: refused, and left alone.
+    const { screen, session, advance, notice, pair } = await openTerminal({
+      host: { reliable_exit_reports_since: "2026-08-22T00:01:00.000Z" },
+    });
+    await pair("open", "ctl");
+    await pair("data", "ctl", frame);
+    expect(notice()).toBeOnTheScreen();
+    await advance(1_000);
+    expect(restartSession).not.toHaveBeenCalled();
+    // Another device restarted it: run 2 runs, and nothing has refused it.
+    await act(() =>
+      screen.queryClient.setQueryData(qk.session(session.id), {
+        ...session,
+        started_at: "2026-08-22T00:02:00.000Z",
+      }),
+    );
+    await advance(1_000);
+    expect(notice()).toBeNull();
+    expect(getSession).toHaveBeenCalledTimes(1);
+    expect(restartSession).not.toHaveBeenCalled();
   });
 });

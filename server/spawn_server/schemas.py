@@ -1432,6 +1432,22 @@ class SessionCreate(BaseModel):
     tile: TilePlacement | None = None
 
 
+class SessionRestart(BaseModel):
+    """A restart that names the run it means.
+
+    `expected_started_at` is the `started_at` the client saw the session run
+    with, sent back as it was received. When given and the row's start is not
+    that instant — another device restarted or moved the window since — the
+    restart is refused with 409 `restart_conflict` and nothing changes, so two
+    devices acting on the same lost session cannot both restart it (the second
+    would end what the first launched). Omitted, or no body at all: any run is
+    restarted, as always."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_started_at: datetime | None = None
+
+
 class SessionMove(BaseModel):
     """Where a window runs, changed: the same row on another host.
 

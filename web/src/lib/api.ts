@@ -150,6 +150,9 @@ export const HostSchema = z.object({
   session_count: z.number().int(),
   /** Mesh R9: chain-capable hosts refuse the legacy per-host endorsement path. */
   supports_account_chains: z.boolean().default(false),
+  /** Since when the host's daemon has reported every session exit it sees,
+   *  without a break; null for an older daemon (`lib/lost-session-restart.ts`). */
+  reliable_exit_reports_since: z.string().nullable().optional(),
   /* Capacity. Every field is nullable and stays null for a daemon that
    * predates telemetry or runs with SPAWND_NO_TELEMETRY — the strip draws no
    * meter at all rather than an empty one, which says something different.
@@ -1365,11 +1368,15 @@ export const sessions = {
       schema: SessionSchema,
     }),
   rename: (id: string, name: string | null) => sessions.update(id, { name }),
-  /** Respawns the shell in the session's cwd. */
-  restart: (id: string) =>
+  /** Respawns the shell in the session's cwd. `expectedStartedAt` names the
+   *  run meant (the `started_at` seen, as served): the server answers 409
+   *  `restart_conflict` when the window has started again since. */
+  restart: (id: string, expectedStartedAt?: string) =>
     api(`/api/sessions/${id}/restart`, {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(
+        expectedStartedAt === undefined ? {} : { expected_started_at: expectedStartedAt },
+      ),
       schema: SessionSchema,
     }),
   /**
