@@ -422,6 +422,33 @@ test("several rows are picked with the platform's keys and deleted together", as
     .toEqual(["/Users/tester/a.txt", "/Users/tester/c.txt", "/Users/tester/d.txt"]);
 });
 
+test("the Delete key acts on the selected rows only, never on a row just picked out", async ({
+  page,
+}) => {
+  const deletes: string[] = [];
+  await mockApp(page, {
+    files: () => home([{ name: "a.txt" }, { name: "b.txt" }]),
+    fileDelete: async (_h, body, route) => {
+      deletes.push((body as { path: string }).path);
+      await route.fulfill({ status: 200, json: { path: (body as { path: string }).path } });
+    },
+  });
+
+  await page.goto(`/hosts/${HOST_ID}/files`);
+  await item(page, "a.txt").click();
+  // Ctrl-click (this is not a Mac) takes it out; the keyboard stays on it.
+  await item(page, "a.txt").click({ modifiers: ["Control"] });
+  await expect(item(page, "a.txt")).toHaveAttribute("aria-selected", "false");
+  await page.keyboard.press("Delete");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(deletes).toEqual([]);
+
+  // Selected, it goes.
+  await item(page, "b.txt").click();
+  await page.keyboard.press("Delete");
+  await expect(page.getByRole("dialog", { name: "Delete “b.txt” permanently?" })).toBeVisible();
+});
+
 test("a link is never offered Delete, and a refusal the host cannot explain says nothing changed", async ({
   page,
 }) => {

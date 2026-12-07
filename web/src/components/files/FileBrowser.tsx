@@ -1343,12 +1343,6 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
     [order, rowByKey, selection],
   );
 
-  const actionRows = (): EntryFlatRow[] => {
-    if (selectedRows.length > 0) return selectedRows;
-    const focus = selection.focus ? rowByKey.get(selection.focus) : undefined;
-    return focus ? [focus] : [];
-  };
-
   /** Chords that work anywhere in the browser, not only on the list. */
   const runBrowserChord = (action: ExplorerShortcut): boolean => {
     switch (action.kind) {
@@ -1429,7 +1423,9 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
         hover.pin({ path: focusRow.entry.path });
         return true;
       case "delete":
-        void deleteEntries(actionRows());
+        // The selected rows only: with nothing selected it does nothing, even
+        // on a row the keyboard is on (one just Ctrl/⌘-clicked out, say).
+        if (selectedRows.length > 0) void deleteEntries(selectedRows);
         return true;
       case "escape":
         if (hover.value !== null) hover.cancel();
