@@ -151,7 +151,7 @@ import {
   toggleKey,
 } from "@/lib/files/selection";
 import { sortEntries, toggleSort } from "@/lib/files/sort";
-import { flattenTree, outermostItems, type TreeRow } from "@/lib/files/tree";
+import { contextRowKeys, flattenTree, outermostItems, type TreeRow } from "@/lib/files/tree";
 import { pushTypeAhead, type TypeAheadState, typeAheadMatch } from "@/lib/files/type-ahead";
 import { HostControlClient, HostControlError, type HostDirEntry } from "@/lib/hostControl";
 import { holdInFlight } from "@/lib/in-flight";
@@ -371,6 +371,9 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
   const [selection, setSelection] = useState<SelectionState>(EMPTY_SELECTION);
   const [pendingSelect, setPendingSelect] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
+  // Read by a delete's confirm when it is raised.
+  const filterNowRef = useRef(filter);
+  filterNowRef.current = filter;
   const [filterOpen, setFilterOpen] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [creating, setCreating] = useState<{ dir: string; kind: "folder" | "file" } | null>(null);
@@ -507,6 +510,9 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
     [rows],
   );
   const order = useMemo(() => entryRowList.map((row) => row.entry.path), [entryRowList]);
+  // Rows shown only because something inside them matches the filter: the
+  // keyboard walks through them, but select-all and Shift ranges leave them.
+  const contextKeys = useMemo(() => contextRowKeys(entryRowList), [entryRowList]);
   const rowByKey = useMemo(
     () => new Map(entryRowList.map((row) => [row.entry.path, row])),
     [entryRowList],
@@ -1090,6 +1096,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
       const copy = deleteConfirmCopy(
         targets.map((row) => ({ name: row.entry.name, isDir: row.entry.is_dir === true })),
         hostName,
+        { filtered: filterNowRef.current.trim() !== "" },
       );
       deletingRef.current = true;
       const ok = await confirm({
@@ -1340,7 +1347,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
               ? { by: page }
               : action.to;
         const mode = action.extend ? "extend" : action.keep ? "focus" : "select";
-        setSelection((current) => moveFocus(order, current, target, mode));
+        setSelection((current) => moveFocus(order, current, target, mode, contextKeys));
         return true;
       }
       case "expand":
@@ -1366,7 +1373,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
         goUp();
         return true;
       case "selectAll":
-        setSelection((current) => selectAll(order, current));
+        setSelection((current) => selectAll(order, current, contextKeys));
         return true;
       case "toggleSelected":
         setSelection((current) => toggleFocused(current));
@@ -1422,7 +1429,9 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
     const apple = detectAppleModifiers();
     const toggle = apple ? event.metaKey : event.ctrlKey;
     if (event.shiftKey) {
-      setSelection((current) => selectRange(order, current, key, { additive: toggle }));
+      setSelection((current) =>
+        selectRange(order, current, key, { additive: toggle, skip: contextKeys }),
+      );
       return;
     }
     if (toggle) {

@@ -30,6 +30,12 @@ export type TreeRow =
       depth: number;
       parentDir: string;
       expanded: boolean;
+      /**
+       * Shown only because something inside it matches the filter; its own
+       * name does not. Select-all and Shift ranges never pick it up: deleting
+       * it would take everything the filter is hiding with it.
+       */
+      context?: boolean;
     }
   | {
       kind: "status";
@@ -75,7 +81,14 @@ export function flattenTree(options: FlattenOptions): FlatTree {
       const matches = nameMatches(entry.name, query);
       const childMatches = children.some((row) => row.kind === "entry");
       if (!matches && !childMatches) continue;
-      out.push({ kind: "entry", entry, depth, parentDir: dir, expanded: open });
+      out.push({
+        kind: "entry",
+        entry,
+        depth,
+        parentDir: dir,
+        expanded: open,
+        ...(matches ? {} : { context: true }),
+      });
       // Children were filtered on the way up, so a folder kept for its
       // matches shows just those.
       out.push(...children);
@@ -109,6 +122,13 @@ export function outermostItems<T extends { path: string; isDir: boolean }>(
 }
 
 /** The entry rows alone, in order: what selection and type-ahead walk. */
+/** The keys of the context rows: shown only because something inside matches. */
+export function contextRowKeys(rows: readonly TreeRow[]): Set<string> {
+  const keys = new Set<string>();
+  for (const row of rows) if (row.kind === "entry" && row.context) keys.add(row.entry.path);
+  return keys;
+}
+
 export function entryRows(rows: readonly TreeRow[]): Array<Extract<TreeRow, { kind: "entry" }>> {
   return rows.filter((row): row is Extract<TreeRow, { kind: "entry" }> => row.kind === "entry");
 }

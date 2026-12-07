@@ -133,6 +133,11 @@ export function changeErrorCopy(
   }
 }
 
+/** Said by a delete's confirm when a folder is going while a filter is on.
+ *  The phone says the same. */
+export const FOLDERS_GO_WITH_FILTERED =
+  "Folders go with everything inside them, including items the filter is hiding.";
+
 export interface DeleteConfirmCopy {
   title: string;
   body: string;
@@ -146,13 +151,17 @@ export interface DeleteConfirmCopy {
 export function deleteConfirmCopy(
   items: ReadonlyArray<{ name: string; isDir: boolean }>,
   host: string,
+  /** A filter is narrowing the list: a folder's contents may be out of sight. */
+  { filtered = false }: { filtered?: boolean } = {},
 ): DeleteConfirmCopy {
   const confirmLabel = "Delete permanently";
   const only = items.length === 1 ? items[0] : undefined;
   const folders = items.some((item) => item.isDir)
-    ? only
-      ? " Everything inside the folder goes with it."
-      : " Folders go with everything inside them."
+    ? filtered
+      ? ` ${FOLDERS_GO_WITH_FILTERED}`
+      : only
+        ? " Everything inside the folder goes with it."
+        : " Folders go with everything inside them."
     : "";
   return {
     title: only

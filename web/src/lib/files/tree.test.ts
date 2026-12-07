@@ -1,8 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import type { HostDirEntry } from "@/lib/hostControl";
 import type { DirectoryListing } from "./listing";
+import {
+  EMPTY_SELECTION,
+  moveFocus,
+  type SelectionState,
+  selectAll,
+  selectOnly,
+  selectRange,
+  toggleKey,
+} from "./selection";
 import { DEFAULT_SORT } from "./sort";
-import { entryRows, flattenTree, outermostItems, type TreeFolderState } from "./tree";
+import {
+  contextRowKeys,
+  entryRows,
+  flattenTree,
+  outermostItems,
+  type TreeFolderState,
+  type TreeRow,
+} from "./tree";
 
 function entry(path: string, isDir = false): HostDirEntry {
   const name = path.split("/").at(-1) ?? path;
@@ -187,5 +203,116 @@ describe("what a delete removes", () => {
       { path: "/h/b", isDir: false },
     ];
     expect(outermostItems(items, within)).toEqual(items);
+  });
+});
+
+describe("a filter's context rows", () => {
+  // A folder shown only because something inside it matches: deleting it
+  // would take everything the filter is hiding, so nothing picks it up in bulk.
+  const tree = new Map<string, TreeFolderState>([
+    [
+      "/h",
+      {
+        listing: listing("/h", [
+          entry("/h/lib", true),
+          entry("/h/src", true),
+          entry("/h/test-notes.md"),
+          entry("/h/zeta.txt"),
+        ]),
+        loading: false,
+        error: null,
+      },
+    ],
+    [
+      "/h/src",
+      {
+        listing: listing("/h/src", [
+          entry("/h/src/main.rs"),
+          entry("/h/src/lib.rs"),
+          entry("/h/src/test_io.rs"),
+          entry("/h/src/test_util.rs"),
+        ]),
+        loading: false,
+        error: null,
+      },
+    ],
+    [
+      "/h/lib",
+      {
+        listing: listing("/h/lib", [entry("/h/lib/test_a.rs"), entry("/h/lib/core.rs")]),
+        loading: false,
+        error: null,
+      },
+    ],
+  ]);
+  const filtered = (expanded: string[]) =>
+    flattenTree({
+      ...base,
+      folder: (path: string) => tree.get(path),
+      expanded: new Set(expanded),
+      query: "test",
+    }).rows;
+  const within = (path: string, folder: string) => path.startsWith(`${folder}/`);
+  /** What Delete would ask the host to remove for this selection. */
+  const deleted = (rows: TreeRow[], state: SelectionState) => {
+    const byPath = new Map(entryRows(rows).map((row) => [row.entry.path, row]));
+    return outermostItems(
+      [...state.selected].map((path) => ({ path, isDir: byPath.get(path)?.entry.is_dir === true })),
+      within,
+    ).map((item) => item.path);
+  };
+
+  test("an open folder kept only for its matches is a context row; one that matches is not", () => {
+    const rows = filtered(["/h/src"]);
+    expect(shape(rows)).toEqual(["src", "  test_io.rs", "  test_util.rs", "test-notes.md"]);
+    expect([...contextRowKeys(rows)]).toEqual(["/h/src"]);
+    expect(
+      contextRowKeys(
+        flattenTree({ ...base, folder: (p) => tree.get(p), expanded: new Set(["/h/src"]) }).rows,
+      ).size,
+    ).toBe(0);
+  });
+
+  test("filter, select all, Delete: only the matches go, never the folder around them", () => {
+    const rows = filtered(["/h/src"]);
+    const order = entryRows(rows).map((row) => row.entry.path);
+    const all = selectAll(order, EMPTY_SELECTION, contextRowKeys(rows));
+    expect(deleted(rows, all)).toEqual([
+      "/h/src/test_io.rs",
+      "/h/src/test_util.rs",
+      "/h/test-notes.md",
+    ]);
+  });
+
+  test("a Shift range across a context row leaves it out, by click and by keyboard", () => {
+    const rows = filtered(["/h/lib", "/h/src"]);
+    const order = entryRows(rows).map((row) => row.entry.path);
+    expect(order).toEqual([
+      "/h/lib",
+      "/h/lib/test_a.rs",
+      "/h/src",
+      "/h/src/test_io.rs",
+      "/h/src/test_util.rs",
+      "/h/test-notes.md",
+    ]);
+    const skip = contextRowKeys(rows);
+    const start = selectOnly("/h/lib/test_a.rs");
+    const clicked = selectRange(order, start, "/h/test-notes.md", { skip });
+    expect([...clicked.selected]).toEqual([
+      "/h/lib/test_a.rs",
+      "/h/src/test_io.rs",
+      "/h/src/test_util.rs",
+      "/h/test-notes.md",
+    ]);
+    // Shift+Down onto the context row: the focus goes there, the selection does not.
+    const stepped = moveFocus(order, start, "next", "extend", skip);
+    expect(stepped.focus).toBe("/h/src");
+    expect([...stepped.selected]).toEqual(["/h/lib/test_a.rs"]);
+  });
+
+  test("picked on purpose, a context row is selected like any other", () => {
+    const rows = filtered(["/h/src"]);
+    expect([...toggleKey(EMPTY_SELECTION, "/h/src").selected]).toEqual(["/h/src"]);
+    expect(deleted(rows, selectOnly("/h/src"))).toEqual(["/h/src"]);
   });
 });

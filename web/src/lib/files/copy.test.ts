@@ -79,6 +79,29 @@ describe("the file browser's words", () => {
     );
   });
 
+  test("with a filter on, a folder's confirm says the filter may be hiding what goes with it", () => {
+    const filtered = { filtered: true };
+    expect(deleteConfirmCopy([{ name: "src", isDir: true }], "box", filtered).body).toBe(
+      "It won't go to the Trash on box. Folders go with everything inside them, including items the filter is hiding. This can't be undone.",
+    );
+    const mixed = deleteConfirmCopy(
+      [
+        { name: "src", isDir: true },
+        { name: "a", isDir: false },
+      ],
+      "box",
+      filtered,
+    );
+    expect(mixed.title).toBe("Delete 2 items permanently?");
+    expect(mixed.body).toBe(
+      "They won't go to the Trash on box. Folders go with everything inside them, including items the filter is hiding. This can't be undone.",
+    );
+    // Files alone: nothing is out of sight.
+    expect(deleteConfirmCopy([{ name: "a", isDir: false }], "box", filtered).body).toBe(
+      "It won't go to the Trash on box. This can't be undone.",
+    );
+  });
+
   test("a delete's outcome names the host", () => {
     expect(deletingNotice(["a"], "dream")).toBe("Deleting “a” on dream…");
     expect(deletingNotice(["a", "b"], "dream")).toBe("Deleting 2 items on dream…");

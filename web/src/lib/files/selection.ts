@@ -75,19 +75,36 @@ export function selectRange(
   order: readonly string[],
   state: SelectionState,
   key: string,
-  { additive = false }: { additive?: boolean } = {},
+  {
+    additive = false,
+    skip,
+  }: {
+    additive?: boolean;
+    /** Rows a range passes over without picking up (a tree's context rows). */
+    skip?: ReadonlySet<string>;
+  } = {},
 ): SelectionState {
   const anchor = state.anchor !== null && order.includes(state.anchor) ? state.anchor : key;
   const range = rangeBetween(order, anchor, key);
   const selected = new Set(additive ? state.selected : []);
-  for (const item of range) selected.add(item);
+  for (const item of range) if (!skip?.has(item)) selected.add(item);
   return { selected, anchor, focus: key };
 }
 
-export function selectAll(order: readonly string[], state: SelectionState): SelectionState {
-  if (order.length === 0) return state;
-  const focus = state.focus !== null && order.includes(state.focus) ? state.focus : order[0];
-  return { selected: new Set(order), anchor: order[0] ?? null, focus: focus ?? null };
+/**
+ * Every row, except those in `skip`: a tree's context rows, shown only
+ * because something inside them matches the filter, are never picked up by
+ * select-all (deleting one would take what the filter is hiding).
+ */
+export function selectAll(
+  order: readonly string[],
+  state: SelectionState,
+  skip?: ReadonlySet<string>,
+): SelectionState {
+  const picked = skip ? order.filter((key) => !skip.has(key)) : order;
+  if (picked.length === 0) return state;
+  const focus = state.focus !== null && order.includes(state.focus) ? state.focus : picked[0];
+  return { selected: new Set(picked), anchor: picked[0] ?? null, focus: focus ?? null };
 }
 
 /** Where `target` lands, from the focused row (or the edge when none is). */
@@ -111,11 +128,13 @@ export function moveFocus(
   state: SelectionState,
   target: FocusTarget,
   mode: MoveMode,
+  /** Rows a Shift range passes over without picking up (see `selectRange`). */
+  skip?: ReadonlySet<string>,
 ): SelectionState {
   const index = focusIndex(order, state, target);
   const key = index < 0 ? null : (order[index] ?? null);
   if (key === null) return state;
-  if (mode === "extend") return selectRange(order, state, key);
+  if (mode === "extend") return selectRange(order, state, key, { skip });
   if (mode === "focus") return { ...state, focus: key };
   return selectOnly(key);
 }
