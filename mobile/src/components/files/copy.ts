@@ -47,25 +47,16 @@ export function deleteConfirmTitle(entries: readonly Pick<HostDirEntry, "name">[
     : `Delete ${plural(entries.length, "item", "items")} permanently?`;
 }
 
-/** Said by a delete's confirm when a folder is going while a filter is on.
- *  The browser says the same. */
-export const FOLDERS_GO_WITH_FILTERED =
-  "Folders go with everything inside them, including items the filter is hiding.";
-
 /** There is no Trash on the wire yet, so every delete is the permanent one, and says so. */
 export function deleteConfirmDescription(
   entries: readonly Pick<HostDirEntry, "is_dir">[],
   hostName: string,
-  /** A filter is narrowing the list: a folder's contents may be out of sight. */
-  { filtered = false }: { filtered?: boolean } = {},
 ): string {
   const subject = entries.length === 1 ? "It" : "They";
   const folders = entries.some((entry) => entry.is_dir)
-    ? filtered
-      ? ` ${FOLDERS_GO_WITH_FILTERED}`
-      : entries.length === 1
-        ? " Everything inside the folder goes with it."
-        : " Folders go with everything inside them."
+    ? entries.length === 1
+      ? " Everything inside the folder goes with it."
+      : " Folders go with everything inside them."
     : "";
   return `${subject} won't go to the Trash on ${hostName}.${folders} This can't be undone.`;
 }

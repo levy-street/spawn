@@ -915,9 +915,7 @@ export function FileBrowserBody({
       <Confirm
         cancelLabel="Cancel"
         confirmLabel={DELETE_PERMANENTLY}
-        description={deleteConfirmDescription(deleteTargets ?? [], hostName, {
-          filtered: query.trim() !== "",
-        })}
+        description={deleteConfirmDescription(deleteTargets ?? [], hostName)}
         destructive
         onCancel={() => setDeleteTargets(null)}
         onConfirm={() => void deleteConfirmed()}

@@ -139,8 +139,8 @@ export function changeErrorCopy(
   }
 }
 
-/** Said by a delete's confirm when a folder is going while a filter is on.
- *  The phone says the same. */
+/** Said by a delete's confirm when a folder is going while the tree's filter
+ *  is on: only the tree filters what is inside an open folder. */
 export const FOLDERS_GO_WITH_FILTERED =
   "Folders go with everything inside them, including items the filter is hiding.";
 
@@ -157,7 +157,7 @@ export interface DeleteConfirmCopy {
 export function deleteConfirmCopy(
   items: ReadonlyArray<{ name: string; isDir: boolean }>,
   host: string,
-  /** A filter is narrowing the list: a folder's contents may be out of sight. */
+  /** The tree's filter is on: an open folder's contents may be out of sight. */
   { filtered = false }: { filtered?: boolean } = {},
 ): DeleteConfirmCopy {
   const confirmLabel = "Delete permanently";

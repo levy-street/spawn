@@ -1146,7 +1146,9 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
       const copy = deleteConfirmCopy(
         targets.map((row) => ({ name: row.entry.name, isDir: row.entry.is_dir === true })),
         hostName,
-        { filtered: filterNowRef.current.trim() !== "" },
+        // Only the tree filters what is inside an open folder; a folder in the
+        // Details view has nothing hidden in it by the filter.
+        { filtered: view === "tree" && filterNowRef.current.trim() !== "" },
       );
       deletingRef.current = true;
       const ok = await confirm({
@@ -1221,7 +1223,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
       }
       listRef.current?.element?.focus();
     },
-    [can.remove, changeProbe, client, deleteFailure, flavor, hostName, refresh],
+    [can.remove, changeProbe, client, deleteFailure, flavor, hostName, refresh, view],
   );
 
   const uploadFiles = useCallback(

@@ -399,6 +399,22 @@ describe("FileBrowserBody", () => {
     expect(screen.queryByText("Host connection is paused.")).toBeNull();
   });
 
+  test("a folder deleted while a filter is on is described as any folder is", async () => {
+    const host = fakeHost({ folders: { [HOME]: homeFolder() } });
+    mockTransport = host.transport;
+    await renderBody();
+    await screen.findByText("notes2.md");
+    await fireEvent.changeText(screen.getByPlaceholderText("Filter this folder"), "doc");
+    await fireEvent.press(await screen.findByRole("button", { name: "Actions for Docs" }));
+    await fireEvent.press(screen.getByText("Delete permanently…"));
+    // The filter narrows this folder's rows only: nothing inside Docs is hidden by it.
+    expect(
+      await screen.findByText(
+        "It won't go to the Trash on dream. Everything inside the folder goes with it. This can't be undone.",
+      ),
+    ).toBeOnTheScreen();
+  });
+
   test("a link is not offered Delete, and picked with other things it is left out", async () => {
     const host = fakeHost({
       folders: { [HOME]: [...homeFolder(), fileEntry(HOME, "shortcut", { kind: "symlink" })] },

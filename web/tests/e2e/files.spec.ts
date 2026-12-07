@@ -654,6 +654,35 @@ test("in the tree, a selection made before the filter never takes a folder the f
     .toEqual(["/Users/tester/projects/spawn/main.rs", "/Users/tester/projects/readme.md"]);
 });
 
+test("a folder's delete mentions the filter only where the filter hides what is inside it", async ({
+  page,
+}) => {
+  await mockApp(page, { files: treeFiles });
+  await page.goto(`/hosts/${HOST_ID}/files`);
+
+  // Details: the filter narrows this folder's rows; nothing inside projects is hidden.
+  await page.getByLabel("Filter this folder").fill("proj");
+  await item(page, "projects").click();
+  await page.keyboard.press("Delete");
+  const details = page.getByRole("dialog", { name: "Delete “projects” permanently?" });
+  await expect(details).toContainText("Everything inside the folder goes with it.");
+  await expect(details).not.toContainText("the filter is hiding");
+  await details.getByRole("button", { name: "Cancel" }).click();
+
+  // The tree: projects is open, and the filter hides readme.md inside it.
+  await page.getByLabel("Filter this folder").fill("");
+  await page.getByRole("button", { name: "Tree view" }).click();
+  await row(page, "projects").click();
+  await row(page, "spawn").click();
+  await page.getByLabel("Filter this folder").fill("main");
+  await row(page, "projects").click({ modifiers: ["Control"] });
+  await page.getByRole("tree", { name: "Files" }).focus();
+  await page.keyboard.press("Delete");
+  await expect(page.getByRole("dialog", { name: "Delete “projects” permanently?" })).toContainText(
+    "Folders go with everything inside them, including items the filter is hiding.",
+  );
+});
+
 test("Windows file operations preserve native drive paths", async ({ page }) => {
   const listed: Array<string | null> = [];
   const mkdirs: unknown[] = [];

@@ -96,20 +96,6 @@ describe("explorer copy", () => {
     );
   });
 
-  test("with a filter on, a folder's confirm says the filter may be hiding what goes with it", () => {
-    const filtered = { filtered: true };
-    expect(deleteConfirmDescription([entry("src", true)], "box", filtered)).toBe(
-      "It won't go to the Trash on box. Folders go with everything inside them, including items the filter is hiding. This can't be undone.",
-    );
-    expect(deleteConfirmDescription([entry("src", true), entry("a")], "box", filtered)).toBe(
-      "They won't go to the Trash on box. Folders go with everything inside them, including items the filter is hiding. This can't be undone.",
-    );
-    // Files alone: nothing is out of sight.
-    expect(deleteConfirmDescription([entry("a"), entry("b")], "box", filtered)).toBe(
-      "They won't go to the Trash on box. This can't be undone.",
-    );
-  });
-
   test("a partial delete says how many went and why one did not", () => {
     expect(
       partialDeleteMessage(2, 3, "dream", {
