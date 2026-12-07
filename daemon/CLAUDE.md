@@ -1183,13 +1183,25 @@ case and separators: the watchdog accepts its Run value however its
 executable is spelled, and only its arguments must match exactly. A Run
 value written verbatim by an earlier release is rewritten plain, once, by the
 watchdog as it starts — holding the watchdog lock, so no older watchdog is
-left to read the new spelling as a changed registration and stop. A plain
-value, written by hand or by `install`, is never rewritten, and the daemon
-never rewrites its own Run value: a watchdog from an earlier release would
-stop it. An install that only updated itself therefore heals at its next
-watchdog start, not at sign-in (Explorer cannot start the verbatim entry):
-`spawnd reconnect` with nothing running, or `spawnd disconnect` then
-`spawnd reconnect`.
+left to read the new spelling as a changed registration and stop — and then
+its launch record, so a watchdog from an earlier release started later finds
+the two alike. A plain value, written by hand or by `install`, is never
+rewritten, and the daemon never rewrites its own Run value: a watchdog from an
+earlier release would stop it.
+
+The daemon bridges the gap instead, once, for installs made before plain
+paths: a daemon the Run watchdog started whose Run value is still ours and
+verbatim writes the plain watchdog command (REG_SZ) to a value of the same
+name under `HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce`, unless
+the command would exceed 260 UTF-16 units or RunOnce already holds it
+(`run_once_bridge`; a failure is logged and the daemon starts anyway). At the
+next sign-in Windows deletes that value and runs it, the watchdog it starts
+performs the heal, and a watchdog from an earlier release never reads that
+key. A second watchdog started alongside cannot take the exclusive watchdog
+lock and exits. Uninstalling the Run watchdog (`disconnect`, `exorcise`, a
+mode switch) removes the RunOnce value with the Run value. So a host started
+by hand once, which then updated itself under its old watchdog, starts by
+itself at its next sign-in.
 
 Windows background logs identify process roles and PIDs. The Run watchdog logs
 each daemon launch, observed exit code, and stop reason, distinguishing removed

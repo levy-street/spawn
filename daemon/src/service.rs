@@ -1146,10 +1146,18 @@ pub fn supervisor_mode(
 static DAEMON_MODE: std::sync::OnceLock<spawnd::sessiond::endpoint::SupervisorMode> =
     std::sync::OnceLock::new();
 
-/// Record, once as `run` starts, how this daemon was started.
+/// Record, once as `run` starts, how this daemon was started. A daemon the
+/// Run watchdog started also leaves its watchdog a one-shot RunOnce way in at
+/// the next sign-in while its Run value is the verbatim one Explorer cannot
+/// start; that never stops the daemon starting.
 pub fn note_daemon_start(config_dir: &Path, background_service: bool) {
     let mode = supervisor_mode(background_service, preferred_mode(config_dir));
     let _ = DAEMON_MODE.set(mode);
+    #[cfg(windows)]
+    windows_run::bridge_to_next_sign_in(
+        config_dir,
+        mode == spawnd::sessiond::endpoint::SupervisorMode::Run,
+    );
 }
 
 /// The mode `note_daemon_start` recorded; Task (the original rule) for a

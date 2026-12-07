@@ -12,12 +12,16 @@ use anyhow::{bail, Result};
 use crate::platform::plain_windows_path;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Windows deletes a RunOnce value before it runs it at the next sign-in.
+const RUN_ONCE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+/// A Run or RunOnce command, with its NUL, must fit in 260 UTF-16 units.
+const RUN_COMMAND_LIMIT: usize = 260;
 
 pub(super) fn value_name(config_dir: &Path) -> String {
     format!("SPAWN D spawnd{}", super::instance_tag(config_dir))
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct LaunchRecord {
     version: u8,
     instance: String,
@@ -162,10 +166,73 @@ fn run_value_is_ours(actual: &str, expected: &str) -> bool {
 /// sign-in. Only such a value is rewritten: a plain one, however a person
 /// spelled it, stays as it is.
 fn run_value_needs_plain_path(actual: &str, expected: &str) -> bool {
-    let verbatim = |value: &str| {
-        split_run_value(value).is_some_and(|(path, _)| plain_windows_path(path) != path)
+    run_value_is_ours(actual, expected)
+        && names_verbatim_path(actual)
+        && !names_verbatim_path(expected)
+}
+
+/// Whether a Run value's quoted executable has a plainer spelling.
+fn names_verbatim_path(value: &str) -> bool {
+    split_run_value(value).is_some_and(|(path, _)| plain_windows_path(path) != path)
+}
+
+/// Whether a command, with its NUL, fits a Run or RunOnce value.
+fn fits_run_command(command: &str) -> bool {
+    command.encode_utf16().count() < RUN_COMMAND_LIMIT
+}
+
+/// The launch record with its executable written plain, when it was written
+/// verbatim. A watchdog from before plain paths compares its record with the
+/// Run value byte for byte, so the two are healed together.
+fn plain_launch_record(record: &LaunchRecord) -> Option<LaunchRecord> {
+    let executable = plain_executable(&record.executable);
+    (executable != record.executable).then(|| LaunchRecord {
+        executable,
+        ..record.clone()
+    })
+}
+
+/// Whether a daemon starting leaves its watchdog a RunOnce value, and if not
+/// why not.
+#[derive(Debug, PartialEq, Eq)]
+enum RunOnceBridge {
+    Write,
+    Skip(&'static str),
+}
+
+/// A daemon the Run watchdog started, whose Run value is still the verbatim
+/// one Explorer cannot start, writes the plain watchdog command once to
+/// RunOnce: a one-shot bridge for installs made before plain paths. At the
+/// next sign-in Windows deletes the value and runs it, and the watchdog it
+/// starts rewrites the Run value and the launch record. The Run value itself
+/// is never touched here: the watchdog already running, from an earlier
+/// release, would read a change as a new registration and stop. Pure.
+fn run_once_bridge(
+    run_mode: bool,
+    run_value: Option<&str>,
+    plain_command: &str,
+    run_once_value: Option<&str>,
+) -> RunOnceBridge {
+    let Some(run_value) = run_value.filter(|_| run_mode) else {
+        return RunOnceBridge::Skip(if run_mode {
+            "there is no Run value"
+        } else {
+            "the Run watchdog did not start this daemon"
+        });
     };
-    run_value_is_ours(actual, expected) && verbatim(actual) && !verbatim(expected)
+    if !run_value_is_ours(run_value, plain_command) {
+        return RunOnceBridge::Skip("the Run value is not this instance's watchdog");
+    }
+    if names_verbatim_path(plain_command) || !fits_run_command(plain_command) {
+        return RunOnceBridge::Skip("the watchdog command has no plain form within 260 characters");
+    }
+    if !names_verbatim_path(run_value) {
+        return RunOnceBridge::Skip("the Run value is already plain");
+    }
+    if run_once_value == Some(plain_command) {
+        return RunOnceBridge::Skip("RunOnce already holds the plain command");
+    }
+    RunOnceBridge::Write
 }
 
 #[cfg(windows)]
@@ -219,7 +286,7 @@ pub(super) fn install(config_dir: &Path, server: &str) -> Result<()> {
     };
     write_launch_record(&launch_record_path(config_dir)?, &record)?;
     let command_line = watchdog_command(&executable, &instance);
-    if command_line.encode_utf16().count() + 1 > 260 {
+    if !fits_run_command(&command_line) {
         bail!("the SPAWN D Run-key command exceeds Windows' 260-character limit");
     }
     registry_set_string(RUN_KEY, &value_name(config_dir), &command_line, None)?;
@@ -238,15 +305,67 @@ pub(super) fn install(config_dir: &Path, server: &str) -> Result<()> {
 #[cfg(windows)]
 pub(super) fn uninstall(config_dir: &Path) -> Result<()> {
     registry_delete_value(RUN_KEY, &value_name(config_dir))?;
+    // A one-shot RunOnce bridge goes with the Run value; the daemon is still
+    // stopped if removing it fails, and the failure is then reported.
+    let run_once = registry_delete_value(RUN_ONCE_KEY, &value_name(config_dir));
     let _ = super::control::send(config_dir, super::control::ControlCommand::Shutdown);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         if super::control::ping(config_dir).is_none() && watchdog_lock_is_free(config_dir) {
-            return Ok(());
+            return run_once;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
+    run_once
+}
+
+/// As a daemon the Run watchdog started begins, leave its watchdog the
+/// one-shot RunOnce way in at the next sign-in when its Run value is still
+/// verbatim (`run_once_bridge`). Nothing here can stop the daemon starting:
+/// a failure is logged and otherwise ignored.
+#[cfg(windows)]
+pub(super) fn bridge_to_next_sign_in(config_dir: &Path, run_mode: bool) {
+    if !run_mode {
+        return;
+    }
+    let Ok(record) = launch_record_path(config_dir).and_then(|path| read_launch_record(&path))
+    else {
+        return;
+    };
+    if validate_record(&record).is_err() {
+        return;
+    }
+    let instance = record.instance.as_str();
+    let name = value_name(config_dir);
+    let command = watchdog_command(&record.executable, &record.instance);
+    let values = registry_get_string(RUN_KEY, &name)
+        .and_then(|run| Ok((run, registry_get_string(RUN_ONCE_KEY, &name)?)));
+    let (run, run_once) = match values {
+        Ok(values) => values,
+        Err(error) => {
+            tracing::warn!(
+                instance,
+                error = %format_args!("{error:#}"),
+                "SPAWN D could not read its Run values to prepare the next sign-in"
+            );
+            return;
+        }
+    };
+    if run_once_bridge(true, run.as_deref(), &command, run_once.as_deref()) != RunOnceBridge::Write
+    {
+        return;
+    }
+    match registry_set_string(RUN_ONCE_KEY, &name, &command, None) {
+        Ok(()) => tracing::info!(
+            instance,
+            "SPAWN D wrote a one-shot RunOnce value: Windows starts its watchdog at the next sign-in, and the watchdog rewrites the verbatim Run value"
+        ),
+        Err(error) => tracing::warn!(
+            instance,
+            error = %format_args!("{error:#}"),
+            "SPAWN D could not write its one-shot RunOnce value; start it by hand after the next sign-in"
+        ),
+    }
 }
 
 #[cfg(windows)]
@@ -369,7 +488,7 @@ pub(super) async fn watchdog(instance: &str) -> Result<()> {
         instance,
         "SPAWN D watchdog supervision started"
     );
-    write_plain_run_value(&record, watchdog_pid);
+    write_plain_run_value(&record, &record_path, watchdog_pid);
 
     let mut delay = Duration::from_secs(1);
     loop {
@@ -508,9 +627,12 @@ pub(super) async fn watchdog(instance: &str) -> Result<()> {
 /// watchdog does this, as it starts and holding the watchdog lock, so no
 /// older watchdog is left to read the new spelling as a changed registration
 /// and stop; the daemon never rewrites its own Run value. A value already
-/// plain, by hand or by `install`, is left as it is. Never logs the value.
+/// plain, by hand or by `install`, is left as it is. Once the Run value is
+/// plain the launch record at `record_path` is written plain too, so a
+/// watchdog from an earlier release started later still finds the two alike.
+/// Never logs the value.
 #[cfg(windows)]
-fn write_plain_run_value(record: &LaunchRecord, watchdog_pid: u32) {
+fn write_plain_run_value(record: &LaunchRecord, record_path: &Path, watchdog_pid: u32) {
     let instance = record.instance.as_str();
     let name = value_name(&record.config_dir);
     let expected = watchdog_command(&record.executable, &record.instance);
@@ -520,18 +642,30 @@ fn write_plain_run_value(record: &LaunchRecord, watchdog_pid: u32) {
     if !run_value_needs_plain_path(&actual, &expected) {
         return;
     }
-    match registry_set_string(RUN_KEY, &name, &expected, None) {
-        Ok(()) => tracing::info!(
-            watchdog_pid,
-            instance,
-            "SPAWN D watchdog rewrote its Run value without the verbatim path prefix, so Windows starts it at sign-in"
-        ),
-        Err(error) => tracing::warn!(
+    if let Err(error) = registry_set_string(RUN_KEY, &name, &expected, None) {
+        tracing::warn!(
             watchdog_pid,
             instance,
             error = %format_args!("{error:#}"),
             "SPAWN D watchdog could not rewrite its Run value without the verbatim path prefix"
-        ),
+        );
+        return;
+    }
+    tracing::info!(
+        watchdog_pid,
+        instance,
+        "SPAWN D watchdog rewrote its Run value without the verbatim path prefix, so Windows starts it at sign-in"
+    );
+    let Some(plain) = plain_launch_record(record) else {
+        return;
+    };
+    if let Err(error) = write_launch_record(record_path, &plain) {
+        tracing::warn!(
+            watchdog_pid,
+            instance,
+            error = %format_args!("{error:#}"),
+            "SPAWN D watchdog could not rewrite its launch record without the verbatim path prefix"
+        );
     }
 }
 
@@ -1063,6 +1197,101 @@ mod tests {
             assert!(!run_value_is_ours(&other, &expected), "{other}");
             assert!(!run_value_needs_plain_path(&other, &expected), "{other}");
         }
+    }
+
+    fn record(executable: &str) -> LaunchRecord {
+        LaunchRecord {
+            version: 1,
+            instance: "0a1b2c3d".into(),
+            config_dir: PathBuf::from(r"C:\Users\someone\AppData\Local\spawn"),
+            server: "https://example.test".into(),
+            executable: PathBuf::from(executable),
+        }
+    }
+
+    #[test]
+    fn the_heal_writes_the_launch_record_plain_too() {
+        let healed = plain_launch_record(&record(VERBATIM)).expect("a verbatim record is healed");
+        assert_eq!(healed, record(PLAIN));
+        // Healed together, an earlier release's byte-for-byte comparison of
+        // its record with the Run value holds again.
+        assert_eq!(
+            watchdog_command(&healed.executable, &healed.instance),
+            format!(
+                "\"{}\" __watchdog --instance 0a1b2c3d",
+                healed.executable.display()
+            )
+        );
+        assert_eq!(plain_launch_record(&record(PLAIN)), None);
+        let long = format!(r"\\?\C:\{}\spawnd.exe", "d".repeat(260));
+        assert_eq!(plain_launch_record(&record(&long)), None);
+    }
+
+    #[test]
+    fn a_daemon_started_with_a_verbatim_run_value_bridges_the_next_sign_in() {
+        let verbatim = format!("\"{VERBATIM}\" __watchdog --instance 0a1b2c3d");
+        let plain = watchdog_command(Path::new(VERBATIM), "0a1b2c3d");
+        assert_eq!(
+            run_once_bridge(true, Some(&verbatim), &plain, None),
+            RunOnceBridge::Write
+        );
+        // RunOnce holding something else (an older bridge, a hand edit) is
+        // replaced by the plain command.
+        assert_eq!(
+            run_once_bridge(true, Some(&verbatim), &plain, Some("other")),
+            RunOnceBridge::Write
+        );
+    }
+
+    #[test]
+    fn the_bridge_is_written_only_when_it_is_needed() {
+        let verbatim = format!("\"{VERBATIM}\" __watchdog --instance 0a1b2c3d");
+        let plain = watchdog_command(Path::new(VERBATIM), "0a1b2c3d");
+        let skip = |reason| RunOnceBridge::Skip(reason);
+        assert_eq!(
+            run_once_bridge(false, Some(&verbatim), &plain, None),
+            skip("the Run watchdog did not start this daemon")
+        );
+        assert_eq!(
+            run_once_bridge(true, None, &plain, None),
+            skip("there is no Run value")
+        );
+        assert_eq!(
+            run_once_bridge(
+                true,
+                Some(r#""\\?\C:\elsewhere\spawnd.exe" __watchdog --instance 0a1b2c3d"#),
+                &plain,
+                None
+            ),
+            skip("the Run value is not this instance's watchdog")
+        );
+        // Healed, or fixed by hand: nothing to bridge.
+        for fixed in [plain.clone(), plain.to_lowercase()] {
+            assert_eq!(
+                run_once_bridge(true, Some(&fixed), &plain, None),
+                skip("the Run value is already plain")
+            );
+        }
+        assert_eq!(
+            run_once_bridge(true, Some(&verbatim), &plain, Some(&plain)),
+            skip("RunOnce already holds the plain command")
+        );
+        // A path with no plain form, or a plain command over the limit.
+        let long = format!(r"\\?\C:\{}\spawnd.exe", "d".repeat(260));
+        let long_value = format!("\"{long}\" __watchdog --instance 0a1b2c3d");
+        assert_eq!(
+            run_once_bridge(true, Some(&long_value), &long_value, None),
+            skip("the watchdog command has no plain form within 260 characters")
+        );
+        let deep = format!(r"C:\{}\spawnd.exe", "d".repeat(225));
+        let near = format!(r"\\?\{deep}");
+        let near_value = format!("\"{near}\" __watchdog --instance 0a1b2c3d");
+        let near_plain = watchdog_command(Path::new(&near), "0a1b2c3d");
+        assert!(!fits_run_command(&near_plain) && !names_verbatim_path(&near_plain));
+        assert_eq!(
+            run_once_bridge(true, Some(&near_value), &near_plain, None),
+            skip("the watchdog command has no plain form within 260 characters")
+        );
     }
 
     #[test]
