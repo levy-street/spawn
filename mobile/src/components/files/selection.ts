@@ -54,3 +54,9 @@ export function selectedEntries(
 ): HostDirEntry[] {
   return entries.filter((entry) => selection.has(entry.path));
 }
+
+/** A symbolic link: the host lists it but never follows or deletes it, so
+ *  Delete is not offered for one, and one picked with other things stays. */
+export function isLink(entry: Pick<HostDirEntry, "kind">): boolean {
+  return entry.kind === "symlink";
+}

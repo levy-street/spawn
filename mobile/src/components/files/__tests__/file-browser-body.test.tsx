@@ -357,6 +357,71 @@ describe("FileBrowserBody", () => {
     expect(screen.getByText("1 selected")).toBeOnTheScreen();
   });
 
+  test("a delete the host refused without saying why says nothing changed, not that touch was lost", async () => {
+    const host = fakeHost({
+      folders: { [HOME]: homeFolder() },
+      capabilities: ["fs.list", "fs.stat", "fs.remove"],
+      before: (operation, params) => {
+        if (operation === "fs.remove" && params.path === `${HOME}/notes2.md`) {
+          throw fsError("outcome_unknown");
+        }
+      },
+    });
+    mockTransport = host.transport;
+    await renderBody();
+    await screen.findByText("notes2.md");
+    await fireEvent.press(screen.getByRole("button", { name: "Actions for notes2.md" }));
+    await fireEvent.press(screen.getByText("Delete permanently…"));
+    await fireEvent.press(await screen.findByText("Delete permanently"));
+
+    expect(await screen.findByText("SPAWN D couldn't change this on dream.")).toBeOnTheScreen();
+    expect(screen.queryByText(/lost touch/u)).toBeNull();
+    expect(requestLog(host.request)).toContain(`fs.stat ${HOME}/notes2.md`);
+  });
+
+  test("a delete cut off by the connection never shows the transport's own words", async () => {
+    const host = fakeHost({
+      folders: { [HOME]: homeFolder() },
+      before: (operation) => {
+        if (operation === "fs.remove") {
+          throw Object.assign(new Error("Host connection is paused."), { code: "connection_lost" });
+        }
+      },
+    });
+    mockTransport = host.transport;
+    await renderBody();
+    await screen.findByText("notes2.md");
+    await fireEvent.press(screen.getByRole("button", { name: "Actions for notes2.md" }));
+    await fireEvent.press(screen.getByText("Delete permanently…"));
+    await fireEvent.press(await screen.findByText("Delete permanently"));
+
+    expect(await screen.findByText("SPAWN D couldn't change this on dream.")).toBeOnTheScreen();
+    expect(screen.queryByText("Host connection is paused.")).toBeNull();
+  });
+
+  test("a link is not offered Delete, and picked with other things it is left out", async () => {
+    const host = fakeHost({
+      folders: { [HOME]: [...homeFolder(), fileEntry(HOME, "shortcut", { kind: "symlink" })] },
+    });
+    mockTransport = host.transport;
+    await renderBody();
+    await screen.findByText("shortcut");
+    await fireEvent.press(screen.getByRole("button", { name: "Actions for shortcut" }));
+    expect(await screen.findByText("Rename")).toBeOnTheScreen();
+    expect(screen.queryByText("Delete permanently…")).toBeNull();
+    await fireEvent.press(screen.getByText("Select"));
+
+    await fireEvent.press(screen.getByTestId("file-row-notes2.md"));
+    expect(screen.getByText("2 selected")).toBeOnTheScreen();
+    await fireEvent.press(screen.getByRole("button", { name: "Delete 1 item" }));
+    expect(await screen.findByText("Delete “notes2.md” permanently?")).toBeOnTheScreen();
+    await fireEvent.press(screen.getByText("Delete permanently"));
+    await waitFor(() => expect(screen.queryByText("notes2.md")).toBeNull());
+    expect(requestLog(host.request).filter((line) => line.startsWith("fs.remove"))).toEqual([
+      `fs.remove ${HOME}/notes2.md`,
+    ]);
+  });
+
   test("Delete permanently closes the confirm at once, and the run cannot be started twice", async () => {
     let release: () => void = () => undefined;
     const held = new Promise<void>((resolve) => {

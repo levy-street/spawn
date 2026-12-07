@@ -28,6 +28,7 @@ import {
   fileErrorCode,
   fileErrorMessage,
   listErrorCopy,
+  removeErrorMessage,
 } from "@/components/files/errors";
 import { FileRow } from "@/components/files/file-row";
 import { FileViewer } from "@/components/files/file-viewer";
@@ -48,6 +49,7 @@ import {
   allShownSelected,
   EMPTY_SELECTION,
   type FileSelection,
+  isLink,
   retainShown,
   selectAllShown,
   selectedEntries,
@@ -406,10 +408,11 @@ export function FileBrowserBody({
         if (selecting) exitSelection();
       } else {
         haptics.error();
-        const reason = fileErrorMessage(firstFailure.error, "remove", {
-          host: hostName,
-          name: firstFailure.entry.name,
-        });
+        const reason = removeErrorMessage(
+          firstFailure.error,
+          { host: hostName, name: firstFailure.entry.name },
+          hostProblem,
+        );
         setStatus({
           message:
             targets.length === 1
@@ -548,17 +551,24 @@ export function FileBrowserBody({
             ]
           : []),
         { id: "select", label: "Select", onPress: () => startSelecting(actionEntry) },
-        {
-          id: "delete",
-          label: DELETE_PERMANENTLY_MENU,
-          destructive: true,
-          disabled: !canDelete || operationPending,
-          onPress: () => setDeleteTargets([actionEntry]),
-        },
+        // A host never deletes a link, so a link is not offered it.
+        ...(isLink(actionEntry)
+          ? []
+          : [
+              {
+                id: "delete",
+                label: DELETE_PERMANENTLY_MENU,
+                destructive: true,
+                disabled: !canDelete || operationPending,
+                onPress: () => setDeleteTargets([actionEntry]),
+              },
+            ]),
       ]
     : [];
 
   const chosen = useMemo(() => selectedEntries(selection, shown), [selection, shown]);
+  // What a delete of the selection removes: a link picked with other things is left out.
+  const chosenDeletable = useMemo(() => chosen.filter((entry) => !isLink(entry)), [chosen]);
   const everythingSelected = allShownSelected(selection, shown);
 
   if (holdsChannel && transportState === "failed") {
@@ -806,10 +816,10 @@ export function FileBrowserBody({
       <View style={styles.content}>{content}</View>
       {selecting ? (
         <SelectionBar
-          canDelete={canDelete}
-          count={chosen.length}
+          canDelete={canDelete && chosenDeletable.length > 0}
+          count={chosenDeletable.length}
           onDelete={() => {
-            if (!operationPending) setDeleteTargets(chosen);
+            if (!operationPending) setDeleteTargets(chosenDeletable);
           }}
           pending={operationPending}
         />

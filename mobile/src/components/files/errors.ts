@@ -57,6 +57,29 @@ export function listErrorCopy(code: string | null | undefined, host: string): st
   }
 }
 
+/** A change that did not happen, when nothing more precise can be said. The
+ *  browser says the same. */
+export function changeFailedMessage(host: string): string {
+  return `SPAWN D couldn't change this on ${host}.`;
+}
+
+/**
+ * Why a delete did not happen: the host's words, else what the host's
+ * connection says about itself, else the generic sentence. Never the
+ * transport's own text. The browser says the same.
+ */
+export function removeErrorMessage(
+  error: unknown,
+  { host, name }: { host: string; name: string },
+  connectionProblem: string | null,
+): string {
+  return (
+    changeErrorCopy(fileErrorCode(error), { host, name }) ??
+    connectionProblem ??
+    changeFailedMessage(host)
+  );
+}
+
 /** Why a change (new, rename, delete) did not happen. */
 export function changeErrorCopy(
   code: string | null | undefined,
@@ -79,7 +102,7 @@ export function changeErrorCopy(
     // The host could not say why, but a look afterwards showed nothing moved
     // (change-check.ts): this is not the lost-touch case below.
     case "unchanged":
-      return `SPAWN D couldn't change this on ${host}.`;
+      return changeFailedMessage(host);
     // Only when not even a look afterwards could settle it.
     case "outcome_unknown":
       return `SPAWN D lost touch with ${host} before it answered, so this may or may not have happened. Check the folder before trying again.`;
@@ -100,7 +123,5 @@ export function fileErrorMessage(
     : changeErrorCopy(code, { host, name: name ?? "" });
   if (known && (listing || name !== undefined || code === "outcome_unknown")) return known;
   if (error instanceof Error && error.message.trim()) return error.message;
-  return listing
-    ? `SPAWN D couldn't list this folder on ${host}.`
-    : `SPAWN D couldn't change this on ${host}.`;
+  return listing ? `SPAWN D couldn't list this folder on ${host}.` : changeFailedMessage(host);
 }

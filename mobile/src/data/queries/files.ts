@@ -4,6 +4,7 @@ import {
   type ChangeProbe,
   createFolderChecked,
   type HeldFolder,
+  removeChecked,
   renameChecked,
 } from "@/components/files/change-check";
 import { fileErrorCode } from "@/components/files/errors";
@@ -176,9 +177,16 @@ export async function removeHostEntries(
   entries: readonly HostDirEntry[],
 ): Promise<RemoveHostEntriesResult> {
   const result: RemoveHostEntriesResult = { removed: [], failed: [] };
+  const probe = changeProbe(transport);
   for (const entry of entries) {
     try {
-      await removeHostEntry(transport, entry.path, entry.is_dir);
+      // A refusal the host could only answer as "outcome unknown" is looked
+      // into afterwards, as a rename's is (change-check.ts).
+      await removeChecked({
+        path: entry.path,
+        remove: () => removeHostEntry(transport, entry.path, entry.is_dir),
+        probe,
+      });
       result.removed.push(entry);
     } catch (error) {
       result.failed.push({ entry, error });

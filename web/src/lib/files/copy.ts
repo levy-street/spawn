@@ -102,6 +102,12 @@ export function listErrorCopy(code: string | null | undefined, host: string): st
   }
 }
 
+/** A change that did not happen, when nothing more precise can be said. The
+ *  phone says the same. */
+export function changeFailedCopy(host: string): string {
+  return `SPAWN D couldn't change this on ${host}.`;
+}
+
 /** Why a change (new, rename, delete) did not happen, from the host's code. */
 export function changeErrorCopy(
   code: string | null | undefined,
@@ -124,7 +130,7 @@ export function changeErrorCopy(
     // The host could not say why, but a look afterwards showed nothing moved
     // (change-check.ts): this is not the lost-touch case below.
     case "unchanged":
-      return `SPAWN D couldn't change this on ${host}.`;
+      return changeFailedCopy(host);
     // Only when not even a look afterwards could settle it.
     case "outcome_unknown":
       return `SPAWN D lost touch with ${host} before it answered, so this may or may not have happened. Check the folder before trying again.`;

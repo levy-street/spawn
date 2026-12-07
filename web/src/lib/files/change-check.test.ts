@@ -5,6 +5,8 @@ import {
   type HeldFolder,
   nameTaken,
   newFolderVerdict,
+  removeChecked,
+  removeVerdict,
   renameChecked,
   renameVerdict,
 } from "./change-check";
@@ -320,5 +322,63 @@ describe("telling a refusal from a change that may have happened", () => {
     expect(changeErrorCopy(code, { host: "probe-a", name: "a.txt" })).toBe(
       "SPAWN D couldn't change this on probe-a.",
     );
+  });
+});
+
+describe("a delete the host could not vouch for", () => {
+  test("is read from its path afterwards", () => {
+    expect(removeVerdict("absent")).toBe("done");
+    expect(removeVerdict("item")).toBe("unchanged");
+    expect(removeVerdict("folder")).toBe("unchanged");
+    expect(removeVerdict("unknown")).toBe("outcome_unknown");
+  });
+
+  test("refused (a link, a permission) it says nothing changed, not that touch was lost", async () => {
+    const host = daemonHost({ [`${HOME}/link`]: "file" });
+    const code = await codeOf(
+      removeChecked({
+        path: `${HOME}/link`,
+        remove: async () => {
+          throw new CodedError("outcome_unknown");
+        },
+        probe: host.probe,
+      }),
+    );
+    expect(code).toBe("unchanged");
+    expect(changeErrorCopy(code, { host: "probe-a", name: "link" })).toBe(
+      "SPAWN D couldn't change this on probe-a.",
+    );
+  });
+
+  test("gone afterwards, it went", async () => {
+    const host = daemonHost({});
+    const code = await codeOf(
+      removeChecked({
+        path: `${HOME}/old.txt`,
+        remove: async () => {
+          throw new CodedError("outcome_unknown");
+        },
+        probe: host.probe,
+      }),
+    );
+    expect(code).toBe("resolved");
+  });
+
+  test("with no look to be had, and for any other answer, the host's answer stands", async () => {
+    const noStat = { ...daemonHost({}).probe, stat: null };
+    const unknown = async () => {
+      throw new CodedError("outcome_unknown");
+    };
+    expect(await codeOf(removeChecked({ path: `${HOME}/a`, remove: unknown, probe: noStat }))).toBe(
+      "outcome_unknown",
+    );
+    const host = daemonHost({ [`${HOME}/a`]: "file" });
+    const denied = async () => {
+      throw new CodedError("permission_denied");
+    };
+    expect(
+      await codeOf(removeChecked({ path: `${HOME}/a`, remove: denied, probe: host.probe })),
+    ).toBe("permission_denied");
+    expect(host.calls).toEqual([]);
   });
 });

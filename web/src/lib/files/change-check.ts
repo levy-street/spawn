@@ -185,3 +185,41 @@ export async function renameChecked({
     throw probe.refuse(verdict);
   }
 }
+
+/** A delete the host could not vouch for, read from its path afterwards. */
+export function removeVerdict(target: Presence): ChangeVerdict {
+  switch (target) {
+    case "absent":
+      return "done";
+    case "folder":
+    case "item":
+      return "unchanged";
+    default:
+      return "outcome_unknown";
+  }
+}
+
+/**
+ * Delete that says it went when the path is gone, and that nothing changed
+ * when the host refused it (a link, a permission) but could only answer
+ * "outcome unknown". "Lost touch" stays for when the look cannot be had.
+ */
+export async function removeChecked({
+  path,
+  remove,
+  probe,
+}: {
+  path: string;
+  remove: () => Promise<unknown>;
+  probe: ChangeProbe;
+}): Promise<void> {
+  try {
+    await remove();
+  } catch (error) {
+    if (probe.codeOf(error) !== "outcome_unknown") throw error;
+    const verdict = removeVerdict(await presenceAt(probe, path));
+    if (verdict === "done") return;
+    if (verdict === "outcome_unknown") throw error;
+    throw probe.refuse(verdict);
+  }
+}

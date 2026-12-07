@@ -422,6 +422,64 @@ test("several rows are picked with the platform's keys and deleted together", as
     .toEqual(["/Users/tester/a.txt", "/Users/tester/c.txt", "/Users/tester/d.txt"]);
 });
 
+test("a link is never offered Delete, and a refusal the host cannot explain says nothing changed", async ({
+  page,
+}) => {
+  const deletes: string[] = [];
+  await mockApp(page, {
+    files: () =>
+      home([
+        { name: "a.txt" },
+        { name: "b.txt" },
+        { name: "c.txt" },
+        { name: "link", kind: "symlink" },
+      ]),
+    fileStat: (_hostId, path) => ({ path, name: path.split("/").at(-1), kind: "file", size: 2 }),
+    fileDelete: async (_h, body, route) => {
+      const path = (body as { path: string }).path;
+      deletes.push(path);
+      // Refused inside the effect: the daemon can only say "outcome unknown".
+      if (path.endsWith("/b.txt")) throw new Error("host_error:outcome_unknown");
+      // Cut off on the way: the transport's own words are never shown.
+      if (path.endsWith("/c.txt")) throw new Error("host_error:connection_closed");
+      await route.fulfill({ status: 200, json: { path } });
+    },
+  });
+
+  await page.goto(`/hosts/${HOST_ID}/files`);
+  await item(page, "link").click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Copy path" }).first()).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Delete permanently…" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // Picked with a file, the link is left out, and the count says what goes.
+  await item(page, "a.txt").click();
+  await item(page, "link").click({ modifiers: ["Control"] });
+  await page.keyboard.press("Delete");
+  const one = page.getByRole("dialog", { name: "Delete “a.txt” permanently?" });
+  await one.getByRole("button", { name: "Delete permanently" }).click();
+  await expect.poll(() => deletes).toEqual(["/Users/tester/a.txt"]);
+
+  await item(page, "b.txt").click();
+  await page.keyboard.press("Delete");
+  await page
+    .getByRole("dialog", { name: "Delete “b.txt” permanently?" })
+    .getByRole("button", { name: "Delete permanently" })
+    .click();
+  await expect(page.getByText("SPAWN D couldn't change this on Mac.")).toBeVisible();
+  await expect(page.getByText(/lost touch/)).toHaveCount(0);
+
+  await item(page, "c.txt").click();
+  await page.keyboard.press("Delete");
+  await page
+    .getByRole("dialog", { name: "Delete “c.txt” permanently?" })
+    .getByRole("button", { name: "Delete permanently" })
+    .click();
+  await expect.poll(() => deletes.at(-1)).toBe("/Users/tester/c.txt");
+  await expect(page.getByText("SPAWN D couldn't change this on Mac.")).toBeVisible();
+  await expect(page.getByText(/connection_closed/)).toHaveCount(0);
+});
+
 test("the keyboard stays in the list when a delete is cancelled, and when it is confirmed", async ({
   page,
 }) => {

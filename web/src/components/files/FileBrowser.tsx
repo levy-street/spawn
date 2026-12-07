@@ -89,6 +89,7 @@ import {
   type ChangeProbe,
   createFolderChecked,
   type HeldFolder,
+  removeChecked,
   renameChecked,
 } from "@/lib/files/change-check";
 import {
@@ -101,6 +102,7 @@ import {
 import {
   changedOnHostNotice,
   changeErrorCopy,
+  changeFailedCopy,
   DELETE_PERMANENTLY_LABEL,
   deleteConfirmCopy,
   deletedNotice,
@@ -247,6 +249,11 @@ interface MenuState {
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError || err instanceof Error ? err.message : String(err);
+}
+
+/** A symbolic link: the host lists it but never follows or deletes it. */
+function isLink(entry: Pick<HostDirEntry, "kind">): boolean {
+  return entry.kind === "symlink";
 }
 
 function errorCode(err: unknown): string | null {
@@ -935,6 +942,17 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
       changeErrorCopy(errorCode(err), { host: hostName, name }) ?? errorMessage(err),
     [hostName],
   );
+  // A delete's failure is said in the host's words, or the connection's
+  // (`lib/host-live-status.ts`), or the generic sentence: never the transport's
+  // own text. The phone says the same.
+  const hostProblem = hostLive?.problem ?? null;
+  const deleteFailure = useCallback(
+    (err: unknown, name: string) =>
+      changeErrorCopy(errorCode(err), { host: hostName, name }) ??
+      hostProblem ??
+      changeFailedCopy(hostName),
+    [hostName, hostProblem],
+  );
 
   // What a New folder or Rename checks against before the host is asked, and
   // how a host's "outcome unknown" is looked into afterwards (change-check.ts).
@@ -1102,11 +1120,15 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
   const deleteEntries = useCallback(
     async (picked: EntryFlatRow[]) => {
       setMenu(null);
-      if (!client || picked.length === 0 || !can.remove || deletingRef.current) return;
+      // A host never deletes a link (it refuses rather than follow one), so a
+      // link is not offered and, picked with other things, is left out.
+      const deletable = picked.filter((row) => !isLink(row.entry));
+      if (!client || !changeProbe || deletable.length === 0 || !can.remove || deletingRef.current)
+        return;
       // Something inside a folder that is going goes with it: the confirm
       // counts, and the host is asked for, only what is actually removed.
       const targets = outermostItems(
-        picked.map((row) => ({ row, path: row.entry.path, isDir: row.entry.is_dir === true })),
+        deletable.map((row) => ({ row, path: row.entry.path, isDir: row.entry.is_dir === true })),
         (path, folder) => isPathWithin(path, folder, flavor),
       ).map(({ row }) => row);
       const copy = deleteConfirmCopy(
@@ -1143,7 +1165,13 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
       try {
         for (const row of targets) {
           try {
-            await client.remove(row.entry.path, row.entry.is_dir === true);
+            // A refusal the host could only answer as "outcome unknown" is
+            // looked into afterwards, as a rename's is (change-check.ts).
+            await removeChecked({
+              path: row.entry.path,
+              remove: () => client.remove(row.entry.path, row.entry.is_dir === true),
+              probe: changeProbe,
+            });
             done.push(row);
             setExpanded((current) =>
               current.filter((path) => !isPathWithin(path, row.entry.path, flavor)),
@@ -1166,7 +1194,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
           ),
         );
       } else {
-        const reason = failure(first.error, first.row.entry.name);
+        const reason = deleteFailure(first.error, first.row.entry.name);
         setStatus(
           targets.length === 1
             ? reason
@@ -1180,7 +1208,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
       }
       listRef.current?.element?.focus();
     },
-    [can.remove, client, failure, flavor, hostName, refresh],
+    [can.remove, changeProbe, client, deleteFailure, flavor, hostName, refresh],
   );
 
   const uploadFiles = useCallback(
@@ -1620,7 +1648,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
             ))}
           </>
         )}
-        {can.remove && (
+        {can.remove && !isLink(entry) && (
           <>
             <DropdownMenuSeparator />
             <DropdownMenuItem destructive onSelect={() => void deleteEntries([row])}>
@@ -1644,7 +1672,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
         <Copy className="size-4" aria-hidden />
         Copy paths
       </DropdownMenuItem>
-      {can.remove && (
+      {can.remove && targets.some((row) => !isLink(row.entry)) && (
         <>
           <DropdownMenuSeparator />
           <DropdownMenuItem destructive onSelect={() => void deleteEntries(targets)}>
