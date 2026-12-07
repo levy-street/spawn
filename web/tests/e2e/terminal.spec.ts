@@ -1526,13 +1526,21 @@ test("OSC 8 hyperlinks render and open without a JavaScript warning", async ({ p
     .evaluate((node) => getComputedStyle(node).textDecorationLine);
   expect(plainDecoration).not.toContain("underline");
 
+  // Records every way a link could leave: what each window.open call names,
+  // and any URL pointed at a window afterwards. Only the first reaches the
+  // desktop app, whose shell sees a new window's URL as it is opened and
+  // nothing set on it later, so a link opened any other way fails the
+  // assertion below rather than passing as the same URL.
   await page.evaluate(() => {
     const openedUrls: string[] = [];
     Object.assign(globalThis, { __terminalOpenedUrls: openedUrls });
-    window.open = (() => {
+    window.open = ((url?: string | URL, target?: string, features?: string) => {
+      openedUrls.push(`open ${String(url ?? "")} ${target ?? ""} ${features ?? ""}`);
+      // A browser hands back no window for a noopener one.
+      if (features?.includes("noopener")) return null;
       const openedWindow = { opener: window, location: {} };
       Object.defineProperty(openedWindow.location, "href", {
-        set: (url: string) => openedUrls.push(url),
+        set: (later: string) => openedUrls.push(`then ${later}`),
       });
       return openedWindow as unknown as Window;
     }) as typeof window.open;
@@ -1545,7 +1553,6 @@ test("OSC 8 hyperlinks render and open without a JavaScript warning", async ({ p
 
   await linkSpan.click();
 
-  expect(dialogs).toEqual([]);
   await expect
     .poll(() =>
       page.evaluate(
@@ -1554,7 +1561,8 @@ test("OSC 8 hyperlinks render and open without a JavaScript warning", async ({ p
             .__terminalOpenedUrls ?? [],
       ),
     )
-    .toEqual(["https://example.com"]);
+    .toEqual(["open https://example.com _blank noopener,noreferrer"]);
+  expect(dialogs).toEqual([]);
 });
 
 test("DECSCUSR switches the rendered cursor shape", async ({ page }) => {

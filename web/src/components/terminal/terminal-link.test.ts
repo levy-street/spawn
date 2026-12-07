@@ -2,10 +2,13 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { openTerminalLink } from "./terminal-link";
 
 describe("openTerminalLink", () => {
-  const originalWindow = globalThis.window;
+  // Put back exactly what was there: under the unit-test runner that is no
+  // `window` at all, which assigning the saved `undefined` would not restore.
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 
   afterEach(() => {
-    globalThis.window = originalWindow;
+    if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+    else Reflect.deleteProperty(globalThis, "window");
   });
 
   test.each([
