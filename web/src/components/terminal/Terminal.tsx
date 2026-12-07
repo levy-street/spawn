@@ -66,7 +66,8 @@ import { type Host, hosts, type Session, sessions } from "@/lib/api";
 import { cachedListItem } from "@/lib/cached-list-item";
 import { HOST_FULL_MESSAGE } from "@/lib/hostControl";
 import { holdInFlight } from "@/lib/in-flight";
-import { appleArrowBytes, detectAppleModifiers } from "@/lib/keyboard-chords";
+import { appleArrowBytes, detectAppleModifiers, isPasteChord } from "@/lib/keyboard-chords";
+import { detectOS } from "@/lib/platform";
 import { DirectSessionUploadError } from "@/lib/session-ctl";
 import { paneSizing } from "@/lib/terminal-grid";
 import { getResolvedTheme, subscribeToTheme } from "@/lib/theme";
@@ -1901,6 +1902,9 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     // Whether ⌘ is on this keyboard at all. Read once here rather than per
     // press: the keyboard does not change under a mounted terminal.
     const appleModifiers = detectAppleModifiers();
+    // And whether it is a Windows one, the one place Ctrl+V is a paste.
+    const windowsKeyboard =
+      detectOS(navigator.platform, navigator.userAgent, navigator.maxTouchPoints) === "windows";
     const activateTerminalLink = (_event: MouseEvent, uri: string): void => {
       openTerminalLink(uri);
     };
@@ -2656,6 +2660,12 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     };
 
     term.attachCustomKeyEventHandler((event) => {
+      // Ctrl+V on Windows, and Ctrl+Shift+V off a Mac, are the browser's
+      // paste, as ⌘V is on a Mac: left alone, xterm.js neither sends ^V nor
+      // cancels the press, so `paste` fires and reaches `onPasteCapture`
+      // (images) and xterm's own paste (text). `isPasteChord` says what that
+      // costs and why Linux keeps Ctrl+V for the program.
+      if (isPasteChord(event, { apple: appleModifiers, windows: windowsKeyboard })) return false;
       // A Mac's ⌥ and ⌘ arrows: a word at a time, and the ends of the line.
       // xterm.js spells the first one for the wrong platform in this bundle
       // and does not send the second at all, so both are stated in

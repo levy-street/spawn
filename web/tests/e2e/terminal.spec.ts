@@ -1600,6 +1600,42 @@ test.describe("OSC 52 clipboard", () => {
   });
 });
 
+test.describe("paste on Windows and Linux", () => {
+  test.use({ permissions: ["clipboard-read", "clipboard-write"] });
+  // The browser's own Ctrl+V and Ctrl+Shift+V are what is under test, and
+  // Chromium on a Mac pastes on ⌘V instead.
+  test.skip(process.platform === "darwin", "Chromium on macOS pastes on ⌘V");
+
+  test("on Windows Ctrl+V pastes this machine's clipboard, not a raw ^V", async ({ page }) => {
+    await pinKeyboard(page, "pc");
+    const { messages } = await openTerminalWithMockSocket(page, { history: "ready\r\n" });
+    await page.getByLabel("Session terminal").click();
+
+    await page.evaluate(() => navigator.clipboard.writeText("copied on this machine"));
+    await page.keyboard.press("Control+V");
+    await expect.poll(() => binaryText(messages)).toContain("copied on this machine");
+
+    await page.evaluate(() => navigator.clipboard.writeText("and copied again"));
+    await page.keyboard.press("Control+Shift+V");
+    await expect.poll(() => binaryText(messages)).toContain("and copied again");
+    expect(binaryText(messages)).not.toContain("\x16");
+  });
+
+  test("on Linux Ctrl+V stays the program's and Ctrl+Shift+V pastes", async ({ page }) => {
+    await pinKeyboard(page, "linux");
+    const { messages } = await openTerminalWithMockSocket(page, { history: "ready\r\n" });
+    await page.getByLabel("Session terminal").click();
+
+    await page.evaluate(() => navigator.clipboard.writeText("copied on this machine"));
+    await page.keyboard.press("Control+V");
+    await expect.poll(() => binaryText(messages)).toContain("\x16");
+    await page.keyboard.press("Control+Shift+V");
+    await expect.poll(() => binaryText(messages)).toContain("copied on this machine");
+    // Pasted once, by Ctrl+Shift+V alone.
+    expect(binaryText(messages).split("copied on this machine")).toHaveLength(2);
+  });
+});
+
 test("a replay longer than one daemon chunk still seeds the terminal", async ({ page }) => {
   // The daemon frames a replay in 16 KiB chunks. A pane whose history does not
   // fit in one — a Codex session that scrolls inline, unlike a fullscreen TUI,

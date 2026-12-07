@@ -116,15 +116,49 @@ export function gridShortcut(
  * shell's, so a program in one never receives ⌘S, and the browser's own use
  * of it is a Save dialog for this page. Elsewhere the same key with Ctrl is
  * XOFF, the shell's flow control, so off Apple keyboards there is no chord.
- *
- * Read from the character the layout types, as the browser's own ⌘S is, and
- * from the physical key only when the layout's letters are not Latin ones.
+ * Read by layout (`typesLetter`), as the browser's own ⌘S is.
  */
 export function isSidebarToggleChord(event: Chord, options: { apple: boolean }): boolean {
   if (!options.apple) return false;
   if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
-  if (event.key === "s" || event.key === "S") return true;
-  return event.code === "KeyS" && !/^[a-z]$/iu.test(event.key);
+  return typesLetter(event, "s");
+}
+
+/**
+ * Is this a press the terminal should leave to the browser's paste, on a
+ * keyboard without a ⌘: Ctrl+Shift+V there, and on Windows Ctrl+V as well?
+ *
+ * Left to xterm.js, Ctrl+V becomes a raw ^V and the press is cancelled, so
+ * the browser never fires `paste`: the program on the host read the
+ * *host's* clipboard, not what was copied on this machine. On Windows that
+ * is the paste people press, and Windows Terminal gives it the same way, so
+ * there it goes through the browser to the terminal's own paste handling,
+ * as ⌘V does on a Mac. The cost there is the ^V a program would have read
+ * from it: vim's visual block and literal insert, emacs's page down, nano's
+ * next page, readline's quoted insert. On Linux every common terminal
+ * pastes on Ctrl+Shift+V and leaves Ctrl+V to the program, so it stays the
+ * program's here too. Ctrl+Shift+V is named for both, though xterm.js sends
+ * nothing for it and cancels nothing, so the browser pasted it already. On
+ * a Mac this is never asked: ⌃V there is still the shell's.
+ *
+ * Alt or the Windows key held with it is somebody else's chord (AltGr is
+ * Ctrl+Alt), and read by layout like ⌘S above.
+ */
+export function isPasteChord(event: Chord, options: { apple: boolean; windows: boolean }): boolean {
+  if (options.apple) return false;
+  if (!event.ctrlKey || event.altKey || event.metaKey) return false;
+  if (!event.shiftKey && !options.windows) return false;
+  return typesLetter(event, "v");
+}
+
+/**
+ * Does this press type `letter`, as a shortcut would read it? The character
+ * the layout types decides, as the browser's own shortcuts do, and the
+ * physical key only when the layout's letters are not Latin ones.
+ */
+function typesLetter(event: Chord, letter: string): boolean {
+  if (event.key.toLowerCase() === letter) return true;
+  return event.code === `Key${letter.toUpperCase()}` && !/^[a-z]$/iu.test(event.key);
 }
 
 /**

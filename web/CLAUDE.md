@@ -61,11 +61,14 @@ area and must not be reintroduced through a public demo route.
   app or the shell inside the terminal, and the answer differs by platform —
   on a Mac ⌥ is the terminal's word key, so the grid asks for ⌃⌥ or ⌘⌥
   wherever a terminal is listening, while on Windows and Linux Alt is the
-  app's and Ctrl is the shell's. Read it before binding anything with a
-  modifier: a document-level capture listener quietly taking ⌥+Arrow from a
-  focused terminal is the exact bug that module exists to prevent, and the
-  same file states the arrow sequences the terminal sends for itself, because
-  xterm.js's own platform detection is wrong inside this bundle.
+  app's and Ctrl is the shell's, except Ctrl+V on Windows, which the
+  terminal leaves to the browser's paste (`isPasteChord`) so what was copied
+  on this machine arrives, as Windows Terminal does. Read it before binding
+  anything with a modifier: a document-level capture listener quietly
+  taking ⌥+Arrow from a focused terminal is the exact bug that module
+  exists to prevent, and the same file states the arrow sequences the
+  terminal sends for itself, because xterm.js's own platform detection is
+  wrong inside this bundle.
 - The release watcher (`components/release/ReleaseWatcher.tsx`) checks
   `/api/release` every five minutes, when the page is shown, on `online` and on
   `spawn:client-stale`. A page whose build is not the server's gets the
