@@ -74,12 +74,15 @@ export function Sidebar({
   onToggle,
   onNavigate,
   showCollapseControl = true,
+  toggleShortcut,
 }: {
   pathname: string;
   collapsed: boolean;
   onToggle: () => void;
   onNavigate?: () => void;
   showCollapseControl?: boolean;
+  /** The chord that also toggles the rail (`aria-keyshortcuts`), where one does. */
+  toggleShortcut?: string;
 }) {
   const router = useRouter();
   const queryClient = useQueryClient();
@@ -587,6 +590,7 @@ export function Sidebar({
                   variant="ghost"
                   size="icon"
                   aria-label="Expand sidebar"
+                  aria-keyshortcuts={toggleShortcut}
                   onClick={onToggle}
                   className="size-9 shrink-0"
                 >
@@ -652,6 +656,7 @@ export function Sidebar({
               variant="ghost"
               size="icon"
               aria-label="Collapse sidebar"
+              aria-keyshortcuts={toggleShortcut}
               aria-hidden={collapsed}
               tabIndex={collapsed ? -1 : 0}
               onClick={onToggle}

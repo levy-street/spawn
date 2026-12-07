@@ -110,6 +110,24 @@ export function gridShortcut(
 }
 
 /**
+ * Is this ⌘S, which opens and closes the sidebar on a keyboard with a ⌘?
+ *
+ * Nothing is taken from a terminal: on a Mac ⌘ is the app's and never the
+ * shell's, so a program in one never receives ⌘S, and the browser's own use
+ * of it is a Save dialog for this page. Elsewhere the same key with Ctrl is
+ * XOFF, the shell's flow control, so off Apple keyboards there is no chord.
+ *
+ * Read from the character the layout types, as the browser's own ⌘S is, and
+ * from the physical key only when the layout's letters are not Latin ones.
+ */
+export function isSidebarToggleChord(event: Chord, options: { apple: boolean }): boolean {
+  if (!options.apple) return false;
+  if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
+  if (event.key === "s" || event.key === "S") return true;
+  return event.code === "KeyS" && !/^[a-z]$/iu.test(event.key);
+}
+
+/**
  * The bytes a Mac's ⌥ or ⌘ arrow owes the shell, or null.
  *
  * Both halves of Mac text navigation are stated here rather than left to

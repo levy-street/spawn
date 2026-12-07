@@ -1,6 +1,14 @@
 import { expect, type Page, test } from "@playwright/test";
 import { allTiles, type LayoutV3 } from "../../src/lib/tabs";
-import { mockApp, SESSION_B_ID, SESSION_ID, session, WORKSPACE_ID, workspace } from "./app-mocks";
+import {
+  mockApp,
+  pinKeyboard,
+  SESSION_B_ID,
+  SESSION_ID,
+  session,
+  WORKSPACE_ID,
+  workspace,
+} from "./app-mocks";
 import { handleSessionRtcSignal, installSessionRtcMock } from "./session-rtc-mock";
 
 const ALPHA_WORKSPACE_ID = "00000000-0000-4000-8000-00000000000d";
@@ -92,6 +100,57 @@ test("workspace rename, reorder, and delete round-trip through the store", async
   await confirm.getByRole("button", { name: "Delete workspace" }).click();
   await expect.poll(() => store.workspaces.some((item) => item.id === WORKSPACE_ID)).toBe(false);
   expect(store.sessions).toHaveLength(0);
+});
+
+test("on a Mac ⌘S opens and closes the sidebar, once per press", async ({ page }) => {
+  await pinKeyboard(page, "apple");
+  await page.addInitScript(() => {
+    // Seen before the app's own listener, which stops the press.
+    const presses: KeyboardEvent[] = [];
+    Object.assign(globalThis, { __sidebarPresses: presses });
+    window.addEventListener("keydown", (event) => presses.push(event), true);
+  });
+  await setupSidebar(page);
+  const rail = page.getByRole("complementary", { name: "Primary" });
+  await expect(page.getByRole("button", { name: "Collapse sidebar" })).toBeVisible();
+  await expect(rail).toHaveAttribute("data-collapsed", "false");
+  // Every time the sidebar moves, in order.
+  await rail.evaluate((aside) => {
+    const moves: string[] = [];
+    Object.assign(globalThis, { __sidebarMoves: moves });
+    new MutationObserver(() => moves.push(aside.getAttribute("data-collapsed") ?? "")).observe(
+      aside,
+      { attributeFilter: ["data-collapsed"] },
+    );
+  });
+  const moves = () =>
+    page.evaluate(
+      () => (globalThis as typeof globalThis & { __sidebarMoves: string[] }).__sidebarMoves,
+    );
+
+  // Held down for three presses' worth: the key repeats twice. The browser's
+  // Save stays suppressed every time, and the sidebar moves once.
+  await page.keyboard.down("Meta");
+  await page.keyboard.down("s");
+  await page.keyboard.down("s");
+  await page.keyboard.down("s");
+  await page.keyboard.up("s");
+  await page.keyboard.up("Meta");
+  const presses = await page.evaluate(() =>
+    (globalThis as typeof globalThis & { __sidebarPresses: KeyboardEvent[] }).__sidebarPresses
+      .filter((event) => event.key === "s")
+      .map((event) => ({ repeat: event.repeat, prevented: event.defaultPrevented })),
+  );
+  expect(presses).toEqual([
+    { repeat: false, prevented: true },
+    { repeat: true, prevented: true },
+    { repeat: true, prevented: true },
+  ]);
+
+  // A fresh press moves it back.
+  await page.keyboard.press("Meta+s");
+  await expect(rail).toHaveAttribute("data-collapsed", "false");
+  expect(await moves()).toEqual(["true", "false"]);
 });
 
 test("collapsed sidebar rail shows workspace initials", async ({ page }) => {

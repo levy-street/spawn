@@ -3,6 +3,7 @@ import {
   appleArrowBytes,
   type Chord,
   gridShortcut,
+  isSidebarToggleChord,
   keystrokeBelongsToText,
   usesAppleModifiers,
 } from "./keyboard-chords";
@@ -160,6 +161,49 @@ describe("the Mac arrows the terminal states for itself", () => {
     expect(appleArrowBytes(chord({ key: "ArrowUp", altKey: true }))).toBeNull();
     expect(appleArrowBytes(chord({ key: "ArrowDown", altKey: true }))).toBeNull();
     expect(appleArrowBytes(chord({ key: "ArrowLeft" }))).toBeNull();
+  });
+});
+
+describe("⌘S opens and closes the sidebar", () => {
+  test("on an Apple keyboard, ⌘S alone is the sidebar's", () => {
+    expect(
+      isSidebarToggleChord(chord({ key: "s", code: "KeyS", metaKey: true }), { apple: true }),
+    ).toBe(true);
+    expect(
+      isSidebarToggleChord(chord({ key: "S", code: "KeyS", metaKey: true }), { apple: true }),
+    ).toBe(true);
+  });
+
+  test("any other modifier held with it is not", () => {
+    for (const held of [{ shiftKey: true }, { altKey: true }, { ctrlKey: true }]) {
+      expect(
+        isSidebarToggleChord(chord({ key: "s", code: "KeyS", metaKey: true, ...held }), {
+          apple: true,
+        }),
+      ).toBe(false);
+    }
+    expect(isSidebarToggleChord(chord({ key: "s", code: "KeyS" }), { apple: true })).toBe(false);
+  });
+
+  test("the letter the layout types decides, the physical key only for a non-Latin one", () => {
+    // Dvorak types "o" where QWERTY has S: that press is ⌘O, not ⌘S.
+    expect(
+      isSidebarToggleChord(chord({ key: "o", code: "KeyS", metaKey: true }), { apple: true }),
+    ).toBe(false);
+    expect(
+      isSidebarToggleChord(chord({ key: "s", code: "Semicolon", metaKey: true }), { apple: true }),
+    ).toBe(true);
+    expect(
+      isSidebarToggleChord(chord({ key: "ы", code: "KeyS", metaKey: true }), { apple: true }),
+    ).toBe(true);
+  });
+
+  test("off Apple keyboards nothing is bound: Ctrl+S is the terminal's XOFF", () => {
+    for (const held of [{ ctrlKey: true }, { metaKey: true }]) {
+      expect(
+        isSidebarToggleChord(chord({ key: "s", code: "KeyS", ...held }), { apple: false }),
+      ).toBe(false);
+    }
   });
 });
 
