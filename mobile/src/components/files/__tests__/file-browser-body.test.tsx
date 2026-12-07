@@ -13,16 +13,22 @@ import {
 } from "@/components/files/__tests__/fixtures";
 import { FileBrowserBody, type FolderNavigation } from "@/components/files/file-browser-body";
 import { HOST_LISTING_POLL_MS } from "@/data/queries/files";
+import { useConnectionStore } from "@/data/stores/connection";
 import {
   FILE_VIEW_OPTIONS_KEY,
   resetExplorerPrefs,
   SHOW_HIDDEN_KEY,
 } from "@/data/stores/explorer-prefs";
-import type { HostTransport } from "@/terminal/transport/types";
+import {
+  CANNOT_OPEN_MESSAGE,
+  HOST_NO_ROOM_MESSAGE,
+  type HostTransport,
+} from "@/terminal/transport/types";
 import { ThemeProvider } from "@/theme";
 
 let mockTransport: HostTransport | null = null;
 let mockFocused = true;
+let mockSurfaceState = "ready";
 const mockSurfaceMounts = jest.fn();
 
 jest.mock("@/terminal/HostTransportSurface", () => {
@@ -38,7 +44,7 @@ jest.mock("@/terminal/HostTransportSurface", () => {
       ReactModule.useEffect(() => {
         mockSurfaceMounts();
         onTransport(mockTransport);
-        onStateChange("ready");
+        onStateChange(mockSurfaceState);
       }, [onStateChange, onTransport]);
       return null;
     },
@@ -160,11 +166,13 @@ async function openFolderActions() {
 
 afterEach(() => {
   for (const client of clients.splice(0)) client.clear();
+  useConnectionStore.getState().setHostProblem("host-1", null);
 });
 
 beforeEach(() => {
   resetExplorerPrefs();
   mockFocused = true;
+  mockSurfaceState = "ready";
   mockSurfaceMounts.mockClear();
   jest.mocked(AsyncStorage.getItem).mockResolvedValue(null);
   jest.mocked(AsyncStorage.setItem).mockClear();
@@ -721,6 +729,31 @@ describe("FileBrowserBody", () => {
     });
     expect(await screen.findByText("There's no folder at that path on dream.")).toBeOnTheScreen();
     expect(screen.queryByText("main.rs")).toBeNull();
+  });
+
+  test("while its channel waits, the folder says what the host's connection says", async () => {
+    const host = fakeHost({ folders: { [HOME]: homeFolder() } });
+    mockTransport = host.transport;
+    mockSurfaceState = "connecting";
+    useConnectionStore.getState().setHostProblem("host-1", HOST_NO_ROOM_MESSAGE);
+    await renderBody();
+    expect(await screen.findByText(HOST_NO_ROOM_MESSAGE)).toBeOnTheScreen();
+
+    await act(async () => {
+      useConnectionStore.getState().setHostProblem("host-1", CANNOT_OPEN_MESSAGE);
+    });
+    expect(screen.getByText(CANNOT_OPEN_MESSAGE)).toBeOnTheScreen();
+    expect(screen.queryByText(HOST_NO_ROOM_MESSAGE)).toBeNull();
+    expect(host.request).not.toHaveBeenCalled();
+  });
+
+  test("a folder that can be read says nothing about the host's connection", async () => {
+    const host = fakeHost({ folders: { [HOME]: homeFolder() } });
+    mockTransport = host.transport;
+    useConnectionStore.getState().setHostProblem("host-1", HOST_NO_ROOM_MESSAGE);
+    await renderBody();
+    await screen.findByText("notes2.md");
+    expect(screen.queryByText(HOST_NO_ROOM_MESSAGE)).toBeNull();
   });
 
   test("a large folder that changed is flagged, and read again only on Refresh", async () => {

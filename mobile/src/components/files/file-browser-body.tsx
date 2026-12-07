@@ -81,6 +81,7 @@ import {
   useHostListingPoll,
 } from "@/data/queries/files";
 import { qk } from "@/data/queryKeys";
+import { useConnectionStore } from "@/data/stores/connection";
 import { useFileViewOptions } from "@/data/stores/explorer-prefs";
 import { useAppActive } from "@/lib/app-active";
 import { haptics } from "@/lib/haptics";
@@ -217,6 +218,11 @@ export function FileBrowserBody({
   }, [holdsChannel]);
 
   const ready = holdsChannel && transport !== null && transportState === "ready";
+  // While this folder has no channel, what the host's connection says about
+  // itself (no room, can't open, being replaced): the host card's words, and
+  // the browser's file browser says the same (`lib/host-live-status.ts`).
+  const hostProblem = useConnectionStore((current) => current.hostProblems[hostId] ?? null);
+  const waitingProblem = holdsChannel && !ready ? hostProblem : null;
   // Home is the same for every folder on a host, so a folder pushed over
   // another knows where it is before its own channel opens.
   const home = useHostHome(hostId, transport, ready);
@@ -749,6 +755,7 @@ export function FileBrowserBody({
           </>
         )}
       </View>
+      {waitingProblem ? <FolderNotice icon="AlertCircle" message={waitingProblem} /> : null}
       {status ? (
         <FolderNotice
           busy={status.busy === true}

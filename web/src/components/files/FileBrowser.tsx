@@ -64,6 +64,7 @@ import { isFinalListError, useDirectoryListings } from "@/components/files/use-d
 import { type FileBrowserView, useFilePrefs } from "@/components/files/use-file-prefs";
 import { useOpenHostFolder } from "@/components/files/use-open-host-folder";
 import { useDaemonConnections } from "@/components/hosts/DaemonConnectionsProvider";
+import { useHostLiveStatus } from "@/components/hosts/use-host-live-status";
 import { Button } from "@/components/ui/button";
 import { confirm } from "@/components/ui/confirm";
 import {
@@ -327,6 +328,9 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
     staleTime: 30_000,
   });
   const hostName = hostQ.data?.name ?? UNNAMED_HOST;
+  const hostLive = useHostLiveStatus(
+    hostQ.data ? { id: hostId, name: hostQ.data.name, status: hostQ.data.status } : null,
+  );
   const hostNameRef = useRef(hostName);
   hostNameRef.current = hostName;
   const hostsQ = useQuery({ queryKey: ["hosts"], queryFn: hosts.list, staleTime: 30_000 });
@@ -1891,6 +1895,11 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
     controlReady && cwdListing && cwdState?.error
       ? (listErrorCopy(errorCode(cwdState.error), hostName) ?? errorMessage(cwdState.error))
       : null;
+  // While this browser has no channel, what the host's connection says about
+  // itself (no room, can't open, being replaced), in the words the terminal
+  // and the host's row use (`lib/host-live-status.ts`).
+  const waitingProblem =
+    !controlReady && !signedRtcRefusal && !connectionError ? (hostLive?.problem ?? null) : null;
   // Not `isLoading`: while the channel connects the query is disabled, so it
   // is pending but not fetching — and the list would claim to be empty.
   const rootBusy =
@@ -2271,6 +2280,14 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
       {connectionError && !signedRtcRefusal && (
         <p className="shrink-0 px-3 py-2 text-xs text-destructive" role="alert">
           {connectionError}
+        </p>
+      )}
+      {waitingProblem && (
+        <p
+          className="shrink-0 border-b border-border px-3 py-2 text-xs text-foreground"
+          role="status"
+        >
+          {waitingProblem}
         </p>
       )}
       {refreshProblem && (
