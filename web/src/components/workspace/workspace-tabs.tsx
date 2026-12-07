@@ -83,7 +83,7 @@ import { agentLaunchCommand, newAgentConversationId, queuedLaunch } from "./agen
 import { NewSessionMenu } from "./new-session-menu";
 import { queryInPane, useOptionalPaneScope } from "./pane-scope";
 import { pendingLaunch } from "./pending-launch";
-import { type SplitChrome, SplitWorkspaceMenu, UnsplitButton } from "./split-chrome";
+import { RemoveFromSplitButton, type SplitChrome, SplitWorkspaceMenu } from "./split-chrome";
 import { type MergeDrop, type MergeRefusal, planMerge, WHOLE_CANVAS } from "./tab-merge";
 import { dockZoneAt, freeRects, wantsDuplicate } from "./workspace-grid-helpers";
 
@@ -1494,7 +1494,7 @@ export function WorkspaceTabs({
         align="end"
         className={cn(
           "mb-0.5 ml-auto shrink-0",
-          // Pinned beside the unsplit control at a split column's strip end.
+          // Pinned beside the remove-from-split control at a split column's strip end.
           // Left scrolling, it would come to rest exactly underneath that
           // button at full scroll and be unreachable; 2.125rem is that
           // button's width plus the strip's gap, so pinned and resting
@@ -1550,10 +1550,10 @@ export function WorkspaceTabs({
       </DropdownMenu>
 
       {splitChrome && (
-        <UnsplitButton
+        <RemoveFromSplitButton
           workspaceName={splitChrome.workspaceName}
           edge={splitChrome.edge}
-          onUnsplit={splitChrome.onUnsplit}
+          onRemoveFromSplit={splitChrome.onRemoveFromSplit}
         />
       )}
 

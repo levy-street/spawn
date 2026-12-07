@@ -71,9 +71,9 @@ export const WorkspaceView = memo(function WorkspaceView({
   tabParam: string | null;
   /** A pointer or focus landed anywhere in this column. */
   onActivate: () => void;
-  /** "Keep only this one", from this column's own strip. Null when not split. */
+  /** "Keep only this one", from its own menu. Null when not split. */
   onUnsplit: (() => void) | null;
-  /** "This one steps out", from its own menu. Null when not split. */
+  /** "This one steps out", from this column's own strip. Null when not split. */
   onRemoveFromSplit: (() => void) | null;
 }) {
   const routed = routedId === workspaceId;
