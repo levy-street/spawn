@@ -186,14 +186,19 @@ export async function renameChecked({
   }
 }
 
-/** A delete the host could not vouch for, read from its path afterwards. */
-export function removeVerdict(target: Presence): ChangeVerdict {
+/**
+ * A delete the host could not vouch for, read from its path afterwards. A
+ * folder is removed with everything inside it, one item at a time, and a
+ * failure part way leaves what went gone: a folder still there may have lost
+ * some of its contents, so only a file still there is known unchanged.
+ */
+export function removeVerdict(target: Presence, folder: boolean): ChangeVerdict {
   switch (target) {
     case "absent":
       return "done";
     case "folder":
     case "item":
-      return "unchanged";
+      return folder ? "outcome_unknown" : "unchanged";
     default:
       return "outcome_unknown";
   }
@@ -201,15 +206,19 @@ export function removeVerdict(target: Presence): ChangeVerdict {
 
 /**
  * Delete that says it went when the path is gone, and that nothing changed
- * when the host refused it (a link, a permission) but could only answer
- * "outcome unknown". "Lost touch" stays for when the look cannot be had.
+ * when the host refused a file (a link, a permission) but could only answer
+ * "outcome unknown". "Lost touch" stays for a folder still there, and for
+ * when the look cannot be had.
  */
 export async function removeChecked({
   path,
+  folder,
   remove,
   probe,
 }: {
   path: string;
+  /** Removed with everything inside it. */
+  folder: boolean;
   remove: () => Promise<unknown>;
   probe: ChangeProbe;
 }): Promise<void> {
@@ -217,7 +226,7 @@ export async function removeChecked({
     await remove();
   } catch (error) {
     if (probe.codeOf(error) !== "outcome_unknown") throw error;
-    const verdict = removeVerdict(await presenceAt(probe, path));
+    const verdict = removeVerdict(await presenceAt(probe, path), folder);
     if (verdict === "done") return;
     if (verdict === "outcome_unknown") throw error;
     throw probe.refuse(verdict);

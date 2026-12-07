@@ -1181,6 +1181,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
             // looked into afterwards, as a rename's is (change-check.ts).
             await removeChecked({
               path: row.entry.path,
+              folder: row.entry.is_dir === true,
               remove: () => client.remove(row.entry.path, row.entry.is_dir === true),
               probe: changeProbe,
             });

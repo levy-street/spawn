@@ -4,6 +4,8 @@ import {
   type HeldFolder,
   nameTaken,
   newFolderVerdict,
+  removeChecked,
+  removeVerdict,
   renameChecked,
   renameVerdict,
 } from "@/components/files/change-check";
@@ -158,5 +160,34 @@ describe("telling a refusal from a change that may have happened", () => {
     expect(changeErrorCopy("unchanged", { host: "dream", name: "a.txt" })).toBe(
       "SPAWN D couldn't change this on dream.",
     );
+  });
+});
+
+describe("a delete the host could not vouch for", () => {
+  const remove = (path: string, folder: boolean, probe: ChangeProbe) =>
+    outcome(removeChecked({ path, folder, remove: unknown, probe }));
+
+  test("is read from its path afterwards; a folder still there may have lost some of it", () => {
+    expect(removeVerdict("absent", false)).toBe("done");
+    expect(removeVerdict("item", false)).toBe("unchanged");
+    expect(removeVerdict("absent", true)).toBe("done");
+    expect(removeVerdict("folder", true)).toBe("outcome_unknown");
+    expect(removeVerdict("unknown", false)).toBe("outcome_unknown");
+  });
+
+  test("a file the host refused says nothing changed; one gone afterwards went", async () => {
+    expect(await remove(`${HOME}/link`, false, probeOver({ [`${HOME}/link`]: "file" }))).toBe(
+      "unchanged",
+    );
+    expect(await remove(`${HOME}/old.txt`, false, probeOver({}))).toBe("resolved");
+  });
+
+  test("a folder still there says it may or may not have happened", async () => {
+    const code = await remove(`${HOME}/src`, true, probeOver({ [`${HOME}/src`]: "folder" }));
+    expect(code).toBe("outcome_unknown");
+    expect(changeErrorCopy(code, { host: "dream", name: "src" })).toBe(
+      "SPAWN D lost touch with dream before it answered, so this may or may not have happened. Check the folder before trying again.",
+    );
+    expect(await remove(`${HOME}/gone`, true, probeOver({}))).toBe("resolved");
   });
 });

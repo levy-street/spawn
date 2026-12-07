@@ -327,10 +327,31 @@ describe("telling a refusal from a change that may have happened", () => {
 
 describe("a delete the host could not vouch for", () => {
   test("is read from its path afterwards", () => {
-    expect(removeVerdict("absent")).toBe("done");
-    expect(removeVerdict("item")).toBe("unchanged");
-    expect(removeVerdict("folder")).toBe("unchanged");
-    expect(removeVerdict("unknown")).toBe("outcome_unknown");
+    expect(removeVerdict("absent", false)).toBe("done");
+    expect(removeVerdict("item", false)).toBe("unchanged");
+    expect(removeVerdict("unknown", false)).toBe("outcome_unknown");
+    // A folder goes item by item: still there, part of it may be gone.
+    expect(removeVerdict("absent", true)).toBe("done");
+    expect(removeVerdict("folder", true)).toBe("outcome_unknown");
+    expect(removeVerdict("unknown", true)).toBe("outcome_unknown");
+  });
+
+  test("a folder still there after a failed delete may have lost some of its contents", async () => {
+    const host = daemonHost({ [`${HOME}/src`]: "folder" });
+    const code = await codeOf(
+      removeChecked({
+        path: `${HOME}/src`,
+        folder: true,
+        remove: async () => {
+          throw new CodedError("outcome_unknown");
+        },
+        probe: host.probe,
+      }),
+    );
+    expect(code).toBe("outcome_unknown");
+    expect(changeErrorCopy(code, { host: "probe-a", name: "src" })).toBe(
+      "SPAWN D lost touch with probe-a before it answered, so this may or may not have happened. Check the folder before trying again.",
+    );
   });
 
   test("refused (a link, a permission) it says nothing changed, not that touch was lost", async () => {
@@ -338,6 +359,7 @@ describe("a delete the host could not vouch for", () => {
     const code = await codeOf(
       removeChecked({
         path: `${HOME}/link`,
+        folder: false,
         remove: async () => {
           throw new CodedError("outcome_unknown");
         },
@@ -355,6 +377,7 @@ describe("a delete the host could not vouch for", () => {
     const code = await codeOf(
       removeChecked({
         path: `${HOME}/old.txt`,
+        folder: false,
         remove: async () => {
           throw new CodedError("outcome_unknown");
         },
@@ -369,15 +392,19 @@ describe("a delete the host could not vouch for", () => {
     const unknown = async () => {
       throw new CodedError("outcome_unknown");
     };
-    expect(await codeOf(removeChecked({ path: `${HOME}/a`, remove: unknown, probe: noStat }))).toBe(
-      "outcome_unknown",
-    );
+    expect(
+      await codeOf(
+        removeChecked({ path: `${HOME}/a`, folder: false, remove: unknown, probe: noStat }),
+      ),
+    ).toBe("outcome_unknown");
     const host = daemonHost({ [`${HOME}/a`]: "file" });
     const denied = async () => {
       throw new CodedError("permission_denied");
     };
     expect(
-      await codeOf(removeChecked({ path: `${HOME}/a`, remove: denied, probe: host.probe })),
+      await codeOf(
+        removeChecked({ path: `${HOME}/a`, folder: false, remove: denied, probe: host.probe }),
+      ),
     ).toBe("permission_denied");
     expect(host.calls).toEqual([]);
   });

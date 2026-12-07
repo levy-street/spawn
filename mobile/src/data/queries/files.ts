@@ -184,6 +184,7 @@ export async function removeHostEntries(
       // into afterwards, as a rename's is (change-check.ts).
       await removeChecked({
         path: entry.path,
+        folder: entry.is_dir,
         remove: () => removeHostEntry(transport, entry.path, entry.is_dir),
         probe,
       });
