@@ -29,9 +29,87 @@ pub struct OpenFileLimit {
     pub refused: bool,
 }
 
+/// A Windows path as the shell and people read it. `std::fs::canonicalize`
+/// returns the verbatim form (`\\?\C:\…`, `\\?\UNC\server\share\…`), which
+/// Win32 file APIs accept and Explorer does not: it never starts a Run entry
+/// that names one. A drive or UNC path loses the prefix. Anything else is
+/// returned as given: a plain path, a verbatim path with no plain spelling
+/// (`\\?\Volume{…}\…`), and one whose plain form would be MAX_PATH (260
+/// UTF-16 units with its NUL) or longer, where only the verbatim form opens.
+/// Pure string work, so every platform tests it.
+pub fn plain_windows_path(path: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_PATH: usize = 260;
+    let plain = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let drive = rest.as_bytes();
+        if drive.len() < 3
+            || !drive[0].is_ascii_alphabetic()
+            || drive[1] != b':'
+            || drive[2] != b'\\'
+        {
+            return path.into();
+        }
+        rest.to_owned()
+    } else {
+        return path.into();
+    };
+    if plain.encode_utf16().count() >= MAX_PATH {
+        return path.into();
+    }
+    plain.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_paths_become_the_form_the_shell_starts() {
+        let drive = r"\\?\C:\Users\someone\AppData\Local\spawn\instances\0a1b2c3d\spawnd.exe";
+        assert_eq!(
+            plain_windows_path(drive),
+            r"C:\Users\someone\AppData\Local\spawn\instances\0a1b2c3d\spawnd.exe"
+        );
+        assert_eq!(
+            plain_windows_path(r"\\?\UNC\fileserver\share\spawn\spawnd.exe"),
+            r"\\fileserver\share\spawn\spawnd.exe"
+        );
+        assert_eq!(plain_windows_path(r"\\?\D:\"), r"D:\");
+    }
+
+    #[test]
+    fn plain_and_unspellable_paths_are_left_as_given() {
+        for path in [
+            r"C:\spawn\spawnd.exe",
+            r"\\fileserver\share\spawnd.exe",
+            r"\\.\pipe\spawn-test",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\spawnd.exe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\spawnd.exe",
+            r"\\?\C:",
+            r"\\?\C:relative",
+            "/home/someone/.local/bin/spawnd",
+            "",
+        ] {
+            assert_eq!(plain_windows_path(path), path);
+            assert!(matches!(
+                plain_windows_path(path),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_path_too_long_for_the_plain_form_stays_verbatim() {
+        let deep = format!(r"C:\{}\spawnd.exe", "d".repeat(250));
+        assert!(deep.len() >= 260);
+        let verbatim = format!(r"\\?\{deep}");
+        assert_eq!(plain_windows_path(&verbatim), verbatim);
+        // One unit under MAX_PATH still fits with its NUL.
+        let fits = format!(r"C:\{}", "f".repeat(259 - 3));
+        assert_eq!(fits.len(), 259);
+        assert_eq!(plain_windows_path(&format!(r"\\?\{fits}")), fits);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -9,6 +9,8 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::{bail, Result};
 
+use crate::platform::plain_windows_path;
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub(super) fn value_name(config_dir: &Path) -> String {
@@ -108,21 +110,62 @@ fn same_windows_path(left: &Path, right: &Path) -> bool {
     normalize_path(&left.display().to_string()) == normalize_path(&right.display().to_string())
 }
 
+/// One spelling per path for identity: case, separators, a trailing slash
+/// and the verbatim `\\?\` prefix do not make two paths different.
 fn normalize_path(value: &str) -> String {
-    value
-        .trim()
-        .trim_matches('"')
+    plain_windows_path(value.trim().trim_matches('"'))
         .trim_end_matches(['\\', '/'])
         .replace('/', "\\")
         .to_lowercase()
 }
 
-#[cfg(windows)]
+/// The path written into the Run value and the launch record, both read by
+/// the shell or a person: without the verbatim prefix `canonicalize` adds.
+/// A path that is not Unicode is kept exactly, so it still names its file.
+fn plain_executable(executable: &Path) -> PathBuf {
+    match executable.to_str() {
+        Some(text) => PathBuf::from(plain_windows_path(text).as_ref()),
+        None => executable.to_path_buf(),
+    }
+}
+
+/// The Run value. Explorer starts it through the shell at sign-in, which
+/// refuses a verbatim path, so the executable is written plain.
 fn watchdog_command(executable: &Path, instance: &str) -> String {
     format!(
         "\"{}\" __watchdog --instance {instance}",
-        executable.display()
+        plain_windows_path(&executable.display().to_string())
     )
+}
+
+/// A Run value's quoted executable and everything after it.
+fn split_run_value(value: &str) -> Option<(&str, &str)> {
+    let rest = value.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some((&rest[..end], &rest[end + 1..]))
+}
+
+/// Whether a Run value is the watchdog command `expected`, however its
+/// executable is spelled: verbatim or plain, in any case or separator. The
+/// arguments must match exactly.
+fn run_value_is_ours(actual: &str, expected: &str) -> bool {
+    match (split_run_value(actual), split_run_value(expected)) {
+        (Some((path, arguments)), Some((expected_path, expected_arguments))) => {
+            arguments == expected_arguments && normalize_path(path) == normalize_path(expected_path)
+        }
+        _ => actual == expected,
+    }
+}
+
+/// Whether a Run value of ours still names its executable verbatim, as
+/// SPAWN D wrote it before it wrote plain paths, and so is never started at
+/// sign-in. Only such a value is rewritten: a plain one, however a person
+/// spelled it, stays as it is.
+fn run_value_needs_plain_path(actual: &str, expected: &str) -> bool {
+    let verbatim = |value: &str| {
+        split_run_value(value).is_some_and(|(path, _)| plain_windows_path(path) != path)
+    };
+    run_value_is_ours(actual, expected) && verbatim(actual) && !verbatim(expected)
 }
 
 #[cfg(windows)]
@@ -159,7 +202,7 @@ pub(super) fn install(config_dir: &Path, server: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-    let executable = super::launch_bin(config_dir)?;
+    let executable = plain_executable(&super::launch_bin(config_dir)?);
     if !acceptable_daemon(config_dir, &executable)? {
         bail!(
             "the Run watchdog must use this instance's launch path, not {}",
@@ -277,7 +320,13 @@ pub(super) fn diagnostic(config_dir: &Path) -> Option<String> {
         return Some("the SPAWN D watchdog launch record is missing or unreadable".into());
     };
     let expected = watchdog_command(&record.executable, &record.instance);
-    if actual != expected {
+    if run_value_needs_plain_path(&actual, &expected) {
+        return Some(
+            "the HKCU Run value names spawnd with a \\\\?\\ path, which Windows does not start at sign-in; the SPAWN D watchdog rewrites it when it next starts (spawnd disconnect, then spawnd reconnect)"
+                .into(),
+        );
+    }
+    if !run_value_is_ours(&actual, &expected) {
         return Some("the HKCU Run value differs from SPAWN D's canonical watchdog command".into());
     }
     if validate_record(&record).is_err() {
@@ -320,6 +369,7 @@ pub(super) async fn watchdog(instance: &str) -> Result<()> {
         instance,
         "SPAWN D watchdog supervision started"
     );
+    write_plain_run_value(&record, watchdog_pid);
 
     let mut delay = Duration::from_secs(1);
     loop {
@@ -453,6 +503,38 @@ pub(super) async fn watchdog(instance: &str) -> Result<()> {
     }
 }
 
+/// Rewrite, once, a Run value SPAWN D wrote before it wrote plain paths: its
+/// verbatim executable keeps Explorer from starting it at sign-in. Only the
+/// watchdog does this, as it starts and holding the watchdog lock, so no
+/// older watchdog is left to read the new spelling as a changed registration
+/// and stop; the daemon never rewrites its own Run value. A value already
+/// plain, by hand or by `install`, is left as it is. Never logs the value.
+#[cfg(windows)]
+fn write_plain_run_value(record: &LaunchRecord, watchdog_pid: u32) {
+    let instance = record.instance.as_str();
+    let name = value_name(&record.config_dir);
+    let expected = watchdog_command(&record.executable, &record.instance);
+    let Ok(Some(actual)) = registry_get_string(RUN_KEY, &name) else {
+        return;
+    };
+    if !run_value_needs_plain_path(&actual, &expected) {
+        return;
+    }
+    match registry_set_string(RUN_KEY, &name, &expected, None) {
+        Ok(()) => tracing::info!(
+            watchdog_pid,
+            instance,
+            "SPAWN D watchdog rewrote its Run value without the verbatim path prefix, so Windows starts it at sign-in"
+        ),
+        Err(error) => tracing::warn!(
+            watchdog_pid,
+            instance,
+            error = %format_args!("{error:#}"),
+            "SPAWN D watchdog could not rewrite its Run value without the verbatim path prefix"
+        ),
+    }
+}
+
 #[cfg(windows)]
 fn log_daemon_exit(
     watchdog_pid: u32,
@@ -486,7 +568,12 @@ fn watchdog_registration_matches(record: &LaunchRecord, phase: &str) -> bool {
     // Keep the stop decision unchanged, but distinguish an explicit removal
     // from a changed value or a registry error. Never log the registry value.
     let reason = match registry_get_string(RUN_KEY, &value_name(&record.config_dir)) {
-        Ok(Some(actual)) if actual == watchdog_command(&record.executable, &record.instance) => {
+        Ok(Some(actual))
+            if run_value_is_ours(
+                &actual,
+                &watchdog_command(&record.executable, &record.instance),
+            ) =>
+        {
             return true;
         }
         Ok(Some(_)) => "registration_changed",
@@ -914,6 +1001,79 @@ mod tests {
             normalize_path(r#""C:/Users/Alice/AppData/Local/spawn/bin/""#),
             normalize_path(r"c:\users\alice\appdata\local\spawn\bin")
         );
+    }
+
+    const VERBATIM: &str =
+        r"\\?\C:\Users\someone\AppData\Local\spawn\instances\0a1b2c3d\spawnd.exe";
+    const PLAIN: &str = r"C:\Users\someone\AppData\Local\spawn\instances\0a1b2c3d\spawnd.exe";
+
+    #[test]
+    fn the_run_value_names_its_executable_without_the_verbatim_prefix() {
+        let expected = format!("\"{PLAIN}\" __watchdog --instance 0a1b2c3d");
+        assert_eq!(watchdog_command(Path::new(VERBATIM), "0a1b2c3d"), expected);
+        assert_eq!(watchdog_command(Path::new(PLAIN), "0a1b2c3d"), expected);
+        assert_eq!(plain_executable(Path::new(VERBATIM)), PathBuf::from(PLAIN));
+        assert_eq!(
+            normalize_path(&format!("\"{VERBATIM}\"")),
+            normalize_path(PLAIN)
+        );
+    }
+
+    #[test]
+    fn a_verbatim_run_value_is_ours_and_is_rewritten_once() {
+        // What an install before this fix wrote, from a verbatim launch record.
+        let old = format!("\"{VERBATIM}\" __watchdog --instance 0a1b2c3d");
+        let expected = watchdog_command(Path::new(VERBATIM), "0a1b2c3d");
+        assert!(run_value_is_ours(&old, &expected));
+        assert!(run_value_needs_plain_path(&old, &expected));
+        // After the rewrite the value is current and is not rewritten again.
+        assert!(run_value_is_ours(&expected, &expected));
+        assert!(!run_value_needs_plain_path(&expected, &expected));
+    }
+
+    #[test]
+    fn a_hand_fixed_run_value_is_ours_and_never_put_back() {
+        let expected = watchdog_command(Path::new(VERBATIM), "0a1b2c3d");
+        for fixed in [
+            format!("\"{PLAIN}\" __watchdog --instance 0a1b2c3d"),
+            format!(
+                "\"{}\" __watchdog --instance 0a1b2c3d",
+                PLAIN.to_lowercase()
+            ),
+            format!(
+                "\"{}\" __watchdog --instance 0a1b2c3d",
+                PLAIN.replace('\\', "/")
+            ),
+        ] {
+            assert!(run_value_is_ours(&fixed, &expected), "{fixed}");
+            assert!(!run_value_needs_plain_path(&fixed, &expected), "{fixed}");
+        }
+    }
+
+    #[test]
+    fn another_registration_is_not_ours_and_not_rewritten() {
+        let expected = watchdog_command(Path::new(VERBATIM), "0a1b2c3d");
+        for other in [
+            r#""\\?\C:\elsewhere\spawnd.exe" __watchdog --instance 0a1b2c3d"#.to_owned(),
+            format!("\"{VERBATIM}\" __watchdog --instance 99999999"),
+            format!("\"{VERBATIM}\" __watchdog --instance 0a1b2c3d --extra"),
+            format!("{PLAIN} __watchdog --instance 0a1b2c3d"),
+            String::new(),
+        ] {
+            assert!(!run_value_is_ours(&other, &expected), "{other}");
+            assert!(!run_value_needs_plain_path(&other, &expected), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_path_too_long_to_be_plain_is_never_rewritten() {
+        let long = format!(r"\\?\C:\{}\spawnd.exe", "d".repeat(260));
+        let value = format!("\"{long}\" __watchdog --instance 0a1b2c3d");
+        let expected = watchdog_command(Path::new(&long), "0a1b2c3d");
+        // Kept verbatim; `install` refuses a command over 260 units anyway.
+        assert_eq!(expected, value);
+        assert!(run_value_is_ours(&value, &expected));
+        assert!(!run_value_needs_plain_path(&value, &expected));
     }
 
     #[test]

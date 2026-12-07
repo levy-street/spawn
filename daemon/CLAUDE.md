@@ -1161,6 +1161,25 @@ inside any outer job (Windows 8 and later; it sets no UI limits, which
 nesting forbids) and logs a failure there to `worker.log`, since its stderr is
 NUL.
 
+A path the shell or a person reads carries no verbatim `\\?\` prefix, which
+`std::fs::canonicalize` adds on Windows and Explorer refuses: the Run value
+(started through the shell at sign-in), the launch record, the task's
+`<Command>` and `<WorkingDirectory>`, and the worker path in a failed
+session's log line (`platform::plain_windows_path`; a path whose plain form
+would reach 260 UTF-16 units stays verbatim, and `install` refuses a Run
+command that long). Comparisons of two paths for identity ignore the prefix,
+case and separators: the watchdog accepts its Run value however its
+executable is spelled, and only its arguments must match exactly. A Run
+value written verbatim by an earlier release is rewritten plain, once, by the
+watchdog as it starts — holding the watchdog lock, so no older watchdog is
+left to read the new spelling as a changed registration and stop. A plain
+value, written by hand or by `install`, is never rewritten, and the daemon
+never rewrites its own Run value: a watchdog from an earlier release would
+stop it. An install that only updated itself therefore heals at its next
+watchdog start, not at sign-in (Explorer cannot start the verbatim entry):
+`spawnd reconnect` with nothing running, or `spawnd disconnect` then
+`spawnd reconnect`.
+
 Windows background logs identify process roles and PIDs. The Run watchdog logs
 each daemon launch, observed exit code, and stop reason, distinguishing removed
 or changed registration from a registry read error. Session restart progress

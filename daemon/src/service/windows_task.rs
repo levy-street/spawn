@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::platform::plain_windows_path;
+
 pub(super) fn task_name(config_dir: &Path) -> String {
     format!("SPAWN D spawnd{}", super::instance_tag(config_dir))
 }
@@ -72,7 +74,9 @@ fn task_arguments(config_dir: &Path, server: &str) -> String {
 }
 
 fn task_xml(config_dir: &Path, bin: &Path, server: &str, sid: &str) -> Result<String> {
-    let bin_display = bin.display().to_string();
+    // People read the action in Task Scheduler: name it without the verbatim
+    // prefix `canonicalize` adds, unless it is too long to be plain.
+    let bin_display = plain_windows_path(&bin.display().to_string()).into_owned();
     if !absolute_action_path(&bin_display) {
         bail!("Task Scheduler actions require an absolute spawnd path");
     }
@@ -192,6 +196,13 @@ pub(super) fn registered_binary(config_dir: &Path) -> Option<std::path::PathBuf>
     parse_task_command(&xml).map(std::path::PathBuf::from)
 }
 
+/// Whether the task's `<Command>` names `expected`. A task registered before
+/// actions were written plain names it verbatim, and still matches.
+fn task_command_names(xml: &str, expected: &str) -> bool {
+    parse_task_command(xml)
+        .is_some_and(|command| plain_windows_path(&command) == plain_windows_path(expected))
+}
+
 fn parse_task_command(xml: &str) -> Option<String> {
     let open = xml.find("<Command>")? + "<Command>".len();
     let rest = &xml[open..];
@@ -222,6 +233,9 @@ pub(super) fn install(config_dir: &Path, server: &str) -> Result<()> {
     let bin = super::launch_bin(config_dir)?;
     if !bin.is_absolute() {
         bail!("the spawnd launch path is not absolute");
+    }
+    if plain_windows_path(&bin.display().to_string()).starts_with(r"\\?\") {
+        tracing::warn!("the SPAWN D task names spawnd by a verbatim path, which has no plain spelling within Windows' 260-character limit");
     }
     let sid = super::control::current_user_sid()?;
     let xml = task_xml(config_dir, &bin, server, &sid)?;
@@ -389,15 +403,13 @@ pub(super) fn diagnostic(config_dir: &Path) -> Option<String> {
         "<Hidden>true</Hidden>".into(),
         "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>".into(),
         format!(
-            "<Command>{}</Command>",
-            super::xml_escape(&bin.display().to_string())
-        ),
-        format!(
             "<Arguments>{}</Arguments>",
             super::xml_escape(&task_arguments(config_dir, &server))
         ),
     ];
-    (!required.iter().all(|field| xml.contains(field))).then(|| {
+    let canonical = required.iter().all(|field| xml.contains(field))
+        && task_command_names(&xml, &bin.display().to_string());
+    (!canonical).then(|| {
         "the registered Task Scheduler XML differs from SPAWN D's canonical definition".into()
     })
 }
@@ -649,6 +661,33 @@ mod tests {
             Some(bin.to_str().unwrap())
         );
         assert_eq!(parse_task_command("<Task/>"), None);
+    }
+
+    #[test]
+    fn the_task_action_is_written_plain_and_an_older_verbatim_one_still_matches() {
+        let config = Path::new(r"C:\Users\a\AppData\Local\spawn\acct");
+        let plain = r"C:\Users\a\AppData\Local\spawn\instances\1234abcd\spawnd.exe";
+        let verbatim = format!(r"\\?\{plain}");
+        let xml = task_xml(
+            config,
+            Path::new(&verbatim),
+            "https://spawnd.dev",
+            "S-1-5-21-1",
+        )
+        .unwrap();
+        assert_eq!(parse_task_command(&xml).as_deref(), Some(plain));
+        assert!(xml.contains(
+            r"<WorkingDirectory>C:\Users\a\AppData\Local\spawn\instances\1234abcd</WorkingDirectory>"
+        ));
+        assert!(!xml.contains(r"\\?\"));
+        assert!(task_command_names(&xml, &verbatim));
+        assert!(task_command_names(&xml, plain));
+        let older = xml.replace(
+            &format!("<Command>{plain}</Command>"),
+            &format!("<Command>{verbatim}</Command>"),
+        );
+        assert!(task_command_names(&older, plain));
+        assert!(!task_command_names(&xml, r"C:\elsewhere\spawnd.exe"));
     }
 
     #[test]
