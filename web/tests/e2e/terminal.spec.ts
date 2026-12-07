@@ -1565,6 +1565,49 @@ test("OSC 8 hyperlinks render and open without a JavaScript warning", async ({ p
   expect(dialogs).toEqual([]);
 });
 
+test("Shift+right-click takes the mouse back from a program that has it", async ({ page }) => {
+  // On a Mac keyboard, the one this could change on.
+  await pinKeyboard(page, "apple");
+  // A program that turns mouse reporting on gets the right button, as it
+  // asked to, and the browser's own menu (Copy, Paste) still opens. With
+  // Shift held the click stays in the page and only the menu opens. xterm.js
+  // decides that in `shouldForceSelection` from its own `isMac`, which is
+  // wrong in this bundle (see `@/lib/keyboard-chords`), so Shift is the key
+  // on a Mac too; correcting that detection would make it ⌥ there, and this
+  // test is what would say so.
+  const { messages } = await openTerminalWithMockSocket(page, { history: "ready\r\n" });
+  await page.evaluate(() => {
+    const menus: boolean[] = [];
+    Object.assign(globalThis, { __terminalMenus: menus });
+    window.addEventListener("contextmenu", (event) => menus.push(event.defaultPrevented));
+  });
+  const menus = () =>
+    page.evaluate(
+      () => (globalThis as typeof globalThis & { __terminalMenus: boolean[] }).__terminalMenus,
+    );
+  await sendPty(page, "\x1b[?1000h\x1b[?1006h");
+  // xterm marks its element once the program's mouse mode is in force.
+  await expect(liveTerminal(page)).toHaveClass(/enable-mouse-events/u);
+  const box = await liveTerminal(page).boundingBox();
+  if (!box) throw new Error("no terminal");
+  const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+
+  await page.mouse.click(at.x, at.y, { button: "right" });
+  // SGR's right-button press, ESC [ < 2 ; column ; row M.
+  await expect.poll(() => binaryText(messages)).toMatch(/\[<2;\d+;\d+M/u);
+  await expect.poll(menus).toEqual([false]);
+
+  const before = binaryText(messages).length;
+  await page.keyboard.down("Shift");
+  await page.mouse.click(at.x, at.y, { button: "right" });
+  await page.keyboard.up("Shift");
+  await expect.poll(menus).toEqual([false, false]);
+  // Anything the press had sent would be on the wire ahead of this key.
+  await page.keyboard.type("z");
+  await expect.poll(() => binaryText(messages).slice(before)).toContain("z");
+  expect(binaryText(messages).slice(before)).toBe("z");
+});
+
 test("DECSCUSR switches the rendered cursor shape", async ({ page }) => {
   await openTerminalWithMockSocket(page, { history: "ready\r\n" });
   await page.getByLabel("Session terminal").click();
