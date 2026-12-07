@@ -336,6 +336,12 @@ pub enum Outbound {
         session_id: Uuid,
         exit_code: Option<i32>,
         signal: Option<String>,
+        /// Not sent on the live connection the moment the process ended: sent
+        /// after a later registration, possibly again (`exit_reports`). The
+        /// server applies a late report only to a row still `running`. Absent
+        /// otherwise, so the frame is the one every daemon sent before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        late: bool,
     },
     #[serde(rename = "session.started")]
     SessionStarted { session_id: Uuid, pid: u32 },
@@ -503,6 +509,12 @@ pub enum Inbound {
         /// owner, subtract-only here; a wrong value can only DENY, never grant.
         #[serde(default)]
         revoked_browser_keys: Option<Vec<String>>,
+        /// The server applies a `late` exit report to a row still `running`
+        /// only, so a repeat changes nothing there. An older server omits it
+        /// and applies a repeat in full: it is sent no report twice
+        /// (`exit_reports`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        late_exit_reports: bool,
     },
     #[serde(rename = "host.support_log_consent")]
     HostSupportLogConsent {

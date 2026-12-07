@@ -10135,10 +10135,13 @@ mod tests {
         drop(initial_exit_rx);
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        let adopted = crate::worker_backend::adopt(session_id)
-            .await
-            .expect("adopt worker")
-            .expect("live worker socket");
+        let Some(crate::worker_backend::Adopted::Running(adopted)) =
+            crate::worker_backend::adopt(session_id)
+                .await
+                .expect("adopt worker")
+        else {
+            panic!("live worker socket");
+        };
         let crate::pty::Launched {
             handle,
             exit_rx: adopted_exit_rx,

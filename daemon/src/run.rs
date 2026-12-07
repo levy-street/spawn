@@ -1239,6 +1239,16 @@ async fn serve_one_connection_with_loader(
     // connect/disconnect so reader threads survive WS reconnects.
     let (out_tx, out_rx) = mpsc::channel::<WsOutbound>(OUTBOUND_CHANNEL_DEPTH);
     rtc_sessions.install_ws_sender(out_tx.clone());
+    // Exits go out on this connection once its registration is acknowledged,
+    // whatever connection their sessions started on; its heartbeats count
+    // from here, since their answers confirm them (`exit_reports`).
+    registry.exit_reports().connected(
+        &out_tx,
+        (
+            live_credentials.host_id,
+            live_credentials.server_origin.clone(),
+        ),
+    );
 
     // mpsc for inbound frames so we have a single dispatch loop.
     let (in_tx, mut in_rx) = mpsc::channel::<WsInbound>(256);
@@ -1314,6 +1324,7 @@ async fn serve_one_connection_with_loader(
     // can't reach the channel (sender_task died) we know the WS is dead.
     let hb_tx = out_tx.clone();
     let flush_sessions = rtc_sessions.clone();
+    let exits = registry.clone();
     let mut heartbeat_task = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         let mut ping = tokio::time::interval(WS_PING_INTERVAL);
@@ -1338,6 +1349,9 @@ async fn serve_one_connection_with_loader(
                     // A status deferred for want of channel room is retried
                     // here; a terminal one is what frees the server's binding.
                     flush_sessions.flush_deferred_statuses();
+                    // So is an exit report; this heartbeat's answer then
+                    // confirms it.
+                    exits.exit_reports().retry();
                     let (cpu_bucket, mem_bucket) = crate::host_metrics::sampler().heartbeat_buckets();
                     let frame = match serde_json::to_string(&Outbound::HostHeartbeat {
                         cpu_bucket,
@@ -1346,6 +1360,7 @@ async fn serve_one_connection_with_loader(
                         Ok(s) => s,
                         Err(_) => continue,
                     };
+                    exits.exit_reports().heartbeat_sending(&hb_tx);
                     if hb_tx.send(WsOutbound::json(frame)).await.is_err() {
                         tracing::warn!("heartbeat send failed; ws likely dead");
                         break;
@@ -1413,6 +1428,9 @@ async fn serve_one_connection_with_loader(
     if let Some(support) = support {
         support.fence();
     }
+    // An exit from here on waits for the next registration, and one sent on
+    // this connection that no heartbeat answer confirmed goes again then.
+    registry.exit_reports().disconnected(&out_tx);
     // Tear down this session. A trust reload stops and joins inbound WebSocket
     // work before peer/sink cleanup so a hard loader failure cannot retain a
     // stale control transport. It then gives the write half one bounded close
@@ -2245,6 +2263,7 @@ async fn dispatch_loop(
                     access_token,
                     account_id,
                     browser_pins,
+                    late_exit_reports,
                 } => {
                     if let Some(support) = support {
                         support.update(&update);
@@ -2265,6 +2284,15 @@ async fn dispatch_loop(
                     // anything sent before this acknowledgement the server
                     // refuses.
                     install_session_sinks(registry, out_tx).await;
+                    // Exits this connection's predecessors could not deliver
+                    // or did not see confirmed, before any frame this loop
+                    // reads next: a restart arriving after this
+                    // acknowledgement finds them already sent. A server that
+                    // does not say it takes late reports gets only those
+                    // that never went out.
+                    registry
+                        .exit_reports()
+                        .registered(out_tx, late_exit_reports);
                     crate::update::registered(out_tx).await;
                     // Spawned, never awaited: this can sit for two minutes
                     // waiting on a person, and the dispatch loop is how every
@@ -2382,6 +2410,10 @@ async fn dispatch_loop(
                 }
                 Inbound::HostHeartbeat => {
                     tracing::trace!("host heartbeat ack");
+                    // The server handles a connection's frames in order, so
+                    // everything sent before that heartbeat has been dealt
+                    // with, exit reports included.
+                    registry.exit_reports().heartbeat_answered(out_tx);
                 }
                 Inbound::HostPing { request_id } => {
                     if let Ok(frame) = serde_json::to_string(&Outbound::HostPong { request_id }) {
@@ -4115,6 +4147,13 @@ async fn handle_session_create(
 ) {
     let gate = registry.worker_gate(create.session_id);
     let _change = gate.write().await;
+    // The row is this new run's now: an exit still kept for the id is an
+    // earlier run's, and must not reach it (under the transition, as in
+    // `handle_session_restart`).
+    {
+        let _transition = registry.lock_generation_transition(create.session_id).await;
+        registry.exit_reports().forget(create.session_id);
+    }
     launch_session(create, registry, rtc_sessions, out_tx).await;
 }
 
@@ -4192,11 +4231,15 @@ async fn launch_session(
                 "session failed to start",
             )
             .await;
-            // Update UI status: starting → exited.
+            // Update UI status: starting → exited. Sent straight on this
+            // connection, as an answer to this launch, never kept: kept, it
+            // could only go after a registration, late, and the server
+            // applies a late report to a running row alone.
             let exit = Outbound::SessionExit {
                 session_id,
                 exit_code: None,
                 signal: Some("spawn_failed".into()),
+                late: false,
             };
             if let Ok(s) = serde_json::to_string(&exit) {
                 let _ = out_tx.send(WsOutbound::json(s)).await;
@@ -9371,6 +9414,415 @@ mod tests {
             ])
         );
     }
+
+    /// A worker attached as a session runs, with the exit forwarder that
+    /// production spawns for it; the sender ends the session.
+    fn attach_test_session(
+        registry: &SessionRegistry,
+        rtc_sessions: &RtcSessions,
+        session_id: Uuid,
+    ) -> (
+        oneshot::Sender<pty::ExitReason>,
+        tokio::task::JoinHandle<()>,
+        mpsc::Receiver<pty::WorkerCmd>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(pty::WORKER_COMMAND_QUEUE_DEPTH);
+        let (outbox_tx, _outbox_rx) = mpsc::channel(pty::WORKER_OUTPUT_QUEUE_DEPTH);
+        registry.insert(pty::SessionHandle::new_worker(pty::WorkerHandleParts {
+            session_id,
+            cwd: "/".into(),
+            cmd_tx,
+            lifecycle: pty::SessionLifecycle::new(
+                PathBuf::from("/nonexistent/spawn-test-lifecycle.sock"),
+                Uuid::new_v4(),
+            ),
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            cols: 80,
+            rows: 24,
+            outbox_tx,
+            control: pty::ForwarderControl::new(),
+        }));
+        let generation = registry.binding_for(session_id).unwrap().generation();
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let forwarder = tokio::spawn(spawn_exit_forwarder(
+            session_id,
+            generation,
+            exit_rx,
+            registry.clone(),
+            rtc_sessions.clone(),
+        ));
+        (exit_tx, forwarder, cmd_rx)
+    }
+
+    /// The next frame the test server saw, while the daemon's connection
+    /// keeps running.
+    async fn next_server_frame<F: std::future::Future>(
+        connection: std::pin::Pin<&mut F>,
+        frames: &mut mpsc::UnboundedReceiver<(u8, serde_json::Value)>,
+    ) -> (u8, serde_json::Value) {
+        tokio::time::timeout(HANDSHAKE_LIVENESS, async {
+            tokio::select! {
+                frame = frames.recv() => frame.expect("test server alive"),
+                _ = connection => panic!("the daemon's connection ended early"),
+            }
+        })
+        .await
+        .expect("test server frame timeout")
+    }
+
+    /// Every exit used to go out on the control connection its session's
+    /// worker was attached on: after a server restart, a network drop or a
+    /// sleep that was a socket nobody read, and the session stayed `running`
+    /// on the server for ever. An exit now goes on the connection the daemon
+    /// has when it happens, and one that happens while it has none goes as
+    /// soon as the next registration is acknowledged, marked late.
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn a_session_exit_reaches_the_server_on_whatever_connection_the_daemon_has() {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local websocket");
+        let address = listener.local_addr().unwrap();
+        let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
+        let ws_url = config::ws_url(&server_url).unwrap();
+        let host_id = Uuid::from_u128(30);
+
+        let (frame_tx, mut frames) = mpsc::unbounded_channel::<(u8, serde_json::Value)>();
+        let (close_first, close_first_rx) = oneshot::channel::<()>();
+        let (close_second, close_second_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            for (connection, mut close) in [(1u8, close_first_rx), (2u8, close_second_rx)] {
+                let (tcp, _) = listener.accept().await.expect("accept daemon socket");
+                let mut socket = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    |_: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        response.headers_mut().insert(
+                            SEC_WEBSOCKET_PROTOCOL,
+                            HeaderValue::from_static("spawn.control.v3"),
+                        );
+                        Ok(response)
+                    },
+                )
+                .await
+                .expect("daemon websocket handshake");
+                let register = socket
+                    .next()
+                    .await
+                    .expect("daemon register frame")
+                    .expect("valid daemon register frame")
+                    .into_text()
+                    .expect("text daemon register frame");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&register).unwrap()["type"],
+                    "register"
+                );
+                for frame in [
+                    serde_json::json!({"type": "registered", "host_id": host_id, "late_exit_reports": true}),
+                    // Dispatch is serial: its pong means `registered` was handled.
+                    serde_json::json!({"type": "host.ping", "request_id": "after-registered"}),
+                ] {
+                    socket
+                        .send(Message::Text(frame.to_string()))
+                        .await
+                        .expect("send to daemon");
+                }
+                loop {
+                    tokio::select! {
+                        _ = &mut close => {
+                            let _ = socket.close(None).await;
+                            break;
+                        }
+                        message = socket.next() => {
+                            let Some(Ok(message)) = message else { break };
+                            if let Message::Text(text) = message {
+                                let value = serde_json::from_str(&text).unwrap();
+                                frame_tx.send((connection, value)).expect("test frames");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let record = credential_record(
+            1,
+            1,
+            "exit-delivery-test-token",
+            host_id,
+            server_url.as_str(),
+            9,
+            &[],
+        );
+        let active = LiveCredentialSnapshot::initial(record.clone(), &server_url).unwrap();
+        let stable_record = record.clone();
+        let mut loader =
+            CredentialLoader::start(Duration::from_secs(1), move || Ok(stable_record.clone()))
+                .expect("credential loader");
+        let registry = SessionRegistry::new();
+        assert!(registry.claim_discovery());
+        let rtc_sessions = RtcSessions::new();
+        assert!(rtc_sessions.bind_registered_host_id(host_id).await);
+        let mut daemon_revoked = RevocationSet::new();
+
+        let (ends_later, ends_while_away) = (Uuid::from_u128(31), Uuid::from_u128(32));
+        let mut first_frames = Vec::new();
+        let mut attached = Vec::new();
+        {
+            let connection = serve_one_connection_with_loader(
+                &active,
+                &ws_url,
+                &registry,
+                &rtc_sessions,
+                Duration::from_secs(5),
+                &mut loader,
+                &mut daemon_revoked,
+                None,
+            );
+            tokio::pin!(connection);
+            loop {
+                let (on, frame) = next_server_frame(connection.as_mut(), &mut frames).await;
+                assert_eq!(on, 1);
+                let registered = frame["type"] == "host.pong";
+                first_frames.push(frame);
+                if registered {
+                    break;
+                }
+            }
+            // Both sessions start while connection one is the daemon's.
+            for session in [ends_later, ends_while_away] {
+                attached.push(attach_test_session(&registry, &rtc_sessions, session));
+            }
+            close_first.send(()).expect("close the first connection");
+            let ended = tokio::time::timeout(HANDSHAKE_LIVENESS, &mut connection)
+                .await
+                .expect("first connection close timeout")
+                .expect("first connection result");
+            assert!(matches!(ended, ServeOutcome::SessionEnded(_)));
+        }
+        while let Ok((on, frame)) = frames.try_recv() {
+            assert_eq!(on, 1);
+            first_frames.push(frame);
+        }
+        assert!(
+            first_frames
+                .iter()
+                .all(|frame| frame["type"] != "session.exit"),
+            "nothing had ended on connection one: {first_frames:?}"
+        );
+
+        // One session ends while the daemon has no connection.
+        let (later_exit, later_forwarder, _later_commands) = attached.remove(0);
+        let (away_exit, away_forwarder, _away_commands) = attached.remove(0);
+        away_exit
+            .send(pty::ExitReason {
+                exit_code: Some(3),
+                signal: None,
+            })
+            .expect("end the session");
+        away_forwarder.await.expect("exit forwarder");
+        assert_eq!(
+            registry.exit_reports().kept_sessions(),
+            vec![ends_while_away]
+        );
+
+        let connection = serve_one_connection_with_loader(
+            &active,
+            &ws_url,
+            &registry,
+            &rtc_sessions,
+            Duration::from_secs(5),
+            &mut loader,
+            &mut daemon_revoked,
+            None,
+        );
+        tokio::pin!(connection);
+        let mut away_reports = Vec::new();
+        loop {
+            let (on, frame) = next_server_frame(connection.as_mut(), &mut frames).await;
+            assert_eq!(on, 2);
+            if frame["type"] == "session.exit" {
+                away_reports.push(frame.clone());
+            }
+            if frame["type"] == "host.pong" {
+                break;
+            }
+        }
+        assert_eq!(away_reports.len(), 1, "{away_reports:?}");
+        assert_eq!(away_reports[0]["session_id"], ends_while_away.to_string());
+        assert_eq!(away_reports[0]["exit_code"], 3);
+        assert_eq!(away_reports[0]["late"], true);
+
+        // The other ends now: it started on connection one, and is reported
+        // on connection two, as it always was on a connection that lasted.
+        later_exit
+            .send(pty::ExitReason {
+                exit_code: Some(0),
+                signal: None,
+            })
+            .expect("end the session");
+        later_forwarder.await.expect("exit forwarder");
+        let report = loop {
+            let (on, frame) = next_server_frame(connection.as_mut(), &mut frames).await;
+            assert_eq!(on, 2);
+            if frame["type"] == "session.exit" {
+                break frame;
+            }
+        };
+        assert_eq!(report["session_id"], ends_later.to_string());
+        assert_eq!(report["exit_code"], 0);
+        assert!(report.get("late").is_none(), "{report}");
+
+        // Neither is forgotten until a heartbeat answered after it says the
+        // server dealt with it.
+        let mut kept = registry.exit_reports().kept_sessions();
+        kept.sort();
+        assert_eq!(kept, vec![ends_later, ends_while_away]);
+
+        close_second.send(()).expect("close the second connection");
+        let ended = tokio::time::timeout(HANDSHAKE_LIVENESS, &mut connection)
+            .await
+            .expect("second connection close timeout")
+            .expect("second connection result");
+        assert!(matches!(ended, ServeOutcome::SessionEnded(_)));
+        tokio::time::timeout(HANDSHAKE_LIVENESS, server)
+            .await
+            .expect("local websocket server timeout")
+            .expect("local websocket server task");
+    }
+
+    /// A restart makes the row a new run's. An exit of the run before it that
+    /// no heartbeat answer has confirmed yet is forgotten, never sent again
+    /// after the next registration, where it would end the new run. The new
+    /// run's own launch failure answers the launch at once and is not kept.
+    #[tokio::test]
+    async fn a_restart_forgets_the_unconfirmed_exit_of_the_run_before_it() {
+        let registry = SessionRegistry::new();
+        let rtc_sessions = RtcSessions::new();
+        let session = Uuid::from_u128(41);
+        let owner = (Uuid::from_u128(40), "https://spawn.example".to_string());
+        let (first, mut first_rx) = mpsc::channel(8);
+        registry.exit_reports().connected(&first, owner.clone());
+        registry.exit_reports().registered(&first, true);
+
+        let (exit, forwarder, _commands) = attach_test_session(&registry, &rtc_sessions, session);
+        exit.send(pty::ExitReason {
+            exit_code: Some(0),
+            signal: None,
+        })
+        .expect("end the run");
+        forwarder.await.expect("exit forwarder");
+        let reported: serde_json::Value =
+            serde_json::from_str(first_rx.try_recv().unwrap().as_str()).unwrap();
+        assert_eq!(reported["type"], "session.exit");
+        assert_eq!(reported["exit_code"], 0);
+
+        // Restarted before any heartbeat answer; the new run cannot start
+        // here (its folder cannot be made under a file), which it reports.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        handle_session_restart(
+            SessionCreate {
+                session_id: session,
+                cwd: file.path().join("never").to_string_lossy().into_owned(),
+                skills: Vec::new(),
+                create_cwd: true,
+            },
+            &registry,
+            &rtc_sessions,
+            &first,
+        )
+        .await;
+        let failed = std::iter::from_fn(|| first_rx.try_recv().ok())
+            .map(|frame| serde_json::from_str::<serde_json::Value>(frame.as_str()).unwrap())
+            .find(|frame| frame["type"] == "session.exit")
+            .expect("the new run's report");
+        assert!(failed["signal"]
+            .as_str()
+            .is_some_and(|signal| signal.starts_with("spawn_failed")));
+        assert!(failed.get("late").is_none(), "{failed}");
+
+        // Nothing is kept: the connection ends unconfirmed, and the next one
+        // carries nothing for the session.
+        assert!(registry.exit_reports().kept_sessions().is_empty());
+        registry.exit_reports().disconnected(&first);
+        let (second, mut second_rx) = mpsc::channel(8);
+        registry.exit_reports().connected(&second, owner);
+        registry.exit_reports().registered(&second, true);
+        assert!(second_rx.try_recv().is_err());
+    }
+
+    /// A daemon reconnecting can be sent a launch before `registered`: the
+    /// host is routable before the frame goes out. A launch that then fails
+    /// answers at once on that connection, unmarked, so the server ends the
+    /// `starting` row with it; a late report would leave it `starting` for
+    /// ever.
+    #[tokio::test]
+    async fn a_launch_that_fails_before_registered_is_answered_unmarked() {
+        let host = Uuid::from_u128(50);
+        let record = credential_record(1, 1, "test-token", host, "https://example.invalid", 5, &[]);
+        let live = LiveCredentialSnapshot::initial(
+            record,
+            &url::Url::parse("https://example.invalid").unwrap(),
+        )
+        .unwrap();
+        let registry = SessionRegistry::new();
+        let rtc = RtcSessions::new();
+        let mut revoked = RevocationSet::new();
+        let (input, mut rx) = mpsc::channel(8);
+        let (output, mut responses) = mpsc::channel(8);
+        registry
+            .exit_reports()
+            .connected(&output, (host, live.server_origin.clone()));
+        let session = Uuid::from_u128(51);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let cwd = file.path().join("never").to_string_lossy().into_owned();
+        let dispatch = dispatch_loop(
+            &mut rx,
+            &registry,
+            &rtc,
+            &output,
+            &live,
+            &mut revoked,
+            Arc::new(StdMutex::new(None)),
+            HashSet::new(),
+            None,
+        );
+        let exercise = async {
+            for frame in [
+                serde_json::json!({"type": "session.create", "session_id": session, "cwd": cwd, "create_cwd": true}),
+                serde_json::json!({"type": "host.ping", "request_id": "after-create"}),
+            ] {
+                let frame = crate::proto::parse_inbound(&frame.to_string()).unwrap();
+                input.send(WsInbound::Json(Box::new(frame))).await.unwrap();
+            }
+            let mut exits = Vec::new();
+            loop {
+                let frame = tokio::time::timeout(HANDSHAKE_LIVENESS, responses.recv())
+                    .await
+                    .expect("daemon answer timeout")
+                    .expect("daemon answer");
+                let value: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+                if value["type"] == "host.pong" {
+                    break;
+                }
+                if value["type"] == "session.exit" {
+                    exits.push(value);
+                }
+            }
+            assert_eq!(exits.len(), 1, "{exits:?}");
+            assert_eq!(exits[0]["session_id"], session.to_string());
+            assert!(exits[0]["signal"]
+                .as_str()
+                .is_some_and(|signal| signal.starts_with("spawn_failed")));
+            assert!(exits[0].get("late").is_none(), "{}", exits[0]);
+            assert!(registry.exit_reports().kept_sessions().is_empty());
+            drop(input);
+        };
+        let (result, ()) = tokio::join!(dispatch, exercise);
+        result.unwrap();
+    }
 }
 
 async fn handle_session_restart(
@@ -9390,6 +9842,11 @@ async fn handle_session_restart(
     // prevents replacement from linearizing between validation and the
     // worker-owned signal syscall.
     let transition = registry.lock_generation_transition(session_id).await;
+    // The row is this new run's now. An earlier run's exit reported before
+    // this point (under the transition, `spawn_exit_forwarder`) is kept no
+    // longer and must not reach it; the run this restart ends is removed
+    // below under the same transition, so its exit is never reported.
+    registry.exit_reports().forget(session_id);
     let current = registry.lifecycle_snapshot(session_id);
     let mut announcements = None;
     if let Some(snapshot) = &current {
@@ -9614,11 +10071,16 @@ async fn send_error_code(
     }
 }
 
+/// A launch that failed answers that launch on the connection it came on, at
+/// once and unmarked, whether or not the registration has been acknowledged:
+/// it is not a session's exit to keep (`exit_reports`), and a late report
+/// would leave the row `starting` for ever.
 async fn send_spawn_failed_exit(session_id: Uuid, out_tx: &mpsc::Sender<WsOutbound>, reason: &str) {
     let exit = Outbound::SessionExit {
         session_id,
         exit_code: None,
         signal: Some(format!("spawn_failed: {reason}")),
+        late: false,
     };
     if let Ok(s) = serde_json::to_string(&exit) {
         let _ = out_tx.send(WsOutbound::json(s)).await;
@@ -9631,7 +10093,6 @@ pub(crate) async fn spawn_exit_forwarder(
     exit_rx: tokio::sync::oneshot::Receiver<pty::ExitReason>,
     registry: SessionRegistry,
     rtc_sessions: RtcSessions,
-    out_tx: mpsc::Sender<WsOutbound>,
 ) {
     let reason = exit_rx.await.unwrap_or(pty::ExitReason {
         exit_code: None,
@@ -9642,6 +10103,15 @@ pub(crate) async fn spawn_exit_forwarder(
     let announcements = rtc_sessions
         .close_for_session(session_id, generation, "session ended")
         .await;
+    if removed.is_some() {
+        // On whatever control connection the daemon has now, or the next
+        // one, never the one this worker was attached on (`exit_reports`).
+        // Under the transition: a new run forgets kept exits under it, so
+        // this report is either forgotten by it or never made.
+        registry
+            .exit_reports()
+            .report(session_id, reason.exit_code, reason.signal);
+    }
     drop(transition);
     if removed.is_none() {
         tracing::debug!(%session_id, generation, "ignoring stale session exit");
@@ -9649,14 +10119,6 @@ pub(crate) async fn spawn_exit_forwarder(
         return;
     }
     crate::state::active_heartbeat(registry.ids().len());
-    let exit = Outbound::SessionExit {
-        session_id,
-        exit_code: reason.exit_code,
-        signal: reason.signal,
-    };
-    if let Ok(s) = serde_json::to_string(&exit) {
-        let _ = out_tx.send(WsOutbound::json(s)).await;
-    }
     // Only now: a device told `unavailable` before the exit would re-offer
     // into a session that is gone and be refused.
     announcements.send();
@@ -9674,8 +10136,21 @@ async fn adopt_worker_session(
     if registry.contains(session_id) {
         return Ok(true);
     }
-    let Some(launched) = worker_backend::adopt(session_id).await? else {
-        return Ok(false);
+    let launched = match worker_backend::adopt(session_id).await? {
+        None => return Ok(false),
+        Some(worker_backend::Adopted::Exited(Some(reason))) => {
+            // It ended while no spawnd was attached, and its worker stayed to
+            // say how: the server hears it as from any other exit, after the
+            // next registration at the latest.
+            tracing::info!(%session_id, "collected the exit of a session that ended while spawnd was away");
+            registry
+                .exit_reports()
+                .report(session_id, reason.exit_code, reason.signal);
+            return Ok(false);
+        }
+        // It ended, but how could not be read: nothing is reported.
+        Some(worker_backend::Adopted::Exited(None)) => return Ok(false),
+        Some(worker_backend::Adopted::Running(launched)) => launched,
     };
     register_attached(
         session_id,
@@ -9737,7 +10212,6 @@ async fn register_attached(
         exit_rx,
         registry.clone(),
         rtc_sessions.clone(),
-        out_tx.clone(),
     ));
 }
 

@@ -913,3 +913,117 @@ async def test_awaiting_input_stays_silent_at_a_shell_prompt(client, monkeypatch
         )
 
     assert [e for e in alerts.events if e["event"] == "agent.awaiting_input"] == []
+
+
+# ---------- late exit reports ----------
+
+
+def _record_session_seconds(monkeypatch) -> list[tuple[str, int]]:
+    from spawn_server import legion
+
+    counted: list[tuple[str, int]] = []
+
+    async def record(owner_user_id: str, seconds: int) -> None:
+        counted.append((owner_user_id, seconds))
+
+    monkeypatch.setattr(legion, "record_session_seconds", record)
+    return counted
+
+
+async def _row(session_id: str) -> Session | None:
+    async with get_sessionmaker()() as session:
+        return await session.get(Session, session_id)
+
+
+async def test_registered_says_the_server_takes_late_exit_reports(client):
+    """The daemon sends a report again only to a server that says it applies
+    a late one to a running row alone; an older server, saying nothing, gets
+    no report twice."""
+    user_id, _ = await _signup(client, "late-exit-registered@example.com")
+    host_id = await _create_host(user_id)
+    ws = await _run_daemon(auth.issue_daemon_token(host_id, user_id), [])
+    (registered,) = _sent_frames(ws, "registered")
+    assert registered["late_exit_reports"] is True
+
+
+async def test_a_late_exit_ends_a_running_row_once_and_its_repeat_changes_nothing(
+    client, monkeypatch
+):
+    """A daemon sends an exit again, marked late, when the connection it went
+    out on ended before a heartbeat answer confirmed the server had it
+    (daemon `exit_reports.rs`). The first ends a running row as any exit
+    does; the repeat writes nothing, alerts and pushes nothing, and counts
+    nothing a second time."""
+    pushed = _record_pushes(monkeypatch)
+    counted = _record_session_seconds(monkeypatch)
+    user_id, _ = await _signup(client, "late-exit-repeat@example.com")
+    host_id = await _create_host(user_id)
+    pty_id = await _create_session_row(user_id, host_id)
+    token = auth.issue_daemon_token(host_id, user_id)
+    late = {"type": "session.exit", "session_id": pty_id, "exit_code": 0, "late": True}
+
+    async with _AlertCollector(user_id) as alerts:
+        await _run_daemon(token, [late])
+    assert [event["event"] for event in alerts.events] == ["session.died"]
+    assert [payload["event"] for payload in pushed] == ["session.died"]
+    assert len(counted) == 1
+    first = await _row(pty_id)
+    assert first is not None
+    assert (first.status, first.exit_code) == ("exited", 0)
+    assert first.exited_at is not None
+
+    async with _AlertCollector(user_id) as alerts:
+        ws = await _run_daemon(token, [{**late, "exit_code": 9}, late])
+    assert alerts.events == []
+    assert len(pushed) == 1
+    assert len(counted) == 1
+    assert ws.closed is None
+    again = await _row(pty_id)
+    assert again is not None
+    assert (again.status, again.exit_code, again.exited_at) == ("exited", 0, first.exited_at)
+
+
+async def test_a_late_exit_never_touches_a_row_that_is_not_running(client, monkeypatch):
+    """`starting` is a new run on its way (a restart or a move the daemon has
+    not answered yet): an earlier run's late report must not end it. A row
+    already ended, or stopped by its owner, and a deleted row are left as
+    they are; an exit sent the moment it happened still behaves as always."""
+    pushed = _record_pushes(monkeypatch)
+    counted = _record_session_seconds(monkeypatch)
+    user_id, _ = await _signup(client, "late-exit-not-running@example.com")
+    host_id = await _create_host(user_id)
+    rows = {
+        status: await _create_session_row(user_id, host_id, status=status)
+        for status in ("starting", "exited", "killed")
+    }
+    deleted = await _create_session_row(user_id, host_id)
+    async with get_sessionmaker()() as session:
+        await session.delete(await session.get(Session, deleted))
+        await session.commit()
+    token = auth.issue_daemon_token(host_id, user_id)
+
+    async with _AlertCollector(user_id) as alerts:
+        ws = await _run_daemon(
+            token,
+            [
+                {"type": "session.exit", "session_id": session_id, "signal": "KILL", "late": True}
+                for session_id in [*rows.values(), deleted]
+            ],
+        )
+    assert alerts.events == []
+    assert pushed == []
+    assert counted == []
+    assert ws.closed is None
+    for status, session_id in rows.items():
+        row = await _row(session_id)
+        assert row is not None
+        assert (row.status, row.exit_code, row.exited_at) == (status, None, None)
+    assert await _row(deleted) is None
+
+    # Not late: the starting row's own launch failing still ends it.
+    await _run_daemon(
+        token,
+        [{"type": "session.exit", "session_id": rows["starting"], "signal": "spawn_failed"}],
+    )
+    row = await _row(rows["starting"])
+    assert row is not None and row.status == "killed"

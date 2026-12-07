@@ -32,6 +32,8 @@ pub struct SessionRegistry {
     /// entry itself remains behind the small synchronous lock above; this
     /// async lock is held only across replacement lifecycle awaits.
     generation_transitions: Arc<Mutex<HashMap<Uuid, Weak<AsyncMutex<()>>>>>,
+    /// Exits on their way to the server, across control connections.
+    exit_reports: Arc<crate::exit_reports::ExitReports>,
 }
 
 struct RegistryEntry {
@@ -97,6 +99,12 @@ impl SessionBinding {
 impl SessionRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Where a session's exit goes to reach the server, whatever control
+    /// connection the session started on.
+    pub fn exit_reports(&self) -> &crate::exit_reports::ExitReports {
+        &self.exit_reports
     }
 
     /// Returns true the first time it's called per process. Subsequent calls

@@ -414,9 +414,23 @@ async fn subscribe_history(
     Ok(())
 }
 
+/// What `adopt` found for a session.
+#[allow(clippy::large_enum_variant)]
+pub enum Adopted {
+    /// A worker running the session: attach it.
+    Running(pty::Launched),
+    /// The session's process ended while no spawnd was attached. Its worker
+    /// stays a minute to hand over how (`EXIT_LINGER` in `sessiond/worker.rs`),
+    /// has now, and goes. None when that exit could not be read: the session
+    /// ended, how is not known, and nothing is made up.
+    Exited(Option<ExitReason>),
+}
+
 /// Adopt an already-running worker (spawnd restart / lazy attach). Returns
-/// `Ok(None)` when no live worker socket exists for this session.
-pub async fn adopt(session_id: Uuid) -> Result<Option<pty::Launched>> {
+/// `Ok(None)` when no live worker socket exists for this session, or when a
+/// worker that is gone left nothing to say how its session ended: then
+/// nothing can know, and nothing is made up.
+pub async fn adopt(session_id: Uuid) -> Result<Option<Adopted>> {
     let dir = worker_dir()?;
     let worker_endpoint = session_endpoint(&dir, session_id)?;
     if !endpoint::endpoint_exists(&worker_endpoint) {
@@ -430,6 +444,13 @@ pub async fn adopt(session_id: Uuid) -> Result<Option<pty::Launched>> {
         }
     };
     let hello = read_hello(&mut stream, session_id).await?;
+    if hello.state == "exited" {
+        // An exited worker sends its exit straight after its hello, then
+        // removes its files and ends. Attached as a running one, it raced
+        // that ending: the history subscription written to it could fail,
+        // and the exit went with it.
+        return Ok(Some(Adopted::Exited(read_exit(&mut stream).await)));
+    }
     if hello.state == "awaiting_start" {
         // Orphan that never got its Start; tell it to go away.
         let _ = wire::write_json_frame(
@@ -442,7 +463,7 @@ pub async fn adopt(session_id: Uuid) -> Result<Option<pty::Launched>> {
     }
     tracing::info!(%session_id, state = %hello.state, pid = ?hello.pid, "adopting session worker");
     subscribe_history(&mut stream, &hello).await?;
-    Ok(Some(assemble(
+    Ok(Some(Adopted::Running(assemble(
         session_id,
         hello.pid.unwrap_or(0),
         WorkerConnection {
@@ -455,7 +476,31 @@ pub async fn adopt(session_id: Uuid) -> Result<Option<pty::Launched>> {
             lifecycle_instance: hello.instance_id,
             stream,
         },
-    )))
+    ))))
+}
+
+/// The exit an exited worker hands over after its hello. None when it does
+/// not arrive in time or does not read as one: the session ended, but how is
+/// not known, so nothing is reported.
+async fn read_exit(stream: &mut endpoint::SupervisorSideStream) -> Option<ExitReason> {
+    let frame = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        wire::read_frame_limited(stream, |frame_type| {
+            (frame_type == wire::T_EXIT).then_some(MAX_EXIT_FRAME_BYTES)
+        }),
+    )
+    .await
+    .ok()?
+    .ok()??;
+    let (wire::T_EXIT, payload) = frame else {
+        return None;
+    };
+    let payload = Zeroizing::new(payload);
+    let info: wire::ExitInfo = wire::decode_json(&payload).ok()?;
+    Some(ExitReason {
+        exit_code: info.exit_code,
+        signal: info.signal,
+    })
 }
 
 /// Whether the worker socket still exists. This deliberately does not connect:
@@ -1337,10 +1382,9 @@ mod tests {
         // The session is still the first worker's, and reachable.
         drop(launched);
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let adopted = adopt(session_id)
-            .await
-            .expect("adopt")
-            .expect("the live worker was lost");
+        let Some(Adopted::Running(adopted)) = adopt(session_id).await.expect("adopt") else {
+            panic!("the live worker was lost");
+        };
         let (ws_tx, mut ws_rx) = mpsc::channel(1024);
         adopted.handle.control.set_sink(ws_tx).await;
         tokio::spawn(async move { while ws_rx.recv().await.is_some() {} });
@@ -1364,6 +1408,54 @@ mod tests {
                 tokio::time::Instant::now() < deadline,
                 "worker never exited"
             );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A session whose process ends while no spawnd is attached is not lost
+    /// for want of a listener: its worker stays to hand over how it ended,
+    /// and the spawnd that comes back collects that exit, not a session to
+    /// attach. Then the worker is gone.
+    #[tokio::test]
+    async fn a_worker_whose_session_ended_while_spawnd_was_away_hands_over_its_exit() {
+        let _env_lock = WORKER_TEST_ENV_LOCK.lock().await;
+        let _env = WorkerEnv::install(true);
+        let session_id = Uuid::new_v4();
+        let argv: Vec<String> = ["/bin/sh", "-c", "sleep 1; exit 7"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut env_vars = std::collections::BTreeMap::new();
+        env_vars.insert(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        );
+        let launched = launch(pty::LaunchSpec {
+            session_id,
+            cwd: "/",
+            cols: 80,
+            rows: 24,
+            argv: &argv,
+            env: &env_vars,
+        })
+        .await
+        .expect("worker launch");
+        // spawnd goes away while the session still runs, and is back after
+        // the session ended (well inside the worker's minute).
+        drop(launched);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let reason = match adopt(session_id).await.expect("adopt") {
+            Some(Adopted::Exited(Some(reason))) => reason,
+            Some(Adopted::Exited(None)) => panic!("the worker's exit could not be read"),
+            Some(Adopted::Running(_)) => panic!("an ended session was attached as running"),
+            None => panic!("the worker left without handing over its exit"),
+        };
+        assert_eq!(reason.exit_code, Some(7));
+        assert_eq!(reason.signal, None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while socket_exists(session_id) {
+            assert!(tokio::time::Instant::now() < deadline, "worker never left");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -1612,10 +1704,9 @@ mod tests {
         // Simulate a spawnd restart: drop the handle, adopt the live worker.
         drop(launched);
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let adopted = adopt(session_id)
-            .await
-            .expect("adopt ok")
-            .expect("worker should still be alive");
+        let Some(Adopted::Running(adopted)) = adopt(session_id).await.expect("adopt ok") else {
+            panic!("worker should still be alive");
+        };
         assert!(adopted.pid > 0);
 
         let (ws_tx, mut ws_rx) = mpsc::channel(1024);

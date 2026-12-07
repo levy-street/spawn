@@ -18,6 +18,7 @@ mod config;
 mod cpu_scopes;
 mod creds;
 mod doctor;
+mod exit_reports;
 mod host_control;
 mod host_conv;
 mod host_desktop;

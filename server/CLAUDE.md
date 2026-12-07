@@ -97,6 +97,20 @@ authorization and durable-state requirements for their replacement.
   `expired`, `signalling_lost`, `rebound`, a stale restart or resume, a
   session id already in use, signalling that could not reach the daemon, a
   daemon connection gone — carry none.
+- A daemon's `session.exit` marked `late` (`ws/daemon.py`) is one the daemon
+  kept rather than sent on its live connection the moment the process
+  ended, or is sending again because that connection ended before a
+  heartbeat answer confirmed it (`daemon/src/exit_reports.rs`). It counts
+  only against a row still `running`; against any other row, a missing one,
+  or one on another host it changes nothing — no write, alert, count, event
+  or routing change — so a repeat, or an earlier run's report reaching a
+  restarted row, is harmless. An exit without it behaves as it always did.
+  `registered` says `late_exit_reports: true`; a daemon sends no exit twice
+  to a server that does not say so, since that server would apply a repeat
+  in full.
+  That heartbeat answer is the daemon's only confirmation: it holds because
+  the loop handles a daemon's frames in order and answers `host.heartbeat`
+  after the frames before it.
 - A `/ws/host` socket that ends within 30 seconds of being accepted logs one
   WARNING, at most once every ten minutes per account and host (#176): how
   long it lived, the close code the client sent, whether `rtc.config` went

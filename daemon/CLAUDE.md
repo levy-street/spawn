@@ -59,7 +59,9 @@ src/
                  started with, in its folder; nothing kept, no timer),
                  codex_home.rs (a skilled window's own CODEX_HOME,
                  reconciled against the user's — see "A skilled window's
-                 home"), upload.rs, sessions.rs,
+                 home"), exit_reports.rs (session exits on their way to
+                 the server, across control connections — see "Session
+                 exits"), upload.rs, sessions.rs,
                  service.rs + service/ (launchd/systemd dispatch, Windows Task
                  Scheduler/Run watchdog and control pipe), …
   tui.rs         shared TTY/NO_COLOR presentation: the live step frame
@@ -152,6 +154,48 @@ Nothing but `register` goes out on a control websocket before the server's
 `invalid_frame` and a warning. The sessions' forwarder sinks — and the
 foreground re-announcement each makes on install — are installed from the
 `Registered` arm of `dispatch_loop`, never from connect.
+
+### Session exits
+
+A session's `session.exit` goes through `exit_reports.rs` (the registry's
+`exit_reports()`), never through a sender captured when its worker was
+attached. Each used to go out on the control connection that launched or
+adopted the worker; once that connection ended — a server restart, a
+network drop, a sleep — it went to a socket nobody read, and the server
+listed the session as running for ever. A report goes out on the live
+connection once that connection's registration is acknowledged, and is kept
+until the server has dealt with it. The server answers no `session.exit`,
+but it handles a connection's frames one at a time, in order, and answers a
+`host.heartbeat` after handling it: an answer to a heartbeat counted (before
+it is queued) after the report was queued confirms the report. A report
+that could not go out on a registered connection the moment the process
+ended, or whose connection ended before such an answer, goes after the next
+acknowledged registration, from the `Registered` arm before the loop reads
+another frame, marked `late`; the server applies a late report only to a
+row still `running`, so a repeat or an earlier run's report changes
+nothing. A report the channel had no room for is retried on the heartbeat
+(at most 30 seconds on), late. The server says it takes late reports with
+`late_exit_reports: true` in `registered`; to one that does not (an older
+or rolled-back server, which would apply a repeat in full) a report that
+already went out once is dropped, not sent again, and one that never went
+out goes once, unmarked. A launch failure (`send_spawn_failed_exit`, the
+`spawn_failed` exit of `launch_session`) is not an exit to keep: it answers
+that launch on the connection it came on, at once and unmarked, even
+before `registered`, since a late one would leave the row `starting`. A
+connection for another host or server (the credentials changed) forgets
+everything kept.
+A new run (`session.create`, `session.restart`) forgets what is kept for its
+id under the generation transition, and the exit forwarder reports under the
+same transition: an earlier run's exit is either forgotten by the new run or
+found stale and never reported. At most 256 reports are kept, the oldest
+dropped first, none for more than 24 hours on the monotonic clock (on Linux
+and macOS only while the machine is awake), in memory only: a daemon that
+restarts while it holds one loses it. A worker whose session ended while no
+spawnd was attached stays a minute to hand over how; adoption takes that as
+the session's exit (`worker_backend::Adopted::Exited`), not a session to
+attach. A worker gone without handing it over (its minute over, a crash, a
+reboot) left nothing that says how the session ended, and nothing is
+reported: the server keeps listing it as running.
 
 ## Platform boundaries and Windows paths
 

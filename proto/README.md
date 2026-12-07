@@ -529,7 +529,8 @@ not to need one.
 {"type": "session.exit",
  "session_id": "uuid",
  "exit_code": 0,
- "signal": null}
+ "signal": null,
+ "late": true}
 
 {"type": "session.started",
  "session_id": "uuid",
@@ -557,6 +558,24 @@ missing row may be a window created since the backup a database was restored
 from. That is all a restore is protected against: a restored row that says
 `killed`, or names another host, is acted on as written, even if the window
 was restarted or moved back after the backup.
+
+`session.exit` goes out on whatever control connection the daemon has when
+the session's process ends, once that connection's registration is
+acknowledged, and the daemon keeps it until the server has answered a
+`host.heartbeat` queued after it: the server handles a connection's frames in
+order and answers a heartbeat after the frames before it, so that answer says
+the exit was handled. One that could not go out at once (no connection, a
+registration not yet acknowledged, a full outgoing queue: then it waits for
+the next heartbeat, at most 30 seconds), or whose connection ended before that
+answer, goes after the next acknowledged registration with `late: true`; the
+field is absent otherwise. A server applies a late exit only to a row still
+`running`, so a repeat, or an earlier run's exit reaching a restarted row,
+changes nothing. It says so with `late_exit_reports: true` in `registered`; to
+a server that does not, the daemon sends no exit twice, and one that never
+went out goes once without `late`. A launch that fails (`signal`
+`spawn_failed…`) is sent at once on the connection the launch came on, never
+late and never kept. At most 256 exits are kept, the oldest dropped first,
+none for more than 24 hours, in the daemon's memory only.
 
 Both activity frames are daemon-throttled metadata signals. They contain no
 terminal bytes: `session.activity` records meaningful PTY output timing, while
@@ -660,6 +679,7 @@ error detail is not placed on the signaling websocket.
 ```json
 {"type": "registered",
  "host_id": "uuid",
+ "late_exit_reports": true,
  "account_id": "uuid",
  "browser_device_ids": ["uuid", ...],
  "browser_pins": [{
@@ -720,7 +740,9 @@ error detail is not placed on the signaling websocket.
 ```
 
 `registered` carries the authoritative live browser-device set and the full
-pin records for initial reconciliation. `host.browser_pins` pushes the same
+pin records for initial reconciliation. `late_exit_reports: true` says this
+server applies a `late` `session.exit` to a running row only (above); an
+older server omits it. `host.browser_pins` pushes the same
 state after a pin change; additions are still accepted only when their
 endorsement verifies against a key the daemon already pins, while absence from
 `browser_device_ids` drives revocation. The fields are optional on decode; a
