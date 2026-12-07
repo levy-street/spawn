@@ -19,6 +19,11 @@ spec = importlib.util.spec_from_file_location(
 )
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+fixture_spec = importlib.util.spec_from_file_location(
+    "native_fixture", Path(__file__).resolve().parents[1] / "native-acceptance-fixture.py"
+)
+fixture_module = importlib.util.module_from_spec(fixture_spec)
+fixture_spec.loader.exec_module(fixture_module)
 
 RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-18-5"
 DEVICE = "simulator-fixture-uuid"
@@ -665,11 +670,21 @@ class NativeRunnerSetup(unittest.TestCase):
         self.runner.control.side_effect = lambda path, body=None: {
             **self.ready_status, "phase": "starting", "ready": False,
         }
-        with patch.object(module.time, "monotonic", side_effect=[0, 0, 90]), patch.object(module.time, "sleep"):
+        with patch.object(
+            module.time, "monotonic", side_effect=[0, 0, module.FIXTURE_START_TIMEOUT_SECONDS]
+        ), patch.object(module.time, "sleep"):
             with self.assertRaisesRegex(TimeoutError, "startup budget"):
                 self.runner.start_fixture()
         self.assertEqual([call.args[0] for call in self.runner.control.call_args_list], ["start", "status"])
         self.runner.launch.assert_not_called()
+
+    def test_fixture_wait_outlasts_the_fixtures_own_startup_deadlines(self):
+        # A healthy slow start once registered at 103 seconds against a
+        # 90-second wait. The fixture reports its own deadlines as `failed`,
+        # so the runner's wait is only a backstop behind them.
+        wait = module.FIXTURE_START_TIMEOUT_SECONDS
+        self.assertGreaterEqual(wait, fixture_module.DAEMON_REGISTRATION_SECONDS + 30)
+        self.assertGreaterEqual(wait, fixture_module.PROVISION_TIMEOUT_SECONDS + 30)
 
     def test_bootstrap_from_replacement_fixture_is_rejected(self):
         self.runner.control.side_effect = lambda path, body=None: (

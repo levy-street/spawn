@@ -18,7 +18,13 @@ import uuid
 
 APP_ID = "dev.spawnd.acceptance"
 SIMULATOR_INSTALL_TIMEOUT_SECONDS = 600
-FIXTURE_START_TIMEOUT_SECONDS = 90
+# A backstop behind the fixture's own deadlines, never shorter than them: the
+# fixture gives its daemon DAEMON_REGISTRATION_SECONDS (180) to register inside
+# PROVISION_TIMEOUT_SECONDS (240) for all of provisioning, both in
+# scripts/native-acceptance-fixture.py, and reports `failed` with its reason
+# when either runs out. The margin lets a status poll (15-second request
+# timeout) see that report. test-native-runner.py keeps the two apart.
+FIXTURE_START_TIMEOUT_SECONDS = 300
 # After a refused request, how long a recorded pass waits for the fixture
 # to record its cleanup, and how often the evidence is read meanwhile.
 CLEANUP_RECORD_TIMEOUT_SECONDS = 30
