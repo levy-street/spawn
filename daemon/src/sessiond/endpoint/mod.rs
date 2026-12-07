@@ -191,6 +191,56 @@ pub fn root_tag_for(root: Option<&OsStr>) -> String {
     }
 }
 
+/// Where a Windows worker launched with job breakaway ended up, judged by the
+/// restart-survival contract: a worker must not stay in the supervisor job,
+/// the job `spawnd` itself runs in directly (Task Scheduler's, which it ends
+/// to stop the daemon). Windows takes a breakaway child out of that job and
+/// out of each job above it that allows breakaway, and stops at the first
+/// that does not; a host that runs Explorer inside such a job keeps every
+/// worker there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum WorkerJobVerdict {
+    /// In no job: the only acceptance on a host whose processes run in none.
+    Outside,
+    /// Out of the supervisor job, still in an outer job it is nested in.
+    /// Ending the supervisor job does not end the outer job's members.
+    InOuterJob,
+    /// Refused, and why; the caller terminates the worker.
+    Refused(&'static str),
+}
+
+/// Decide a breakaway launch from three observations: whether the worker is
+/// in any job, whether `spawnd` is, and — asked only when both are — whether
+/// `spawnd`'s own job lists the worker. With `spawnd` in no job the answer is
+/// the one this check always gave: a worker in any job is refused.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn worker_job_verdict(
+    worker_in_any_job: bool,
+    supervisor_in_job: bool,
+    worker_in_supervisor_job: bool,
+) -> WorkerJobVerdict {
+    if !worker_in_any_job {
+        WorkerJobVerdict::Outside
+    } else if !supervisor_in_job {
+        WorkerJobVerdict::Refused("worker launch joined a job the supervisor is not in")
+    } else if worker_in_supervisor_job {
+        WorkerJobVerdict::Refused("worker launch remained inside the supervisor job")
+    } else {
+        WorkerJobVerdict::InOuterJob
+    }
+}
+
+/// What a person reads beside "worker breakaway launch was denied" when
+/// Windows answers a breakaway launch with access denied. Only a job can
+/// refuse breakaway, so the job is named only when `spawnd` is in one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn breakaway_denial_explanation(supervisor_in_job: Option<bool>) -> Option<&'static str> {
+    (supervisor_in_job == Some(true)).then_some(
+        "the job SPAWN D runs in does not allow breakaway, which a session worker needs to outlive a daemon restart",
+    )
+}
+
 fn validate_root_tag(tag: &str) -> Result<()> {
     let valid = tag.is_empty()
         || (tag.len() == 9
@@ -220,6 +270,42 @@ mod tests {
         let dir = Path::new("/tmp");
         assert!(endpoint_for(dir, "-ABCDEF12", Uuid::nil()).is_err());
         assert!(endpoint_for(dir, "-../bad!", Uuid::nil()).is_err());
+    }
+
+    #[test]
+    fn a_worker_is_refused_only_while_it_is_in_the_supervisor_job() {
+        use WorkerJobVerdict::{InOuterJob, Outside, Refused};
+        // Explorer and everything it starts run inside a job that forbids
+        // breakaway: the worker left spawnd's own job and stays in that one.
+        assert_eq!(worker_job_verdict(true, true, false), InOuterJob);
+        // Still in spawnd's own job: ending that job would end the session.
+        assert_eq!(
+            worker_job_verdict(true, true, true),
+            Refused("worker launch remained inside the supervisor job")
+        );
+        // A clean breakaway, from inside a job or from none.
+        assert_eq!(worker_job_verdict(false, true, false), Outside);
+        assert_eq!(worker_job_verdict(false, false, false), Outside);
+    }
+
+    #[test]
+    fn with_no_job_on_the_host_the_answer_is_the_old_any_job_rule() {
+        for worker_in_any_job in [false, true] {
+            for worker_in_supervisor_job in [false, true] {
+                let verdict =
+                    worker_job_verdict(worker_in_any_job, false, worker_in_supervisor_job);
+                let accepted = !matches!(verdict, WorkerJobVerdict::Refused(_));
+                assert_eq!(accepted, !worker_in_any_job, "{verdict:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_denied_breakaway_names_the_job_only_when_spawnd_is_in_one() {
+        assert!(breakaway_denial_explanation(Some(true))
+            .is_some_and(|text| text.contains("does not allow breakaway")));
+        assert_eq!(breakaway_denial_explanation(Some(false)), None);
+        assert_eq!(breakaway_denial_explanation(None), None);
     }
 
     #[test]

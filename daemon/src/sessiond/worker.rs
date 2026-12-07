@@ -497,7 +497,14 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         priority_input: Arc::new(Mutex::new(None)),
         // The inherited reservation is validated before this process joins
         // its own kill-on-close job, and both precede endpoint publication.
-        job: endpoint::create_worker_job()?,
+        // A detached worker's stderr is NUL: this log is the only record.
+        job: endpoint::create_worker_job().inspect_err(|error| {
+            tracing::error!(
+                session_id = %args.session_id,
+                error = %format_args!("{error:#}"),
+                "worker could not join its own process-tree job"
+            );
+        })?,
     };
     let instance_id = Uuid::new_v4();
     endpoint::remove_stale(&worker_endpoint, &endpoint_lock)?;

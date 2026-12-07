@@ -147,7 +147,7 @@ certificate table, whatever the file is called.
 
 - [ ] **Breakaway worker**
   - **Do:** Launch supervisor outside a job, inside a breakaway-allowed job, and inside a denied job; inspect with Process Explorer.
-  - **Expect:** First two yield an out-of-job, no-console worker that survives restart; denied/still-in-job fails before HELLO/START with no endpoint. Only reservation + three NUL handles cross creation; output goes to worker.log.
+  - **Expect:** First two yield a no-console worker outside the supervisor's job that survives restart (still in a job only when one above the supervisor's forbids breakaway); denied, or still in the supervisor's own job, fails before HELLO/START with no endpoint. Only reservation + three NUL handles cross creation; output goes to worker.log.
   - **Source:** I-ipc.md, I-fix1.md
 
 - [ ] **Adoption, TERM, KILL**

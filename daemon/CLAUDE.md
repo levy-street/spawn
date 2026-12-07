@@ -1144,6 +1144,23 @@ persisted manager, and an interactive `possess` offers the safe Run fallback
 after a denied Task Scheduler breakaway probe. Windows CI must run `cargo test --locked --target
 x86_64-pc-windows-msvc` and the standard-user breakaway integration probe.
 
+A session worker launches with `CREATE_BREAKAWAY_FROM_JOB` and must not stay
+in the supervisor job: the job `spawnd` runs in directly, which Task
+Scheduler ends to stop the task. Windows takes a breakaway child out of that
+job and out of each job above it that allows breakaway, stopping at the first
+that does not, so on a host that runs Explorer inside such a job every worker
+stays in some job. The check therefore asks the supervisor job itself:
+`spawnd` holds no handle to it, so it lists its own job's processes
+(`QueryInformationJobObject` with a NULL handle, which also lists child jobs'
+processes). A worker that job lists is refused and terminated; one left only
+in an outer job is accepted; with `spawnd` in no job a worker in any job is
+refused, as before (`endpoint::worker_job_verdict`). A supervisor job that
+forbids breakaway fails the launch with access denied, and the log says that
+job does not allow breakaway. The worker then nests its kill-on-close job
+inside any outer job (Windows 8 and later; it sets no UI limits, which
+nesting forbids) and logs a failure there to `worker.log`, since its stderr is
+NUL.
+
 Windows background logs identify process roles and PIDs. The Run watchdog logs
 each daemon launch, observed exit code, and stop reason, distinguishing removed
 or changed registration from a registry read error. Session restart progress
