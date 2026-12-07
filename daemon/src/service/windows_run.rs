@@ -305,18 +305,25 @@ pub(super) fn install(config_dir: &Path, server: &str) -> Result<()> {
 #[cfg(windows)]
 pub(super) fn uninstall(config_dir: &Path) -> Result<()> {
     registry_delete_value(RUN_KEY, &value_name(config_dir))?;
-    // A one-shot RunOnce bridge goes with the Run value; the daemon is still
-    // stopped if removing it fails, and the failure is then reported.
-    let run_once = registry_delete_value(RUN_ONCE_KEY, &value_name(config_dir));
+    // A one-shot RunOnce bridge goes with the Run value. Failing to remove it
+    // never fails the uninstall, which has by now removed the Run value and
+    // whose callers register the next manager only when it succeeds: a
+    // leftover starts a watchdog that finds no Run value and stops at once.
+    if let Err(error) = registry_delete_value(RUN_ONCE_KEY, &value_name(config_dir)) {
+        tracing::warn!(
+            error = %format_args!("{error:#}"),
+            "SPAWN D could not remove its one-shot RunOnce value"
+        );
+    }
     let _ = super::control::send(config_dir, super::control::ControlCommand::Shutdown);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         if super::control::ping(config_dir).is_none() && watchdog_lock_is_free(config_dir) {
-            return run_once;
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    run_once
+    Ok(())
 }
 
 /// As a daemon the Run watchdog started begins, leave its watchdog the

@@ -1199,7 +1199,9 @@ next sign-in Windows deletes that value and runs it, the watchdog it starts
 performs the heal, and a watchdog from an earlier release never reads that
 key. A second watchdog started alongside cannot take the exclusive watchdog
 lock and exits. Uninstalling the Run watchdog (`disconnect`, `exorcise`, a
-mode switch) removes the RunOnce value with the Run value. So a host started
+mode switch) removes the RunOnce value with the Run value; a failure to
+remove it is logged and does not fail the uninstall, since a leftover starts
+a watchdog that finds no Run value and stops at once. So a host started
 by hand once, which then updated itself under its old watchdog, starts by
 itself at its next sign-in.
 
