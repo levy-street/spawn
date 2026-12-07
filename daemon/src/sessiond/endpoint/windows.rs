@@ -1889,9 +1889,17 @@ mod tests {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         // The child ran, all of it: a misspelt filter would pass with none.
+        // A child that dies without a panic is named by its exit code
+        // (0xc0000005 an access violation, 0xc0000374 heap corruption) and
+        // by the last stage it announced on stderr.
         assert!(
             output.status.success() && stdout.contains("test result: ok. 1 passed"),
-            "outer-job child failed:\n{stdout}\n{}",
+            "outer-job child failed: {} (exit code {})\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            output.status.code().map_or_else(
+                || "none".to_owned(),
+                |code| format!("{:#010x}", code as u32)
+            ),
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -1907,10 +1915,15 @@ mod tests {
             "this helper must be invoked by its parent test"
         );
         // The host's outer job forbids breakaway, as on a host that runs
-        // Explorer inside one. Kill-on-close ends whatever this case leaves.
-        let outer = join_new_job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+        // Explorer inside one. Never kill-on-close: this process is in the
+        // job, and dropping its only handle as the case returns would end the
+        // process before the test harness reports. Each stand-in is ended
+        // here, and one left by a failure exits by itself within 30 seconds.
+        let outer = join_new_job(0);
+        eprintln!("outer-job case: joined outer job");
         // spawnd's own job, nested inside it, allows breakaway.
         let supervisor = join_new_job(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        eprintln!("outer-job case: joined inner job");
         assert!(own_job_process_list(std::process::id()).unwrap().1);
         assert_eq!(
             own_job_limit_flags().unwrap(),
@@ -1947,6 +1960,7 @@ mod tests {
         };
 
         // Breakaway left spawnd's job and stopped at the outer one.
+        eprintln!("outer-job case: launching, Run mode");
         let kept = spawn_worker(&ping, &args, &reservation, Run)
             .expect("Run mode keeps a worker left in an outer job");
         assert!(
@@ -1959,6 +1973,7 @@ mod tests {
         );
         assert!(!own_job_process_list(kept.pid).unwrap().1);
         stop(kept);
+        eprintln!("outer-job case: launching, Task mode");
         let text = format!(
             "{:#}",
             spawn_worker(&ping, &args, &reservation, Task)
@@ -1975,7 +1990,8 @@ mod tests {
         // Still listed in spawnd's own job, as when something on the host
         // assigns new processes to it: assign the launched stand-in to that
         // job before the same judgment spawn_worker makes.
-        let listed = |mode| {
+        let listed = |mode: super::super::SupervisorMode| {
+            eprintln!("outer-job case: staging a listed worker, {mode}");
             let worker = launch_worker(&ping, &args, &reservation).unwrap();
             // SAFETY: both handles are live; the job already holds this
             // process's parent chain, so the hierarchy stays valid.
@@ -1983,6 +1999,7 @@ mod tests {
                 AssignProcessToJobObject(raw_handle(&supervisor), raw_handle(&worker._process))
             };
             assert_ne!(assigned, 0, "{}", std::io::Error::last_os_error());
+            eprintln!("outer-job case: judging the listed worker, {mode}");
             judge_worker_jobs(worker, mode)
         };
         let kept = listed(Run).expect("Run mode keeps a worker its own job lists");
@@ -2002,6 +2019,7 @@ mod tests {
 
         // A supervisor job that forbids breakaway refuses the launch itself,
         // and the error says which job did.
+        eprintln!("outer-job case: denial case");
         let _denying = join_new_job(0);
         let error = spawn_worker(&ping, &args, &reservation, Run)
             .err()
@@ -2012,6 +2030,7 @@ mod tests {
                 && text.contains("worker breakaway launch was denied"),
             "{text}"
         );
+        eprintln!("outer-job case: every stage passed");
     }
 
     /// Put this process in a new job with `limit_flags`, nested inside any job
