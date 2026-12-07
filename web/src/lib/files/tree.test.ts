@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import type { HostDirEntry } from "@/lib/hostControl";
 import type { DirectoryListing } from "./listing";
 import {
+  dropKeys,
   EMPTY_SELECTION,
   moveFocus,
+  reconcileSelection,
   type SelectionState,
   selectAll,
   selectOnly,
@@ -308,6 +310,77 @@ describe("a filter's context rows", () => {
     const stepped = moveFocus(order, start, "next", "extend", skip);
     expect(stepped.focus).toBe("/h/src");
     expect([...stepped.selected]).toEqual(["/h/lib/test_a.rs"]);
+  });
+
+  /** What the browser does when the filter changes (FileBrowser.tsx): rows
+   *  gone leave the selection, and so do the new context rows. */
+  const filterTo = (rows: TreeRow[], state: SelectionState) => {
+    const order = entryRows(rows).map((row) => row.entry.path);
+    return dropKeys(order, reconcileSelection(order, state), contextRowKeys(rows));
+  };
+
+  test("selected before the filter, then filtered: only the matches go", () => {
+    const unfiltered = flattenTree({
+      ...base,
+      folder: (path: string) => tree.get(path),
+      expanded: new Set(["/h/src"]),
+    }).rows;
+    const order = entryRows(unfiltered).map((row) => row.entry.path);
+    const all = selectAll(order, EMPTY_SELECTION, contextRowKeys(unfiltered));
+    expect(all.selected.has("/h/src")).toBe(true);
+
+    const rows = filtered(["/h/src"]);
+    const after = filterTo(rows, all);
+    expect(deleted(rows, after)).toEqual([
+      "/h/src/test_io.rs",
+      "/h/src/test_util.rs",
+      "/h/test-notes.md",
+    ]);
+    // A range anchored on the folder that leaves: the anchor moves to a row
+    // still picked, and the keyboard stays where it was.
+    const ranged = selectRange(order, selectOnly("/h/src"), "/h/test-notes.md");
+    expect(ranged.anchor).toBe("/h/src");
+    const moved = filterTo(rows, ranged);
+    expect(moved.selected.has("/h/src")).toBe(false);
+    expect(moved.anchor).toBe("/h/src/test_io.rs");
+    expect(moved.focus).toBe("/h/test-notes.md");
+  });
+
+  test("a folder that matched the filter, then stops matching as it narrows, leaves the selection", () => {
+    const narrowing = new Map<string, TreeFolderState>([
+      [
+        "/h",
+        {
+          listing: listing("/h", [entry("/h/tests", true)]),
+          loading: false,
+          error: null,
+        },
+      ],
+      [
+        "/h/tests",
+        {
+          listing: listing("/h/tests", [entry("/h/tests/test_a.rs"), entry("/h/tests/helpers.rs")]),
+          loading: false,
+          error: null,
+        },
+      ],
+    ]);
+    const at = (query: string) =>
+      flattenTree({
+        ...base,
+        folder: (path: string) => narrowing.get(path),
+        expanded: new Set(["/h/tests"]),
+        query,
+      }).rows;
+    const wide = at("tes");
+    expect(contextRowKeys(wide).size).toBe(0);
+    const order = entryRows(wide).map((row) => row.entry.path);
+    const all = selectAll(order, EMPTY_SELECTION, contextRowKeys(wide));
+    expect([...all.selected]).toEqual(["/h/tests", "/h/tests/test_a.rs"]);
+
+    const narrow = at("test_");
+    expect([...contextRowKeys(narrow)]).toEqual(["/h/tests"]);
+    expect(deleted(narrow, filterTo(narrow, all))).toEqual(["/h/tests/test_a.rs"]);
   });
 
   test("picked on purpose, a context row is selected like any other", () => {

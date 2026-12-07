@@ -605,6 +605,55 @@ test("in the tree, deleting a folder with things inside it picked asks for the f
   expect([...deletes].sort()).toEqual(["/Users/tester/notes.txt", "/Users/tester/projects"]);
 });
 
+test("in the tree, a selection made before the filter never takes a folder the filter is hiding", async ({
+  page,
+}) => {
+  const deletes: string[] = [];
+  await mockApp(page, {
+    files: treeFiles,
+    fileDelete: async (_h, body, route) => {
+      deletes.push((body as { path: string }).path);
+      await route.fulfill({ status: 200, json: { path: (body as { path: string }).path } });
+    },
+  });
+
+  await page.goto(`/hosts/${HOST_ID}/files`);
+  await page.getByRole("button", { name: "Tree view" }).click();
+  await row(page, "projects").click();
+  await row(page, "spawn").click();
+  await expect(row(page, "main.rs")).toBeVisible();
+  const tree = page.getByRole("tree", { name: "Files" });
+
+  // Everything, then a filter: projects and spawn stay on screen only
+  // because main.rs matches, and leave the selection.
+  await tree.focus();
+  await page.keyboard.press("Control+a");
+  await expect(page.getByRole("status").filter({ hasText: "5 selected" })).toBeVisible();
+  await page.getByLabel("Filter this folder").fill("main");
+  await expect(row(page, "projects")).toBeVisible();
+  await tree.focus();
+  await page.keyboard.press("Delete");
+  const dialog = page.getByRole("dialog", { name: "Delete “main.rs” permanently?" });
+  await dialog.getByRole("button", { name: "Delete permanently" }).click();
+  await expect.poll(() => deletes).toEqual(["/Users/tester/projects/spawn/main.rs"]);
+
+  // Narrowing: projects matched "r" itself, then stops matching "rea".
+  await page.getByLabel("Filter this folder").fill("r");
+  await tree.focus();
+  await page.keyboard.press("Control+a");
+  await page.getByLabel("Filter this folder").fill("rea");
+  await expect(row(page, "projects")).toBeVisible();
+  await tree.focus();
+  await page.keyboard.press("Delete");
+  await page
+    .getByRole("dialog", { name: "Delete “readme.md” permanently?" })
+    .getByRole("button", { name: "Delete permanently" })
+    .click();
+  await expect
+    .poll(() => deletes)
+    .toEqual(["/Users/tester/projects/spawn/main.rs", "/Users/tester/projects/readme.md"]);
+});
+
 test("Windows file operations preserve native drive paths", async ({ page }) => {
   const listed: Array<string | null> = [];
   const mkdirs: unknown[] = [];

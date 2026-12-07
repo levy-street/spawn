@@ -162,6 +162,30 @@ export function reconcileSelection(
   return { selected, anchor, focus };
 }
 
+/**
+ * Takes `keys` out of the selection: a tree's context rows when the filter
+ * changes, so a folder picked before the filter (or matching an earlier one)
+ * does not go whole with what the filter now hides. The focus stays, since
+ * the row is still on screen; an anchor that went moves to the first row
+ * still selected. Returns the same object when nothing was selected of them.
+ */
+export function dropKeys(
+  order: readonly string[],
+  state: SelectionState,
+  keys: ReadonlySet<string>,
+): SelectionState {
+  let dropped = false;
+  const selected = new Set<string>();
+  for (const key of state.selected) {
+    if (keys.has(key)) dropped = true;
+    else selected.add(key);
+  }
+  const anchorGone = state.anchor !== null && keys.has(state.anchor);
+  if (!dropped && !anchorGone) return state;
+  const anchor = anchorGone ? (order.find((key) => selected.has(key)) ?? null) : state.anchor;
+  return { selected, anchor, focus: state.focus };
+}
+
 /** The selected keys in the order they are shown. */
 export function selectedInOrder(order: readonly string[], state: SelectionState): string[] {
   return order.filter((key) => state.selected.has(key));

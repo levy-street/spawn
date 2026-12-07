@@ -138,6 +138,7 @@ import {
   startHistory,
 } from "@/lib/files/navigation";
 import {
+  dropKeys,
   EMPTY_SELECTION,
   type FocusTarget,
   moveFocus,
@@ -536,6 +537,17 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
   // Rows shown only because something inside them matches the filter: the
   // keyboard walks through them, but select-all and Shift ranges leave them.
   const contextKeys = useMemo(() => contextRowKeys(entryRowList), [entryRowList]);
+  // A new filter takes its context rows out of the selection: a folder picked
+  // before it, or that matched the filter as it was, would otherwise go whole
+  // with what the filter now hides. A click on one afterwards still picks it.
+  const filterContext = useRef({ order, contextKeys });
+  filterContext.current = { order, contextKeys };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the filter is the trigger
+  useEffect(() => {
+    const { order: shownOrder, contextKeys: context } = filterContext.current;
+    if (context.size === 0) return;
+    setSelection((current) => dropKeys(shownOrder, current, context));
+  }, [filter]);
   const rowByKey = useMemo(
     () => new Map(entryRowList.map((row) => [row.entry.path, row])),
     [entryRowList],
