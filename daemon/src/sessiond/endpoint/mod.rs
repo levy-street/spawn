@@ -191,44 +191,128 @@ pub fn root_tag_for(root: Option<&OsStr>) -> String {
     }
 }
 
-/// Where a Windows worker launched with job breakaway ended up, judged by the
-/// restart-survival contract: a worker must not stay in the supervisor job,
-/// the job `spawnd` itself runs in directly (Task Scheduler's, which it ends
-/// to stop the daemon). Windows takes a breakaway child out of that job and
-/// out of each job above it that allows breakaway, and stops at the first
-/// that does not; a host that runs Explorer inside such a job keeps every
-/// worker there.
+/// How `spawnd` was started, which decides what a Windows worker's job
+/// membership means. Windows takes a breakaway child out of the job its
+/// parent runs in directly and out of each job above that allows breakaway,
+/// stopping at the first that does not, so on some hosts every worker stays in
+/// a job whatever SPAWN D does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum SupervisorMode {
+    /// Task Scheduler, which ends the task's job (and every job nested in it)
+    /// to stop the daemon; also any start that is not the Run watchdog's.
+    Task,
+    /// The Run watchdog, which stops the daemon by ending its process only;
+    /// nothing of SPAWN D's ends a job the daemon is in.
+    Run,
+}
+
+impl std::fmt::Display for SupervisorMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Task => "Task mode",
+            Self::Run => "Run mode",
+        })
+    }
+}
+
+/// What `spawnd` could read about the job it runs in directly, so a refusal
+/// and an acceptance in a job both show a host's hierarchy in its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum SupervisorJobFacts {
+    /// `spawnd` is in no job.
+    NoJob,
+    /// `spawnd`'s immediate job; each part is `None` when it could not be read.
+    Job {
+        limit_flags: Option<u32>,
+        processes: Option<u32>,
+        lists_worker: Option<bool>,
+    },
+    /// Whether `spawnd` is in a job could not be read.
+    Unknown,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl SupervisorJobFacts {
+    /// Whether the immediate job may list the worker: unknown counts as
+    /// listed, so a list that could not be read is never "not listed".
+    pub fn may_list_worker(&self) -> bool {
+        match self {
+            Self::NoJob => false,
+            Self::Job { lists_worker, .. } => lists_worker.unwrap_or(true),
+            Self::Unknown => true,
+        }
+    }
+}
+
+impl std::fmt::Display for SupervisorJobFacts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (limit_flags, processes, lists_worker) = match *self {
+            Self::NoJob => return formatter.write_str("SPAWN D is in no job"),
+            Self::Unknown => {
+                return formatter.write_str("whether SPAWN D is in a job could not be read")
+            }
+            Self::Job {
+                limit_flags,
+                processes,
+                lists_worker,
+            } => (limit_flags, processes, lists_worker),
+        };
+        formatter.write_str("SPAWN D's own job: limit flags ")?;
+        match limit_flags {
+            Some(flags) => write!(formatter, "{flags:#010x}")?,
+            None => formatter.write_str("unknown")?,
+        }
+        match processes {
+            Some(count) => write!(formatter, ", {count} processes")?,
+            None => formatter.write_str(", process count unknown")?,
+        }
+        formatter.write_str(match lists_worker {
+            Some(true) => ", lists the worker",
+            Some(false) => ", does not list the worker",
+            None => ", whether it lists the worker unknown",
+        })
+    }
+}
+
+/// What a breakaway launch's job membership means for the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum WorkerJobVerdict {
-    /// In no job: the only acceptance on a host whose processes run in none.
+    /// In no job.
     Outside,
-    /// Out of the supervisor job, still in an outer job it is nested in.
-    /// Ending the supervisor job does not end the outer job's members.
-    InOuterJob,
-    /// Refused, and why; the caller terminates the worker.
-    Refused(&'static str),
+    /// In a job, kept: in Run mode nothing of SPAWN D's ends it.
+    KeptInJob,
+    /// Refused; the caller terminates the worker.
+    Refused,
 }
 
-/// Decide a breakaway launch from three observations: whether the worker is
-/// in any job, whether `spawnd` is, and — asked only when both are — whether
-/// `spawnd`'s own job lists the worker. With `spawnd` in no job the answer is
-/// the one this check always gave: a worker in any job is refused.
+/// Decide a breakaway launch. Task mode keeps the rule SPAWN D always had: a
+/// worker in any job is refused, since Task Scheduler ends its job and every
+/// job nested in it with the task. Run mode never refuses a worker for its
+/// jobs. `worker_listed_in_supervisor_job` is whether `spawnd`'s own job lists
+/// the worker (unknown counts as listed); listed but in no job cannot happen,
+/// and gets each mode's own answer.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn worker_job_verdict(
+    mode: SupervisorMode,
     worker_in_any_job: bool,
-    supervisor_in_job: bool,
-    worker_in_supervisor_job: bool,
+    worker_listed_in_supervisor_job: bool,
 ) -> WorkerJobVerdict {
-    if !worker_in_any_job {
-        WorkerJobVerdict::Outside
-    } else if !supervisor_in_job {
-        WorkerJobVerdict::Refused("worker launch joined a job the supervisor is not in")
-    } else if worker_in_supervisor_job {
-        WorkerJobVerdict::Refused("worker launch remained inside the supervisor job")
-    } else {
-        WorkerJobVerdict::InOuterJob
+    let in_a_job = worker_in_any_job || worker_listed_in_supervisor_job;
+    match (mode, in_a_job) {
+        (_, false) => WorkerJobVerdict::Outside,
+        (SupervisorMode::Task, true) => WorkerJobVerdict::Refused,
+        (SupervisorMode::Run, true) => WorkerJobVerdict::KeptInJob,
     }
+}
+
+/// The error a refused worker launch carries: the words it always began with,
+/// then how `spawnd` was started and what its own job looked like.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn worker_job_refusal(mode: SupervisorMode, facts: SupervisorJobFacts) -> String {
+    format!("worker launch remained inside the supervisor job ({mode}; {facts})")
 }
 
 /// What a person reads beside "worker breakaway launch was denied" when
@@ -273,31 +357,76 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_is_refused_only_while_it_is_in_the_supervisor_job() {
-        use WorkerJobVerdict::{InOuterJob, Outside, Refused};
-        // Explorer and everything it starts run inside a job that forbids
-        // breakaway: the worker left spawnd's own job and stays in that one.
-        assert_eq!(worker_job_verdict(true, true, false), InOuterJob);
-        // Still in spawnd's own job: ending that job would end the session.
-        assert_eq!(
-            worker_job_verdict(true, true, true),
-            Refused("worker launch remained inside the supervisor job")
-        );
-        // A clean breakaway, from inside a job or from none.
-        assert_eq!(worker_job_verdict(false, true, false), Outside);
-        assert_eq!(worker_job_verdict(false, false, false), Outside);
+    fn every_mode_and_membership_has_one_verdict() {
+        use SupervisorMode::{Run, Task};
+        use WorkerJobVerdict::{KeptInJob, Outside, Refused};
+        // (mode, in any job, listed in spawnd's own job) -> verdict
+        let table = [
+            // Task mode is SPAWN D's original rule: any job is refused.
+            (Task, false, false, Outside),
+            (Task, true, false, Refused),
+            (Task, true, true, Refused),
+            // Listed but in no job cannot happen: refuse, Task's safe answer.
+            (Task, false, true, Refused),
+            // Run mode: nothing of SPAWN D's ends a job, so none is refused,
+            // whether the worker is left in an outer job or still listed.
+            (Run, false, false, Outside),
+            (Run, true, false, KeptInJob),
+            (Run, true, true, KeptInJob),
+            // The impossible case keeps Run's answer too.
+            (Run, false, true, KeptInJob),
+        ];
+        for (mode, in_any_job, listed, verdict) in table {
+            assert_eq!(
+                worker_job_verdict(mode, in_any_job, listed),
+                verdict,
+                "{mode} in_any_job={in_any_job} listed={listed}"
+            );
+        }
     }
 
     #[test]
-    fn with_no_job_on_the_host_the_answer_is_the_old_any_job_rule() {
-        for worker_in_any_job in [false, true] {
-            for worker_in_supervisor_job in [false, true] {
-                let verdict =
-                    worker_job_verdict(worker_in_any_job, false, worker_in_supervisor_job);
-                let accepted = !matches!(verdict, WorkerJobVerdict::Refused(_));
-                assert_eq!(accepted, !worker_in_any_job, "{verdict:?}");
-            }
-        }
+    fn a_refusal_keeps_its_first_words_and_carries_the_hierarchy() {
+        let facts = SupervisorJobFacts::Job {
+            limit_flags: Some(0x2800),
+            processes: Some(145),
+            lists_worker: Some(true),
+        };
+        assert_eq!(
+            worker_job_refusal(SupervisorMode::Task, facts),
+            "worker launch remained inside the supervisor job (Task mode; SPAWN D's own job: limit flags 0x00002800, 145 processes, lists the worker)"
+        );
+        let unread = SupervisorJobFacts::Job {
+            limit_flags: None,
+            processes: None,
+            lists_worker: None,
+        };
+        assert_eq!(
+            unread.to_string(),
+            "SPAWN D's own job: limit flags unknown, process count unknown, whether it lists the worker unknown"
+        );
+        assert_eq!(
+            SupervisorJobFacts::NoJob.to_string(),
+            "SPAWN D is in no job"
+        );
+        assert!(
+            worker_job_refusal(SupervisorMode::Run, SupervisorJobFacts::Unknown)
+                .starts_with("worker launch remained inside the supervisor job (Run mode; whether")
+        );
+    }
+
+    #[test]
+    fn a_list_that_could_not_be_read_counts_as_listing_the_worker() {
+        let job = |lists_worker| SupervisorJobFacts::Job {
+            limit_flags: None,
+            processes: None,
+            lists_worker,
+        };
+        assert!(job(Some(true)).may_list_worker());
+        assert!(!job(Some(false)).may_list_worker());
+        assert!(job(None).may_list_worker());
+        assert!(SupervisorJobFacts::Unknown.may_list_worker());
+        assert!(!SupervisorJobFacts::NoJob.may_list_worker());
     }
 
     #[test]

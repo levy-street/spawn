@@ -1270,7 +1270,13 @@ mod windows {
             OsString::from("--reservation-handle"),
             OsString::from(reservation.raw_value().to_string()),
         ];
-        let worker = endpoint::spawn_worker(Path::new(WORKER_BIN), &args, &reservation)?;
+        // Task mode: the original rule, a worker in any job is refused.
+        let worker = endpoint::spawn_worker(
+            Path::new(WORKER_BIN),
+            &args,
+            &reservation,
+            endpoint::SupervisorMode::Task,
+        )?;
         drop(reservation);
         let stream =
             endpoint::connect_main(&worker_endpoint, tokio::time::Instant::now() + STEP_TIMEOUT)

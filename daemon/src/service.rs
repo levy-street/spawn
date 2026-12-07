@@ -1127,6 +1127,40 @@ pub fn prepare_background_log(config_dir: &Path) -> Result<()> {
     windows_task::prepare_background_log(config_dir)
 }
 
+/// How a daemon process was started, which decides what a session worker's
+/// job membership means: Run when the Run watchdog started it — a background
+/// service (`run --background-service`, which Task Scheduler passes too)
+/// whose instance's persisted manager is the Run watchdog — and Task for
+/// Task Scheduler and every other start, which keeps SPAWN D's original rule.
+pub fn supervisor_mode(
+    background_service: bool,
+    preferred: ServiceMode,
+) -> spawnd::sessiond::endpoint::SupervisorMode {
+    if background_service && preferred == ServiceMode::Run {
+        spawnd::sessiond::endpoint::SupervisorMode::Run
+    } else {
+        spawnd::sessiond::endpoint::SupervisorMode::Task
+    }
+}
+
+static DAEMON_MODE: std::sync::OnceLock<spawnd::sessiond::endpoint::SupervisorMode> =
+    std::sync::OnceLock::new();
+
+/// Record, once as `run` starts, how this daemon was started.
+pub fn note_daemon_start(config_dir: &Path, background_service: bool) {
+    let mode = supervisor_mode(background_service, preferred_mode(config_dir));
+    let _ = DAEMON_MODE.set(mode);
+}
+
+/// The mode `note_daemon_start` recorded; Task (the original rule) for a
+/// process that never recorded one.
+pub fn daemon_mode() -> spawnd::sessiond::endpoint::SupervisorMode {
+    DAEMON_MODE
+        .get()
+        .copied()
+        .unwrap_or(spawnd::sessiond::endpoint::SupervisorMode::Task)
+}
+
 /// Probe Task Scheduler's job at task-root startup. `Some(false)` records a
 /// successful breakaway; `Some(true)` records denial; `None` means this was
 /// not a task launch or the probe was inconclusive.
@@ -1395,5 +1429,24 @@ mod tests {
         assert_eq!(preferred_mode(dir.path()), ServiceMode::Run);
         assert_eq!("watchdog".parse::<ServiceMode>().unwrap(), ServiceMode::Run);
         assert!("service".parse::<ServiceMode>().is_err());
+    }
+
+    #[test]
+    fn only_a_background_daemon_of_a_run_instance_is_judged_in_run_mode() {
+        use spawnd::sessiond::endpoint::SupervisorMode;
+        assert_eq!(supervisor_mode(true, ServiceMode::Run), SupervisorMode::Run);
+        assert_eq!(
+            supervisor_mode(true, ServiceMode::Task),
+            SupervisorMode::Task
+        );
+        // A foreground `spawnd run` keeps the original rule either way.
+        assert_eq!(
+            supervisor_mode(false, ServiceMode::Run),
+            SupervisorMode::Task
+        );
+        assert_eq!(
+            supervisor_mode(false, ServiceMode::Task),
+            SupervisorMode::Task
+        );
     }
 }

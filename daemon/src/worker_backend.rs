@@ -335,7 +335,8 @@ pub async fn launch(spec: pty::LaunchSpec<'_>) -> Result<pty::Launched> {
             std::ffi::OsString::from(reservation.raw_value().to_string()),
         ];
         // A person reads this in the host's log: no verbatim `\\?\` prefix.
-        endpoint::spawn_worker(&bin, &args, &reservation).with_context(|| {
+        let mode = crate::service::daemon_mode();
+        endpoint::spawn_worker(&bin, &args, &reservation, mode).with_context(|| {
             let shown = crate::platform::plain_windows_path(&bin.to_string_lossy()).into_owned();
             format!("spawning {shown}")
         })?

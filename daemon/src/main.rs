@@ -120,6 +120,14 @@ async fn main() -> anyhow::Result<()> {
             "SPAWN D background process started"
         );
     }
+    // How a daemon was started decides what a session worker's job
+    // membership means; see `service::supervisor_mode`.
+    #[cfg(windows)]
+    if let Command::Run(args) = &cli.command {
+        if let Ok(config_dir) = config::config_dir() {
+            service::note_daemon_start(&config_dir, args.background_service);
+        }
+    }
 
     let result = match cli.command {
         Command::Possess(args) => possess::possess(cli.server.clone(), args).await,
