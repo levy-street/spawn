@@ -3,13 +3,13 @@
 import {
   Archive,
   ChevronDown,
+  FoldHorizontal,
   ImagePlus,
   PanelLeftClose,
   PanelLeftRightDashed,
   PanelRightClose,
   Pencil,
   Trash2,
-  Unlink,
 } from "lucide-react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { WorkspaceAvatar } from "@/components/nav/sidebar-parts";
@@ -110,7 +110,14 @@ export function SplitWorkspaceMenu({
   onArchive: () => void;
   onDelete: () => void;
 }) {
-  const { workspaceName, workspaceIcon, onRemoveFromSplit, onCarry } = chrome;
+  const { workspaceName, workspaceIcon, edge, onUnsplit, onCarry } = chrome;
+  // The icon draws what goes, not what stays: "keep this one" and "close the
+  // others" are the same act, and only the second has a direction a picture
+  // can point in. So the leftmost column folds everything to its right away,
+  // the rightmost everything to its left, and a column in the middle shows
+  // both of its sides going.
+  const KeepOnlyIcon =
+    edge === "first" ? PanelRightClose : edge === "last" ? PanelLeftClose : PanelLeftRightDashed;
   return (
     <DropdownMenu
       align="start"
@@ -142,11 +149,11 @@ export function SplitWorkspaceMenu({
       )}
     >
       {/* The split first: it is the only item here that is about the window
-          rather than about the workspace, and it is the one this menu grew
-          out of. */}
-      <DropdownMenuItem onSelect={onRemoveFromSplit}>
-        <Unlink className="size-4" aria-hidden />
-        Remove from split
+          rather than about the workspace. Ending it for everyone but this
+          one lives here; this one stepping out is the strip's own button. */}
+      <DropdownMenuItem onSelect={onUnsplit}>
+        <KeepOnlyIcon className="size-4" aria-hidden />
+        Keep only {workspaceName}
       </DropdownMenuItem>
       <DropdownMenuSeparator />
       <DropdownMenuItem onSelect={onRename}>
@@ -174,26 +181,27 @@ export function SplitWorkspaceMenu({
 }
 
 /**
- * Collapse back to one workspace, keeping this column. Every column carries
- * one; what each of them does about it is the caller's business.
+ * This column steps out of the split and the others stay — split, if there
+ * are still two of them, or the one that is left filling the window. Every
+ * column carries one; what each of them does about it is the caller's
+ * business.
  */
-export function UnsplitButton({
+export function RemoveFromSplitButton({
   workspaceName,
   edge,
-  onUnsplit,
+  onRemoveFromSplit,
 }: {
   workspaceName: string;
   edge: ColumnEdge;
-  onUnsplit: () => void;
+  onRemoveFromSplit: () => void;
 }) {
-  // The icon draws what goes, not what stays: "keep this one" and "close the
-  // others" are the same act, and only the second has a direction a picture
-  // can point in. So the leftmost strip folds everything to its right away,
-  // the rightmost everything to its left, and a column in the middle shows
-  // both of its sides going.
+  // The icon draws this column going, from where it sits: the leftmost strip
+  // folds its own column away to the left, the rightmost to the right, and a
+  // column in the middle shows its two neighbours closing over the gap it
+  // leaves.
   const Icon =
-    edge === "first" ? PanelRightClose : edge === "last" ? PanelLeftClose : PanelLeftRightDashed;
-  const label = `Keep only ${workspaceName}`;
+    edge === "first" ? PanelLeftClose : edge === "last" ? PanelRightClose : FoldHorizontal;
+  const label = `Remove ${workspaceName} from split`;
   return (
     <Button
       type="button"
@@ -205,7 +213,7 @@ export function UnsplitButton({
       // where that plate — placed to the right of what it labels — has nowhere
       // to go.
       title={label}
-      onClick={onUnsplit}
+      onClick={onRemoveFromSplit}
       className={cn(
         PINNED,
         PINNED_RIGHT,

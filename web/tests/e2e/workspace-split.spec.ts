@@ -162,11 +162,27 @@ test("the strip's own name carries its workspace to another column", async ({ pa
 test("remove from split keeps the other half and follows it", async ({ page }) => {
   await setup(page, { pair: [WORKSPACE_ID, SECOND_WORKSPACE_ID] });
   await page.goto(`/w/${WORKSPACE_ID}`);
-  await page.getByRole("button", { name: "alpha workspace" }).click();
-  await page.getByRole("menuitem", { name: "Remove from split" }).click();
+  await page
+    .getByRole("tablist", { name: "alpha tabs" })
+    .getByRole("button", { name: "Remove alpha from split" })
+    .click();
 
   await expect(page).toHaveURL(new RegExp(SECOND_WORKSPACE_ID));
   expect(await columns(page)).toEqual([SECOND_WORKSPACE_ID]);
+  await expect(page.locator("[data-split-member]")).toHaveCount(0);
+});
+
+test("keep only, from a pair's menu, leaves that one and not the other", async ({ page }) => {
+  await setup(page, { pair: [WORKSPACE_ID, SECOND_WORKSPACE_ID] });
+  await page.goto(`/w/${WORKSPACE_ID}`);
+  await page.getByRole("button", { name: "alpha workspace" }).click();
+  // The menu has the one gesture the strip's button does not, and not the
+  // button's own.
+  await expect(page.getByRole("menuitem", { name: "Remove from split" })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "Keep only alpha" }).click();
+
+  await expect(page).toHaveURL(new RegExp(WORKSPACE_ID));
+  await expect.poll(() => columns(page)).toEqual([WORKSPACE_ID]);
   await expect(page.locator("[data-split-member]")).toHaveCount(0);
 });
 
@@ -227,15 +243,39 @@ test("one member steps out of a group and the rest stay split", async ({ page })
   await expect(page.getByRole("tablist", { name: "gamma tabs" })).toBeVisible();
 
   // The join before gamma releases gamma alone.
-  await page.getByRole("button", { name: "Remove gamma from split" }).click();
+  await page
+    .getByRole("group", { name: "Split: alpha, beta, gamma" })
+    .getByRole("button", { name: "Remove gamma from split" })
+    .click();
   await expect.poll(() => columns(page)).toEqual([WORKSPACE_ID, SECOND_WORKSPACE_ID]);
 
   // And the routed column stepping out hands the address bar to the column
   // that took its place.
-  await page.getByRole("button", { name: "beta workspace" }).click();
-  await page.getByRole("menuitem", { name: "Remove from split" }).click();
+  await page
+    .getByRole("tablist", { name: "beta tabs" })
+    .getByRole("button", { name: "Remove beta from split" })
+    .click();
   await expect(page).toHaveURL(new RegExp(WORKSPACE_ID));
   await expect.poll(() => columns(page)).toEqual([WORKSPACE_ID]);
+});
+
+test("the middle column's own button takes it out and leaves the other two split", async ({
+  page,
+}) => {
+  await setup(page, { group: [WORKSPACE_ID, SECOND_WORKSPACE_ID, THIRD_WORKSPACE_ID] });
+  await page.goto(`/w/${SECOND_WORKSPACE_ID}`);
+  await expect.poll(() => columns(page)).toHaveLength(3);
+
+  await page
+    .getByRole("tablist", { name: "beta tabs" })
+    .getByRole("button", { name: "Remove beta from split" })
+    .click();
+
+  // The two either side stay split, in their order, and the address bar
+  // follows the column that took the middle one's place.
+  await expect.poll(() => columns(page)).toEqual([WORKSPACE_ID, THIRD_WORKSPACE_ID]);
+  await expect(page).toHaveURL(new RegExp(THIRD_WORKSPACE_ID));
+  await expect(page.getByRole("group", { name: "Split: alpha, gamma" })).toBeVisible();
 });
 
 test("the collapsed rail stacks a split and carries a tile out to split", async ({ page }) => {

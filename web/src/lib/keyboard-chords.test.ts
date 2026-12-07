@@ -4,6 +4,8 @@ import {
   type Chord,
   explorerShortcut,
   gridShortcut,
+  isPasteChord,
+  isSidebarToggleChord,
   keystrokeBelongsToText,
   usesAppleModifiers,
 } from "./keyboard-chords";
@@ -161,6 +163,94 @@ describe("the Mac arrows the terminal states for itself", () => {
     expect(appleArrowBytes(chord({ key: "ArrowUp", altKey: true }))).toBeNull();
     expect(appleArrowBytes(chord({ key: "ArrowDown", altKey: true }))).toBeNull();
     expect(appleArrowBytes(chord({ key: "ArrowLeft" }))).toBeNull();
+  });
+});
+
+describe("⌘S opens and closes the sidebar", () => {
+  test("on an Apple keyboard, ⌘S alone is the sidebar's", () => {
+    expect(
+      isSidebarToggleChord(chord({ key: "s", code: "KeyS", metaKey: true }), { apple: true }),
+    ).toBe(true);
+    expect(
+      isSidebarToggleChord(chord({ key: "S", code: "KeyS", metaKey: true }), { apple: true }),
+    ).toBe(true);
+  });
+
+  test("any other modifier held with it is not", () => {
+    for (const held of [{ shiftKey: true }, { altKey: true }, { ctrlKey: true }]) {
+      expect(
+        isSidebarToggleChord(chord({ key: "s", code: "KeyS", metaKey: true, ...held }), {
+          apple: true,
+        }),
+      ).toBe(false);
+    }
+    expect(isSidebarToggleChord(chord({ key: "s", code: "KeyS" }), { apple: true })).toBe(false);
+  });
+
+  test("the letter the layout types decides, the physical key only for a non-Latin one", () => {
+    // Dvorak types "o" where QWERTY has S: that press is ⌘O, not ⌘S.
+    expect(
+      isSidebarToggleChord(chord({ key: "o", code: "KeyS", metaKey: true }), { apple: true }),
+    ).toBe(false);
+    expect(
+      isSidebarToggleChord(chord({ key: "s", code: "Semicolon", metaKey: true }), { apple: true }),
+    ).toBe(true);
+    expect(
+      isSidebarToggleChord(chord({ key: "ы", code: "KeyS", metaKey: true }), { apple: true }),
+    ).toBe(true);
+  });
+
+  test("off Apple keyboards nothing is bound: Ctrl+S is the terminal's XOFF", () => {
+    for (const held of [{ ctrlKey: true }, { metaKey: true }]) {
+      expect(
+        isSidebarToggleChord(chord({ key: "s", code: "KeyS", ...held }), { apple: false }),
+      ).toBe(false);
+    }
+  });
+});
+
+describe("which presses the terminal leaves to the browser's paste", () => {
+  const modifiers = ["altKey", "ctrlKey", "metaKey", "shiftKey"] as const;
+  // Every one of the sixteen ways to hold the four modifiers.
+  const holds = Array.from({ length: 16 }, (_, bits) =>
+    Object.fromEntries(modifiers.map((name, index) => [name, (bits & (1 << index)) !== 0])),
+  ) as Array<Record<(typeof modifiers)[number], boolean>>;
+  const platforms = {
+    apple: { apple: true, windows: false },
+    windows: { apple: false, windows: true },
+    linux: { apple: false, windows: false },
+  };
+  const windows = platforms.windows;
+  const linux = platforms.linux;
+
+  test("Ctrl+Shift+V off a Mac, Ctrl+V on Windows only, never with Alt or the Windows key", () => {
+    for (const [platform, options] of Object.entries(platforms)) {
+      for (const held of holds) {
+        const ctrlOnly = held.ctrlKey && !held.altKey && !held.metaKey;
+        const expected =
+          platform === "windows" ? ctrlOnly : platform === "linux" && ctrlOnly && held.shiftKey;
+        for (const key of ["v", "V"]) {
+          expect({
+            platform,
+            held,
+            key,
+            paste: isPasteChord(chord({ key, code: "KeyV", ...held }), options),
+          }).toEqual({ platform, held, key, paste: expected });
+        }
+      }
+    }
+  });
+
+  test("another letter is not a paste", () => {
+    expect(isPasteChord(chord({ key: "c", code: "KeyC", ctrlKey: true }), windows)).toBe(false);
+    expect(isPasteChord(chord({ key: "v", code: "KeyV" }), windows)).toBe(false);
+    expect(isPasteChord(chord({ key: "v", code: "KeyV" }), linux)).toBe(false);
+  });
+
+  test("the letter the layout types decides, the physical key only for a non-Latin one", () => {
+    expect(isPasteChord(chord({ key: "k", code: "KeyV", ctrlKey: true }), windows)).toBe(false);
+    expect(isPasteChord(chord({ key: "v", code: "Period", ctrlKey: true }), windows)).toBe(true);
+    expect(isPasteChord(chord({ key: "м", code: "KeyV", ctrlKey: true }), windows)).toBe(true);
   });
 });
 

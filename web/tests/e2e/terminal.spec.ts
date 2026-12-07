@@ -1526,13 +1526,21 @@ test("OSC 8 hyperlinks render and open without a JavaScript warning", async ({ p
     .evaluate((node) => getComputedStyle(node).textDecorationLine);
   expect(plainDecoration).not.toContain("underline");
 
+  // Records every way a link could leave: what each window.open call names,
+  // and any URL pointed at a window afterwards. Only the first reaches the
+  // desktop app, whose shell sees a new window's URL as it is opened and
+  // nothing set on it later, so a link opened any other way fails the
+  // assertion below rather than passing as the same URL.
   await page.evaluate(() => {
     const openedUrls: string[] = [];
     Object.assign(globalThis, { __terminalOpenedUrls: openedUrls });
-    window.open = (() => {
+    window.open = ((url?: string | URL, target?: string, features?: string) => {
+      openedUrls.push(`open ${String(url ?? "")} ${target ?? ""} ${features ?? ""}`);
+      // A browser hands back no window for a noopener one.
+      if (features?.includes("noopener")) return null;
       const openedWindow = { opener: window, location: {} };
       Object.defineProperty(openedWindow.location, "href", {
-        set: (url: string) => openedUrls.push(url),
+        set: (later: string) => openedUrls.push(`then ${later}`),
       });
       return openedWindow as unknown as Window;
     }) as typeof window.open;
@@ -1545,7 +1553,6 @@ test("OSC 8 hyperlinks render and open without a JavaScript warning", async ({ p
 
   await linkSpan.click();
 
-  expect(dialogs).toEqual([]);
   await expect
     .poll(() =>
       page.evaluate(
@@ -1554,7 +1561,89 @@ test("OSC 8 hyperlinks render and open without a JavaScript warning", async ({ p
             .__terminalOpenedUrls ?? [],
       ),
     )
-    .toEqual(["https://example.com"]);
+    .toEqual(["open https://example.com _blank noopener,noreferrer"]);
+  expect(dialogs).toEqual([]);
+});
+
+test("Shift+right-click takes the mouse back from a program that has it", async ({ page }) => {
+  // On a Mac keyboard, the one this could change on.
+  await pinKeyboard(page, "apple");
+  // A program that turns mouse reporting on gets the right button, as it
+  // asked to, and the browser's own menu (Copy, Paste) still opens. With
+  // Shift held the click stays in the page and only the menu opens. xterm.js
+  // decides that in `shouldForceSelection` from its own `isMac`, which is
+  // wrong in this bundle (see `@/lib/keyboard-chords`), so Shift is the key
+  // on a Mac too; correcting that detection would make it ⌥ there, and this
+  // test is what would say so.
+  const { messages } = await openTerminalWithMockSocket(page, { history: "ready\r\n" });
+  await page.evaluate(() => {
+    const menus: boolean[] = [];
+    Object.assign(globalThis, { __terminalMenus: menus });
+    window.addEventListener("contextmenu", (event) => menus.push(event.defaultPrevented));
+  });
+  const menus = () =>
+    page.evaluate(
+      () => (globalThis as typeof globalThis & { __terminalMenus: boolean[] }).__terminalMenus,
+    );
+  await sendPty(page, "\x1b[?1000h\x1b[?1006h");
+  // xterm marks its element once the program's mouse mode is in force.
+  await expect(liveTerminal(page)).toHaveClass(/enable-mouse-events/u);
+  const box = await liveTerminal(page).boundingBox();
+  if (!box) throw new Error("no terminal");
+  const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+
+  await page.mouse.click(at.x, at.y, { button: "right" });
+  // SGR's right-button press, ESC [ < 2 ; column ; row M.
+  await expect.poll(() => binaryText(messages)).toMatch(/\[<2;\d+;\d+M/u);
+  await expect.poll(menus).toEqual([false]);
+
+  const before = binaryText(messages).length;
+  await page.keyboard.down("Shift");
+  await page.mouse.click(at.x, at.y, { button: "right" });
+  await page.keyboard.up("Shift");
+  await expect.poll(menus).toEqual([false, false]);
+  // Anything the press had sent would be on the wire ahead of this key.
+  await page.keyboard.type("z");
+  await expect.poll(() => binaryText(messages).slice(before)).toContain("z");
+  expect(binaryText(messages).slice(before)).toBe("z");
+});
+
+test.describe("copy on select", () => {
+  test.use({ permissions: ["clipboard-read", "clipboard-write"] });
+
+  test("a right-click does not copy an old selection over the clipboard", async ({ page }) => {
+    await openTerminalWithMockSocket(page, { history: "OLDTEXT here\r\n" });
+    await expect(liveTerminalRows(page)).toContainText("OLDTEXT");
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText().catch(() => ""));
+    const screen = await liveTerminal(page).locator(".xterm-screen").boundingBox();
+    if (!screen) throw new Error("no terminal screen");
+    const row = screen.y + 8;
+    const select = async () => {
+      await page.mouse.move(screen.x + 2, row);
+      await page.mouse.down();
+      await page.mouse.move(screen.x + 60, row, { steps: 5 });
+      await page.mouse.up();
+    };
+
+    await page.evaluate(() => navigator.clipboard.writeText("before"));
+    await select();
+    await expect.poll(clipboard).toContain("OLDTEXT");
+
+    // Something copied since, elsewhere; the old selection is still lit.
+    await page.evaluate(() => navigator.clipboard.writeText("copied since"));
+    await page.mouse.click(screen.x + screen.width / 2, screen.y + screen.height / 2, {
+      button: "right",
+    });
+    await page.mouse.click(screen.x + screen.width / 2, screen.y + screen.height / 2, {
+      button: "middle",
+    });
+    await page.waitForTimeout(300);
+    expect(await clipboard()).toBe("copied since");
+
+    // A selection made with the primary button still copies.
+    await select();
+    await expect.poll(clipboard).toContain("OLDTEXT");
+  });
 });
 
 test("DECSCUSR switches the rendered cursor shape", async ({ page }) => {
@@ -1589,6 +1678,42 @@ test.describe("OSC 52 clipboard", () => {
     await expect
       .poll(async () => page.evaluate(() => navigator.clipboard.readText().catch(() => "")))
       .toBe("hello clipboard");
+  });
+});
+
+test.describe("paste on Windows and Linux", () => {
+  test.use({ permissions: ["clipboard-read", "clipboard-write"] });
+  // The browser's own Ctrl+V and Ctrl+Shift+V are what is under test, and
+  // Chromium on a Mac pastes on ⌘V instead.
+  test.skip(process.platform === "darwin", "Chromium on macOS pastes on ⌘V");
+
+  test("on Windows Ctrl+V pastes this machine's clipboard, not a raw ^V", async ({ page }) => {
+    await pinKeyboard(page, "pc");
+    const { messages } = await openTerminalWithMockSocket(page, { history: "ready\r\n" });
+    await page.getByLabel("Session terminal").click();
+
+    await page.evaluate(() => navigator.clipboard.writeText("copied on this machine"));
+    await page.keyboard.press("Control+V");
+    await expect.poll(() => binaryText(messages)).toContain("copied on this machine");
+
+    await page.evaluate(() => navigator.clipboard.writeText("and copied again"));
+    await page.keyboard.press("Control+Shift+V");
+    await expect.poll(() => binaryText(messages)).toContain("and copied again");
+    expect(binaryText(messages)).not.toContain("\x16");
+  });
+
+  test("on Linux Ctrl+V stays the program's and Ctrl+Shift+V pastes", async ({ page }) => {
+    await pinKeyboard(page, "linux");
+    const { messages } = await openTerminalWithMockSocket(page, { history: "ready\r\n" });
+    await page.getByLabel("Session terminal").click();
+
+    await page.evaluate(() => navigator.clipboard.writeText("copied on this machine"));
+    await page.keyboard.press("Control+V");
+    await expect.poll(() => binaryText(messages)).toContain("\x16");
+    await page.keyboard.press("Control+Shift+V");
+    await expect.poll(() => binaryText(messages)).toContain("copied on this machine");
+    // Pasted once, by Ctrl+Shift+V alone.
+    expect(binaryText(messages).split("copied on this machine")).toHaveLength(2);
   });
 });
 

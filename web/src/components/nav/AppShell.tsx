@@ -9,6 +9,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { AccessCeremonyHost } from "@/components/access/ceremony-host";
@@ -33,11 +34,14 @@ import { useLiveData } from "@/hooks/useLiveData";
 import { useSessionAlerts } from "@/hooks/useSessionAlerts";
 import { workspaces } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { detectAppleModifiers, isSidebarToggleChord } from "@/lib/keyboard-chords";
 import { cn } from "@/lib/utils";
 
 const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 const SIDEBAR_MIN_WIDTH = 216;
 const SIDEBAR_MAX_WIDTH = 420;
+/** Anything open over the window that a keystroke should leave alone. */
+const OPEN_OVERLAY = '[role="dialog"], [role="alertdialog"], [role="menu"]';
 
 function clampSidebarWidth(width: number): number {
   return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, width));
@@ -74,6 +78,8 @@ export function AppShell({
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [resizing, setResizing] = useState(false);
   const [transitionReady, setTransitionReady] = useState(false);
+  const [toggleShortcut, setToggleShortcut] = useState<string | undefined>(undefined);
+  const railRef = useRef<HTMLElement>(null);
 
   const workspacesQ = useQuery({
     queryKey: ["workspaces"],
@@ -127,6 +133,32 @@ export function AppShell({
     remembered.collapsed = sidebarCollapsed;
     window.localStorage.setItem("spawn.sidebar.collapsed", String(sidebarCollapsed));
   }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    // ⌘S opens and closes the rail as its own button does, from anywhere the
+    // focus is, a terminal included (`isSidebarToggleChord` says why that
+    // takes nothing from one). Only the rail: on the narrow layout the
+    // sidebar is a drawer, which is a dialog and has its own way out. Never
+    // under a dialog, menu or sheet. In the capture phase, so a surface that
+    // stops the press on its way down cannot keep the browser's Save dialog.
+    const apple = detectAppleModifiers();
+    if (!apple) return;
+    setToggleShortcut("Meta+S");
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isSidebarToggleChord(event, { apple })) return;
+      const rail = railRef.current;
+      if (!rail || rail.getClientRects().length === 0) return;
+      if (document.querySelector(OPEN_OVERLAY)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      // Held down, the key repeats: the Save dialog stays suppressed, but
+      // the sidebar moves once per press rather than flickering.
+      if (event.repeat) return;
+      setSidebarCollapsed((value) => !value);
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   useEffect(() => {
     // Reading the route is intentional: the drawer must close even when the
@@ -184,6 +216,7 @@ export function AppShell({
     <div className="@container/shell min-h-vv bg-shell">
       <div className="flex min-h-vv">
         <aside
+          ref={railRef}
           data-collapsed={sidebarCollapsed}
           style={{
             width: sidebarCollapsed
@@ -206,6 +239,7 @@ export function AppShell({
             pathname={pathname}
             collapsed={sidebarCollapsed}
             onToggle={() => setSidebarCollapsed((value) => !value)}
+            toggleShortcut={toggleShortcut}
           />
           {!sidebarCollapsed && (
             <button
