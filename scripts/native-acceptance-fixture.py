@@ -36,6 +36,9 @@ MAX_LIFECYCLE_EVENTS = 32
 # log line (measured 2026-09-22: launched 13:05:04, first line 13:05:39,
 # registered 13:05:40). A 45-second registration deadline left five seconds
 # of margin and failed three of four runs that day with an empty daemon.log.
+# The native runner's FIXTURE_START_TIMEOUT_SECONDS
+# (scripts/native-acceptance/run-native-acceptance.py) must stay longer than
+# both of these; scripts/native-acceptance/test-native-runner.py checks it.
 DAEMON_REGISTRATION_SECONDS = 180
 PROVISION_TIMEOUT_SECONDS = 240
 CONTROL_TRACE_PATHS = frozenset(

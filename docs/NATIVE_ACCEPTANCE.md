@@ -177,7 +177,10 @@ Fixture preparation starts the API and relay and copies the exact daemon/worker
 pair. Its authenticated build configuration contains the run, candidate and ICE
 configuration, without requiring live accounts or sessions. After compilation,
 emulator boot and app installation, the runner activates the daemon and sessions
-once and waits up to 90 seconds for readiness. It checks process liveness and
+once and waits up to 300 seconds for readiness, longer than the fixture's own
+240-second provisioning limit, so a slow start that the fixture still accepts
+is not cut off and a fixture that misses its deadlines reports its own failure
+first. It checks process liveness and
 fresh API host/session readiness before launching the app. Unexpected daemon or
 relay exits permanently fail the run and produce timestamped diagnostics; the
 fixture never restarts a failed process to obtain passing evidence. This keeps
