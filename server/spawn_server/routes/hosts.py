@@ -66,6 +66,7 @@ def _to_out(host: Host, session_count: int, *, now: datetime | None = None) -> s
         ),
         session_count=session_count,
         supports_account_chains=host.supports_account_chains,
+        reliable_exit_reports_since=host.reliable_exit_reports_since,
         cpu_cores=host.cpu_cores,
         cpu_physical_cores=host.cpu_physical_cores,
         cpu_model=host.cpu_model,

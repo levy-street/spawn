@@ -103,26 +103,35 @@ pub async fn reset(args: ResetArgs, explicit_config: bool) -> Result<()> {
     let mut terminated = 0usize;
     for (dir, id) in workers {
         let _guard = ConfigDirGuard::set(&dir);
-        if let Ok(Some(launched)) = crate::worker_backend::adopt(id).await {
-            let lifecycle = launched.handle.lifecycle();
-            let _ = lifecycle
-                .shutdown(spawnd::sessiond::wire::LifecycleSignal::Term)
-                .await;
-            let mut gone = false;
-            for _ in 0..15 {
-                if !crate::worker_backend::socket_exists(id) {
-                    gone = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let launched = match crate::worker_backend::adopt(id).await {
+            Ok(Some(crate::worker_backend::Adopted::Running(launched))) => launched,
+            // Its session had already ended; handing over the exit (or
+            // failing to) was the last thing its worker had to do, and it
+            // leaves now.
+            Ok(Some(crate::worker_backend::Adopted::Exited(_))) => {
+                terminated += 1;
+                continue;
             }
-            if !gone {
-                let _ = lifecycle
-                    .shutdown(spawnd::sessiond::wire::LifecycleSignal::Kill)
-                    .await;
+            _ => continue,
+        };
+        let lifecycle = launched.handle.lifecycle();
+        let _ = lifecycle
+            .shutdown(spawnd::sessiond::wire::LifecycleSignal::Term)
+            .await;
+        let mut gone = false;
+        for _ in 0..15 {
+            if !crate::worker_backend::socket_exists(id) {
+                gone = true;
+                break;
             }
-            terminated += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        if !gone {
+            let _ = lifecycle
+                .shutdown(spawnd::sessiond::wire::LifecycleSignal::Kill)
+                .await;
+        }
+        terminated += 1;
     }
     println!("spawn: terminated {terminated} session worker(s).");
 

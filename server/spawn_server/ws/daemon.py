@@ -357,6 +357,15 @@ async def _prepare_host_activation(
     # even if an older build reconnects later.
     if registration.get("supports_account_chains") is True:
         values["supports_account_chains"] = True
+    # Describes the daemon registering now, and since when the host has had
+    # one like it without a break: a session started before that may have
+    # ended under a daemon that lost its exit, so its row proves nothing.
+    # An older build, or a rollback, clears it.
+    values["reliable_exit_reports_since"] = (
+        current.reliable_exit_reports_since or _utcnow()
+        if registration.get("reliable_exit_reports") is True
+        else None
+    )
     result = await session.execute(
         update(Host)
         .where(
@@ -2441,6 +2450,11 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                         registered_payload = {
                             "type": "registered",
                             "host_id": host.id,
+                            # A `late` session.exit is applied to a running
+                            # row only, so the daemon may send one again
+                            # (`exit_reports.rs`); without this word it never
+                            # sends a report twice.
+                            "late_exit_reports": True,
                             "account_id": host.owner_user_id,
                             "browser_device_ids": await _live_browser_device_ids(host.id),
                             "browser_pins": await _live_browser_pins(host.id),
@@ -2790,6 +2804,14 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                     exit_shape_valid = (
                         code is None or isinstance(code, int) and not isinstance(code, bool)
                     ) and (sig is None or isinstance(sig, str))
+                    # A report the daemon kept rather than sent on its live
+                    # connection the moment the process ended, or is sending
+                    # again because no heartbeat answer confirmed it before
+                    # that connection ended (`exit_reports.rs`). It counts
+                    # only against a row still "running": a repeat of one
+                    # already handled, or an earlier run's reaching a row
+                    # restarted since, changes nothing at all.
+                    late = obj.get("late") is True
                     if sid is not None and exit_shape_valid:
                         durable_owner = False
                         exited = False
@@ -2799,7 +2821,11 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                         async with _bounded_host_ownership_session() as session:
                             durable_owner = await _lock_durable_host_owner(session, conn)
                             session_row = await session.get(Session, sid) if durable_owner else None
-                            if session_row is not None and session_row.host_id == host.id:
+                            if (
+                                session_row is not None
+                                and session_row.host_id == host.id
+                                and (not late or session_row.status == "running")
+                            ):
                                 # Read before the write, which nulls it. This
                                 # is what lets the alert name the agent that
                                 # went down with the session.
@@ -2864,6 +2890,11 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                         if rejected_owner:
                             await _close_daemon_consistency_failure(conn)
                             break
+                        if late and not exited:
+                            # No write, alert, count or event, and the
+                            # session's routing is left as it is: it may be
+                            # the new run's.
+                            continue
                         published = not exited or await _publish_session_event_if_owner(
                             conn,
                             sid,

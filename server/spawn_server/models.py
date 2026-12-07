@@ -479,6 +479,13 @@ class Host(Base):
     # hostile server cannot steer admission onto the weaker rail. Ratchets up
     # only — an old build reconnecting must not reopen the retired path.
     supports_account_chains: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Since when this host's daemon has reported every session exit it sees,
+    # whatever control connection the session started on (daemon
+    # `exit_reports.rs`): set by the first registration that says so, kept
+    # while each one does, cleared by any that does not (an older build).
+    reliable_exit_reports_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # Nullable only for hosts created before the 0017 pairing migration. Every
     # new device-code approval stores an immutable Ed25519 pin here.
     host_key_algorithm: Mapped[str | None] = mapped_column(String(16), nullable=True)

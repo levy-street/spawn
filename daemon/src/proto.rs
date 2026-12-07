@@ -301,6 +301,11 @@ pub enum Outbound {
         supports_account_chains: bool,
         supports_device_connections: bool,
         supports_support_log: bool,
+        /// Every exit of a session this daemon sees end reaches the server,
+        /// whatever control connection the session started on
+        /// (`exit_reports`), save the cases `daemon/CLAUDE.md` names under
+        /// "Session exits". Old servers ignore the unknown field.
+        reliable_exit_reports: bool,
     },
     /// The keepalive, optionally carrying two meter readings. Buckets, never
     /// percentages: see `host_metrics` for why the server is given a coarse
@@ -336,6 +341,12 @@ pub enum Outbound {
         session_id: Uuid,
         exit_code: Option<i32>,
         signal: Option<String>,
+        /// Not sent on the live connection the moment the process ended: sent
+        /// after a later registration, possibly again (`exit_reports`). The
+        /// server applies a late report only to a row still `running`. Absent
+        /// otherwise, so the frame is the one every daemon sent before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        late: bool,
     },
     #[serde(rename = "session.started")]
     SessionStarted { session_id: Uuid, pid: u32 },
@@ -503,6 +514,12 @@ pub enum Inbound {
         /// owner, subtract-only here; a wrong value can only DENY, never grant.
         #[serde(default)]
         revoked_browser_keys: Option<Vec<String>>,
+        /// The server applies a `late` exit report to a row still `running`
+        /// only, so a repeat changes nothing there. An older server omits it
+        /// and applies a repeat in full: it is sent no report twice
+        /// (`exit_reports`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        late_exit_reports: bool,
     },
     #[serde(rename = "host.support_log_consent")]
     HostSupportLogConsent {
@@ -904,10 +921,12 @@ mod daemon_update_wire_tests {
             supports_account_chains: true,
             supports_device_connections: true,
             supports_support_log: true,
+            reliable_exit_reports: true,
         })
         .unwrap();
         assert_eq!(value["type"], "register");
         assert_eq!(value["supports_support_log"], true);
+        assert_eq!(value["reliable_exit_reports"], true);
         assert_eq!(value["daemon_tree"], "a".repeat(40));
         assert_eq!(value["self_update"], true);
         assert!(value["self_update_blocked"].is_null());
@@ -932,6 +951,7 @@ mod daemon_update_wire_tests {
             supports_account_chains: true,
             supports_device_connections: true,
             supports_support_log: true,
+            reliable_exit_reports: true,
         })
         .unwrap();
         assert!(without_tree.get("daemon_tree").is_none());

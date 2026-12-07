@@ -2427,7 +2427,6 @@ pub(super) mod tests {
         // peer cleanup. A channel that arrived in that gap closes silently.
         let (old, _commands) = crate::rtc::tests::insert_test_worker(&registry, id);
         let (exit, exited) = tokio::sync::oneshot::channel();
-        let (exit_sink, _old_exits) = mpsc::channel(2);
         drop(exit);
         let peers = rtc.peers.lock().await;
         let removal = crate::run::spawn_exit_forwarder(
@@ -2436,7 +2435,6 @@ pub(super) mod tests {
             exited,
             registry.clone(),
             rtc.clone(),
-            exit_sink,
         );
         tokio::pin!(removal);
         assert!(futures_util::poll!(&mut removal).is_pending());
@@ -2901,14 +2899,12 @@ pub(super) mod tests {
             .await;
         let generation = registry.binding_for(exiting).unwrap().generation();
         let (exit_tx, exit_rx) = oneshot::channel::<crate::pty::ExitReason>();
-        let (out_tx, _out_rx) = mpsc::channel(64);
         let exit = tokio::spawn(crate::run::spawn_exit_forwarder(
             exiting,
             generation,
             exit_rx,
             registry.clone(),
             sessions.clone(),
-            out_tx,
         ));
         drop(exit_tx);
         tokio::time::timeout(

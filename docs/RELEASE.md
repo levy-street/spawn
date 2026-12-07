@@ -1760,6 +1760,11 @@ enabling this storage. The spawnd.dev deployment has had this storage on since
 `server/.env`, which is not in this repository); a rebuilt host needs the
 directory and the setting again.
 
+The reliable exit reports migration (0073) adds the nullable
+`hosts.reliable_exit_reports_since` column. Old server code never names it, and
+the server that ships with it writes it at registration, after the migration
+has run.
+
 With the server's settings, run `python -m spawn_server.support_log_cli accounts`
 from the server directory to see accounts with sharing on. Use `collect` with
 the account, host, reason and operator label to queue one request. Use `status`

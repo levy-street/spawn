@@ -95,8 +95,8 @@ The daemon control frames implemented in `daemon/src/proto.rs` are:
 
 | Direction | Frames |
 | --- | --- |
-| daemon → server | `register` (`existing_sessions`, optional `spec`, `supports_support_log:true`), `host.heartbeat` (optional `cpu_bucket`/`mem_bucket`), `host.pong`, `session.started`, `session.exit`, `session.activity`, `session.input_activity`, `session.foreground`, `host.agents.check_result`, `host.agents.install_result`, `rtc.answer`, `rtc.candidate`, `rtc.status`, `error` |
-| server → daemon | `registered` (ordinary trust data), `host.support_log_consent`, `support_log.collect`, `host.browser_pins`, `host.heartbeat`, `host.ping`, `host.agents.check`, `host.agents.install`, `session.create`, `session.restart`, `session.kill`, `rtc.offer`, `rtc.candidate`, `rtc.close` |
+| daemon → server | `register` (`existing_sessions`, optional `spec`, `supports_support_log:true`, `reliable_exit_reports:true`), `host.heartbeat` (optional `cpu_bucket`/`mem_bucket`), `host.pong`, `session.started`, `session.exit` (`late: true` when sent after a later registration, applied only to a row still `running`; a daemon sends no exit twice to a server whose `registered` lacks `late_exit_reports`), `session.activity`, `session.input_activity`, `session.foreground`, `host.agents.check_result`, `host.agents.install_result`, `rtc.answer`, `rtc.candidate`, `rtc.status`, `error` |
+| server → daemon | `registered` (ordinary trust data, `late_exit_reports:true`), `host.support_log_consent`, `support_log.collect`, `host.browser_pins`, `host.heartbeat`, `host.ping`, `host.agents.check`, `host.agents.install`, `session.create`, `session.restart`, `session.kill`, `rtc.offer`, `rtc.candidate`, `rtc.close` |
 
 Every `rtc.status` the daemon sends with `failed` or `unavailable` carries a
 `code`, one word from a fixed list (`RTC_STATUS_CODES` in `daemon/src/rtc.rs`:
@@ -117,6 +117,25 @@ is on its own copy of the list (`DAEMON_RTC_STATUS_CODES` in
 `ws/host_signal.py`), and its own answers to an offer carry `host_offline`
 (no daemon holds the host) or `capacity` (a binding cap reached). A peer that
 does not know the field ignores it.
+
+A daemon declaring `reliable_exit_reports: true` delivers every session exit
+it sees whatever control connection the session started on, sending one again
+marked `late` when no heartbeat answer confirmed it (applied only to a row
+still `running`). `GET /api/hosts` carries `reliable_exit_reports_since`, the
+first registration that declared it without a break since, null for an older
+daemon. A session started since then that the server lists as running while
+its host answers `session_not_running` was most likely lost. It was in fact
+ended when the daemon restarted (a self-update, a crash, a service restart)
+while holding a report the server had not yet been shown to have handled; when
+the daemon was not running for more than the worker's 60-second linger as the
+session ended; when the exit could not be read at adoption; when the report
+went out on a connection that ended before confirming it and the next server
+did not take late reports (a rollback); when the daemon's credentials changed
+to another host or server address while it held the report; or when the
+256-report or 24-hour
+bound dropped the report (both times count only while the machine is awake, on
+Linux and macOS). Acting on it can therefore, rarely, bring back a shell
+someone ended. Web and phone do not read it yet.
 
 With storage ready, the pump alone sends support frames to hosts declaring
 `supports_support_log: true`. After ordinary `registered`, it sends the

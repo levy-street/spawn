@@ -1050,6 +1050,22 @@ class HostOut(BaseModel):
     # Mesh R9: true once this host's daemon validates account-scoped chains;
     # the legacy per-host device-endorsement path is refused for such hosts.
     supports_account_chains: bool = False
+    # Set while the host's daemon reports every session exit it sees, whatever
+    # control connection the session started on: the first registration that
+    # said so without a break since. None for an older daemon. A session
+    # started at or after it that this server lists as running, while its host
+    # says it does not run it, was most likely lost. It was in fact ended when
+    # the daemon restarted (a self-update, a crash, a service restart) while
+    # holding a report the server had not yet been shown to have handled; when
+    # the daemon was not running for more than the worker's 60-second linger as
+    # the session ended; when the exit could not be read at adoption; when the
+    # report went out on a connection that ended before confirming it and the
+    # next server did not take late reports (a rollback); when the daemon's
+    # credentials changed to another host or server address while it held the
+    # report; or when the 256-report or 24-hour bound dropped the report (both times count only
+    # while the machine is awake, on Linux and macOS). Acting on it can
+    # therefore, rarely, bring back a shell someone ended.
+    reliable_exit_reports_since: datetime | None = None
     # Capacity. Every field is optional and stays None for a daemon that
     # predates telemetry or runs with SPAWND_NO_TELEMETRY — the UI draws no
     # meter rather than an empty one, which is a different statement.

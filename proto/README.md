@@ -516,6 +516,7 @@ not to need one.
  "arch": "x86_64",
  "version": "0.1.0",
  "existing_sessions": ["uuid", ...],
+ "reliable_exit_reports": true,
  "spec": {"cpu_cores": 64,
           "cpu_physical_cores": 32,
           "cpu_model": "AMD Ryzen Threadripper",
@@ -529,7 +530,8 @@ not to need one.
 {"type": "session.exit",
  "session_id": "uuid",
  "exit_code": 0,
- "signal": null}
+ "signal": null,
+ "late": true}
 
 {"type": "session.started",
  "session_id": "uuid",
@@ -541,6 +543,24 @@ not to need one.
 
 {"type": "session.foreground", "session_id": "uuid", "command": "claude"}
 ```
+
+`reliable_exit_reports: true` says the daemon delivers every session exit it
+sees whatever control connection the session started on (`session.exit`
+below). The server records the first registration that said so without a break
+since as `reliable_exit_reports_since` on `GET /api/hosts`, null for an older
+daemon. A session started since then that the server lists as running while
+its host answers `session_not_running` was most likely lost. It was in fact
+ended when the daemon restarted (a self-update, a crash, a service restart)
+while holding a report the server had not yet been shown to have handled; when
+the daemon was not running for more than the worker's 60-second linger as the
+session ended; when the exit could not be read at adoption; when the report
+went out on a connection that ended before confirming it and the next server
+did not take late reports (a rollback); when the daemon's credentials changed
+to another host or server address while it held the report; or when the
+256-report or 24-hour
+bound dropped the report (both times count only while the machine is awake, on
+Linux and macOS). Acting on it can therefore, rarely, bring back a shell
+someone ended.
 
 `existing_sessions` lists the session workers still running on the host,
 including those a restarted daemon adopted (`docs/SESSIOND.md`). Routing is
@@ -557,6 +577,24 @@ missing row may be a window created since the backup a database was restored
 from. That is all a restore is protected against: a restored row that says
 `killed`, or names another host, is acted on as written, even if the window
 was restarted or moved back after the backup.
+
+`session.exit` goes out on whatever control connection the daemon has when
+the session's process ends, once that connection's registration is
+acknowledged, and the daemon keeps it until the server has answered a
+`host.heartbeat` queued after it: the server handles a connection's frames in
+order and answers a heartbeat after the frames before it, so that answer says
+the exit was handled. One that could not go out at once goes later with `late: true`; the field is
+absent otherwise. With no connection, a registration not yet acknowledged, or
+a connection that ended before that answer, it goes after the next
+acknowledged registration. With a full outgoing queue it is retried on the
+same connection at each heartbeat, 30 seconds apart, until the queue has room. A server applies a late exit only to a row still
+`running`, so a repeat, or an earlier run's exit reaching a restarted row,
+changes nothing. It says so with `late_exit_reports: true` in `registered`; to
+a server that does not, the daemon sends no exit twice, and one that never
+went out goes once without `late`. A launch that fails (`signal`
+`spawn_failed…`) is sent at once on the connection the launch came on, never
+late and never kept. At most 256 exits are kept, the oldest dropped first,
+none for more than 24 hours, in the daemon's memory only.
 
 Both activity frames are daemon-throttled metadata signals. They contain no
 terminal bytes: `session.activity` records meaningful PTY output timing, while
@@ -660,6 +698,7 @@ error detail is not placed on the signaling websocket.
 ```json
 {"type": "registered",
  "host_id": "uuid",
+ "late_exit_reports": true,
  "account_id": "uuid",
  "browser_device_ids": ["uuid", ...],
  "browser_pins": [{
@@ -720,7 +759,9 @@ error detail is not placed on the signaling websocket.
 ```
 
 `registered` carries the authoritative live browser-device set and the full
-pin records for initial reconciliation. `host.browser_pins` pushes the same
+pin records for initial reconciliation. `late_exit_reports: true` says this
+server applies a `late` `session.exit` to a running row only (above); an
+older server omits it. `host.browser_pins` pushes the same
 state after a pin change; additions are still accepted only when their
 endorsement verifies against a key the daemon already pins, while absence from
 `browser_device_ids` drives revocation. The fields are optional on decode; a
