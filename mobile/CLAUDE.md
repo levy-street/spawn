@@ -249,6 +249,26 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   The interrupted-upload case holds its source after the first transmitted chunk
   until measured background retirement; releasing that source must not resume the
   old upload. A slow OS transition cannot accidentally complete the test upload.
+- A terminal whose host answers `session_not_running` while the server's row
+  says `running` shows "This session is no longer running on <host>". The
+  terminal screen restarts it by itself, through the menu's Restart, once,
+  when the host refused the very run the row names, the host is online and
+  its `reliable_exit_reports_since` is at or before the session's
+  `started_at`, the run is at least 15 seconds old (a run lost younger than
+  that shows the notice and is never restarted by itself; there is no timer),
+  the app is in the foreground on that screen, this phone has
+  not done so for the session in ten minutes
+  (`data/stores/lost-session-restarts.ts`, AsyncStorage, kept a day), and the
+  row fetched again (`useSessionRecheck`) still says `running` with the same
+  start time. The restart names that run (`expected_started_at`); the
+  server's 409 `restart_conflict` means another device got there first. Any
+  failure of an automatic restart shows nothing. An agent it brings back does
+  not raise the keyboard. The
+  rule is one pure function,
+  `data/selectors/lost-session-restart.ts`, with its switch
+  `LOST_SESSION_RESTARTS`; `components/terminal-ui/lost-session-restart.ts`
+  only acts on it. The browser has the same rule and numbers. Otherwise the
+  notice and Restart show as before.
 
 ## Account settings
 

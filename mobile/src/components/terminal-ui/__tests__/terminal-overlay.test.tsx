@@ -1,6 +1,8 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react-native";
 import * as Linking from "expo-linking";
+import { AppState } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
+import type { AgentRestartResult } from "@/components/launcher/agent-restart";
 import { LAUNCH_FOCUS_DELAY_MS } from "@/components/terminal-ui/launch-focus";
 import { resetPinnedCommandsCache } from "@/components/terminal-ui/pinned-commands";
 import {
@@ -13,6 +15,8 @@ import {
 import { TerminalOverlay } from "@/components/terminal-ui/terminal-overlay";
 import type { HostOut } from "@/data/api/schemas/hosts";
 import type { SessionOut } from "@/data/api/schemas/sessions";
+import { resetLostSessionRestartsCache } from "@/data/stores/lost-session-restarts";
+import type { AgentDef } from "@/data/types/domain";
 import type { DisplayControlState } from "@/terminal/transport/types";
 import { ThemeProvider } from "@/theme";
 
@@ -170,6 +174,7 @@ interface MockSurfaceProps {
   onTransport?: (transport: unknown) => void;
   onStateChange?: (state: "connecting" | "ready" | "failed") => void;
   onError?: (error: { code: string; message: string; retryable: boolean }) => void;
+  onAttachResult?: (notRunning: boolean) => void;
 }
 
 let mockTerminalSurfaceProps: MockSurfaceProps = {};
@@ -258,8 +263,11 @@ const host: HostOut = {
 
 interface OverlayOverrides {
   focused?: boolean;
+  host?: HostOut;
   onDismiss?: () => void;
   onKill?: () => Promise<void>;
+  onRecheck?: () => Promise<SessionOut | null>;
+  onRestart?: (expectedStartedAt?: string) => Promise<AgentRestartResult>;
 }
 
 async function renderOverlay(overrides: boolean | OverlayOverrides = false) {
@@ -275,14 +283,18 @@ async function renderOverlay(overrides: boolean | OverlayOverrides = false) {
       <ThemeProvider>
         <TerminalOverlay
           focused={options.focused ?? false}
-          host={host}
+          host={options.host ?? host}
           onDismiss={options.onDismiss ?? jest.fn()}
           onKill={options.onKill ?? jest.fn(async () => undefined)}
+          onRecheck={options.onRecheck ?? jest.fn(async () => null)}
           onRename={jest.fn(async () => undefined)}
-          onRestart={jest.fn(async () => ({
-            kind: "restarted" as const,
-            plan: { kind: "shell" as const },
-          }))}
+          onRestart={
+            options.onRestart ??
+            jest.fn(async () => ({
+              kind: "restarted" as const,
+              plan: { kind: "shell" as const },
+            }))
+          }
           session={session}
         />
       </ThemeProvider>
@@ -317,6 +329,7 @@ describe("a window that moves to another host while its terminal is open", () =>
             host={current}
             onDismiss={jest.fn()}
             onKill={jest.fn(async () => undefined)}
+            onRecheck={jest.fn(async () => null)}
             onRename={jest.fn(async () => undefined)}
             onRestart={jest.fn(async () => ({
               kind: "restarted" as const,
@@ -366,6 +379,7 @@ describe("Retry and the display", () => {
           host={current}
           onDismiss={jest.fn()}
           onKill={jest.fn(async () => undefined)}
+          onRecheck={jest.fn(async () => null)}
           onRename={jest.fn(async () => undefined)}
           onRestart={jest.fn(async () => ({
             kind: "restarted" as const,
@@ -724,5 +738,84 @@ describe("device approval ceremony", () => {
     await act(() => mockTerminalSurfaceProps.onError?.(untrustedError));
     await act(() => mockApprovalOverlayProps.onDismiss?.());
     expect(screen.queryByTestId("mock-device-approval-overlay")).toBeNull();
+  });
+});
+
+describe("a restart this screen makes by itself", () => {
+  // The host's daemon has reported every exit since before the session started.
+  const reliableHost: HostOut = { ...host, reliable_exit_reports_since: "2026-08-21T00:00:00Z" };
+  const initialState = AppState.currentState;
+  const agentPlan = {
+    plan: {
+      kind: "agent" as const,
+      agent: { name: "Codex" } as AgentDef,
+      command: "codex resume",
+      resumes: true,
+    },
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.clearAllMocks();
+    resetLostSessionRestartsCache();
+    mockTerminalSurfaceProps = {};
+    mockHeaderProps = {};
+    mockLaunchResult = null;
+    mockKeyboard.visible = false;
+    AppState.currentState = "active";
+  });
+
+  afterEach(() => {
+    AppState.currentState = initialState;
+    resetLostSessionRestartsCache();
+    jest.useRealTimers();
+  });
+
+  test("a failure shows nothing when it restarted by itself, and as before when pressed", async () => {
+    const onRestart = jest.fn(async (): Promise<AgentRestartResult> => {
+      throw new Error("host daemon is offline");
+    });
+    await renderOverlay({
+      focused: true,
+      host: reliableHost,
+      onRecheck: jest.fn(async () => session),
+      onRestart,
+    });
+    await act(() => mockTerminalSurfaceProps.onAttachResult?.(true));
+    await waitFor(() => expect(onRestart).toHaveBeenCalledWith(session.started_at));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockSetNotice).not.toHaveBeenCalledWith("host daemon is offline");
+
+    await act(async () => mockHeaderProps.onRestart?.());
+    expect(onRestart).toHaveBeenLastCalledWith(undefined);
+    expect(mockSetNotice).toHaveBeenCalledWith("host daemon is offline");
+  });
+
+  test("its agent's launch, typed or not, never quiets the next launch's keyboard", async () => {
+    const onRestart = jest.fn(async () => agentPlan);
+    await renderOverlay({
+      focused: true,
+      host: reliableHost,
+      onRecheck: jest.fn(async () => session),
+      onRestart,
+    });
+    await act(() => mockTerminalSurfaceProps.onAttachResult?.(true));
+    await waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // The fresh surface's transport carries the launch.
+    await act(() => mockTerminalSurfaceProps.onTransport?.({ on: () => () => undefined }));
+    // That launch is dropped rather than typed.
+    await act(() => mockLaunchResult?.({ status: "stale" }));
+    // A later launch on this screen raises the keyboard as any launch does.
+    mockFocus.mockClear();
+    await act(() => mockLaunchResult?.({ status: "sent" }));
+    await act(async () => {
+      jest.advanceTimersByTime(LAUNCH_FOCUS_DELAY_MS);
+    });
+    expect(mockFocus).toHaveBeenCalledTimes(1);
   });
 });

@@ -23,6 +23,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -1723,12 +1724,27 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     socket.sessionNotRunning && sessionIdentityQuery.data?.status === "running"
       ? `This session is no longer running on ${hostIdentityQuery.data?.name ?? sessionIdentityQuery.data.host_name ?? "this host"}.`
       : null;
+  // Which run the host refused: the row this terminal attached with, which
+  // can be older than the row a pane holds (nothing refreshes it on a new
+  // start). A refusal counts only for the run it was given for.
+  const refusedHostId = notRunningNotice ? (sessionIdentityQuery.data?.host_id ?? null) : null;
+  const refusedStartedAt = notRunningNotice
+    ? (sessionIdentityQuery.data?.started_at ?? null)
+    : null;
+  const notRunningRun = useMemo(
+    () =>
+      refusedHostId && refusedStartedAt
+        ? { hostId: refusedHostId, startedAt: refusedStartedAt }
+        : null,
+    [refusedHostId, refusedStartedAt],
+  );
   const onConnectionInfoRef = useRef(onConnectionInfo);
   onConnectionInfoRef.current = onConnectionInfo;
   useEffect(() => {
     onConnectionInfoRef.current?.({
       socketState: socket.state,
       notRunningNotice,
+      notRunningRun,
       v3: socket.v3,
       dcOpen: socket.dcOpen,
       signedRtcRefusal: socket.signedRtcRefusal,
@@ -1740,6 +1756,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
   }, [
     socket.state,
     notRunningNotice,
+    notRunningRun,
     socket.v3,
     socket.dcOpen,
     socket.signedRtcRefusal,

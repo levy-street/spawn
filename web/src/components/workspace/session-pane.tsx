@@ -37,10 +37,12 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { SessionStatusDot } from "@/components/ui/status";
+import { useLostSessionRestart } from "@/hooks/useLostSessionRestart";
 import { usePendingLaunchDrain } from "@/hooks/usePendingLaunchDrain";
 import { agents as agentsApi, type Host, hosts, type Session, sessions } from "@/lib/api";
 import { askWindowHost } from "@/lib/conversation-inspect";
 import { highlightStore, useHighlightedSession } from "@/lib/highlight-store";
+import { isRestartConflict } from "@/lib/lost-session-restart";
 import { toggleSessionMuted, useSessionMuted } from "@/lib/notify-prefs";
 import { sessionAtShell, sessionOwnName, sessionTitle, sessionTitleDetail } from "@/lib/sessions";
 import { cn } from "@/lib/utils";
@@ -184,6 +186,9 @@ export function SessionPane({
   // Restart brings the window back as what it was opened as: a shell, or its
   // agent back in the same conversation. The session is restarted and the
   // agent's resume command queued for the fresh shell (`agent-restart.ts`).
+  // A restart the window made by itself leaves focus where it was: the
+  // person may be typing in another pane.
+  const autoRestartRef = useRef<{ expectedStartedAt: string } | null>(null);
   const restartM = useMutation({
     mutationFn: async () => {
       if (!session) throw new Error("This session no longer exists.");
@@ -200,8 +205,13 @@ export function SessionPane({
           const saved = await sessions.update(sessionId, { agent_session_id: conversationId });
           writeSessionToCache(queryClient, saved);
         },
+        // An automatic restart names the run it means and leaves focus be.
+        focus: autoRestartRef.current === null,
         restart: async () => {
-          const saved = await sessions.restart(sessionId);
+          const saved = await sessions.restart(
+            sessionId,
+            autoRestartRef.current?.expectedStartedAt,
+          );
           writeSessionToCache(queryClient, saved);
           return saved;
         },
@@ -210,9 +220,21 @@ export function SessionPane({
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["sessions"] });
       onError(null);
-      requestAnimationFrame(() => getHandle()?.focus());
+      if (!autoRestartRef.current) requestAnimationFrame(() => getHandle()?.focus());
     },
-    onError: (error) => onError(String(error)),
+    onSettled: () => {
+      autoRestartRef.current = null;
+    },
+    onError: (error) => {
+      // A restart nobody pressed shows nothing when it fails: the notice and
+      // its Restart stay as they were. A 409 means another device restarted
+      // or moved it first, so the row is read again.
+      if (autoRestartRef.current) {
+        if (isRestartConflict(error)) queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        return;
+      }
+      onError(String(error));
+    },
   });
   const closeM = useMutation({
     mutationFn: () => sessions.remove(sessionId),
@@ -223,6 +245,18 @@ export function SessionPane({
       onError(null);
     },
     onError: (error) => onError(String(error)),
+  });
+  // "No longer running on <host>": restarted by itself, once, when the host
+  // has most likely lost it (`hooks/useLostSessionRestart.ts`).
+  const watchLostSession = useLostSessionRestart({
+    session,
+    host: paneHost,
+    refusedRun: connInfo?.notRunningRun ?? null,
+    busy: restartM.isPending || closeM.isPending,
+    restart: (expectedStartedAt) => {
+      autoRestartRef.current = { expectedStartedAt };
+      restartM.mutate();
+    },
   });
 
   const closeSession = async () => {
@@ -538,7 +572,7 @@ export function SessionPane({
       </header>
 
       {session ? (
-        <div className="relative min-h-0 flex-1 @container/term">
+        <div ref={watchLostSession} className="relative min-h-0 flex-1 @container/term">
           <div ref={attach} className="size-full" />
           {agentNotice === "update_installed" &&
             session.status === "running" &&

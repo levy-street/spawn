@@ -92,6 +92,7 @@ jest.mock("@/data/queries/terminal", () => ({
   useKillTerminalSession: () => ({ mutateAsync: mockKill }),
   useRenameTerminalSession: () => ({ mutateAsync: jest.fn(async () => undefined) }),
   useRestartTerminalSession: () => ({ mutateAsync: jest.fn(async () => undefined) }),
+  useSessionRecheck: () => jest.fn(async () => null),
 }));
 
 const mockToast = {

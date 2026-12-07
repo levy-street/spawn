@@ -22,6 +22,7 @@ import { FontSizeSheet } from "@/components/terminal-ui/font-size-sheet";
 import { JumpToLatest } from "@/components/terminal-ui/jump-to-latest";
 import { useTerminalKeyboardHold } from "@/components/terminal-ui/keyboard-hold";
 import { useLaunchAutoFocus } from "@/components/terminal-ui/launch-focus";
+import { useLostSessionRestart } from "@/components/terminal-ui/lost-session-restart";
 import { usePinnedCommands } from "@/components/terminal-ui/pinned-commands";
 import { TerminalSearchBar } from "@/components/terminal-ui/search-bar";
 import { SelectionToolbar } from "@/components/terminal-ui/selection-toolbar";
@@ -83,8 +84,13 @@ export interface TerminalOverlayProps {
   onDismiss: () => void;
   onRename: (name: string) => Promise<void>;
   /** Restart the window as what it was opened as: a fresh shell, with the
-   *  agent's resume command queued for it. */
-  onRestart: () => Promise<AgentRestartResult>;
+   *  agent's resume command queued for it. `expectedStartedAt` names the run
+   *  meant; only a restart this screen makes by itself sends it. */
+  onRestart: (expectedStartedAt?: string) => Promise<AgentRestartResult>;
+  /** The session's row from the server again, never the cache; null when the
+   *  server no longer has it. Read just before a restart this screen makes by
+   *  itself (`lost-session-restart.ts`). */
+  onRecheck: () => Promise<SessionOut | null>;
   /** What restarting brings back, for the menu row. */
   restartDetail?: string;
   /** Agent definitions, for naming which agent's transcript this is. */
@@ -129,6 +135,7 @@ export function TerminalOverlay({
   onDismiss,
   onRename,
   onRestart,
+  onRecheck,
   restartDetail,
   agents = [],
   onKill,
@@ -228,6 +235,9 @@ export function TerminalOverlay({
   // right on it.
   const [agentNotice, setAgentNotice] = useState<AgentNotice | null>(null);
   const [restarting, setRestarting] = useState(false);
+  // The next launch typed here was queued by a restart this screen made by
+  // itself, and is typed without raising the keyboard.
+  const quietLaunchRef = useRef(false);
   // The window's current run — one worker on one host. A window moved to
   // another host keeps its id, and this screen follows it there with a fresh
   // surface on that host's connection rather than re-pointing the old one.
@@ -320,9 +330,13 @@ export function TerminalOverlay({
         hostIdentityPublicKey: host.host_public_key,
         foreground: () => foregroundRef.current,
         onResult: (result) => {
+          // Spent by whatever becomes of that launch, typed or not, so it can
+          // never quiet a later one.
+          const quiet = quietLaunchRef.current;
+          quietLaunchRef.current = false;
           if (result.status === "sent") {
             updateFollow({ type: "input-sent" });
-            armLaunchFocus();
+            if (!quiet) armLaunchFocus();
           }
           const notice = pendingLaunchNotice(result);
           if (notice) transfers.setNotice(notice);
@@ -457,11 +471,15 @@ export function TerminalOverlay({
    * restarted and the agent's resume command waits for the fresh shell, which
    * the transport has to be reopened for.
    */
-  const restartFromHere = (): void => {
+  const startRestart = (expectedStartedAt: string | null): void => {
     if (restarting) return;
     setRestarting(true);
-    void onRestart()
+    const automatic = expectedStartedAt !== null;
+    void onRestart(expectedStartedAt ?? undefined)
       .then((result) => {
+        // An automatic restart's agent comes back without raising the
+        // keyboard over what the person is reading.
+        quietLaunchRef.current = automatic && result.plan.kind === "agent";
         const agent = result.plan.kind === "agent" ? result.plan.agent.name : null;
         transfers.setNotice(
           agent
@@ -471,10 +489,31 @@ export function TerminalOverlay({
         reopen();
       })
       .catch((error: unknown) => {
+        // A restart nobody pressed reports nothing when it fails (another
+        // device got there first, the host went, the server erred): the
+        // notice and its Restart stay as they were.
+        if (automatic) return;
         transfers.setNotice(error instanceof Error ? error.message : "Session restart failed.");
       })
       .finally(() => setRestarting(false));
   };
+  const restartFromHere = (): void => startRestart(null);
+
+  // The host has answered that it does not run this run of the session.
+  const hostSaysNotRunning = refusedRun === run && host.id === session.host_id;
+  // "No longer running on <host>": restarted by itself, once, when the host
+  // has most likely lost it (`lost-session-restart.ts`). The refusal goes in
+  // tagged with the run it was for, whatever the row says now; the decision
+  // counts it only for that run.
+  useLostSessionRestart({
+    session,
+    host,
+    refusedRun: refusedRun ? { hostId: refusedRun.host, startedAt: refusedRun.start } : null,
+    focused,
+    busy: restarting || killConfirmVisible,
+    recheck: onRecheck,
+    restart: (expectedStartedAt) => startRestart(expectedStartedAt),
+  });
 
   const takeDisplayControl = (): void => {
     surfaceRef.current?.takeControl();
@@ -609,7 +648,7 @@ export function TerminalOverlay({
         <UploadProgressBar ratio={transfers.progressRatio} />
         <ConnectionStateOverlay
           notRunningNotice={
-            refusedRun === run && session.status === "running" && host.id === session.host_id
+            hostSaysNotRunning && session.status === "running"
               ? `This session is no longer running on ${host.name ?? session.host_name ?? "this host"}.`
               : null
           }

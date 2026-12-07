@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { SessionFilesAside, SessionFilesPanel } from "@/components/files/session-files-aside";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
 import { agentDisplayName } from "@/components/icons/AgentIcon";
@@ -34,10 +34,12 @@ import { Spinner } from "@/components/ui/spinner";
 import { SessionStatusDot } from "@/components/ui/status";
 import { restartSessionAgent } from "@/components/workspace/agent-restart";
 import { AgentSwitcher } from "@/components/workspace/agent-switcher";
+import { useLostSessionRestart } from "@/hooks/useLostSessionRestart";
 import { usePendingLaunchDrain } from "@/hooks/usePendingLaunchDrain";
 import {
   ApiError,
   agents as agentsApi,
+  hosts,
   type Session,
   sessions,
   type Workspace,
@@ -46,6 +48,7 @@ import {
 import { cachedListItem } from "@/lib/cached-list-item";
 import { askWindowHost } from "@/lib/conversation-inspect";
 import { remove as removeTile } from "@/lib/grid";
+import { isRestartConflict } from "@/lib/lost-session-restart";
 import { sessionAtShell, sessionTitle } from "@/lib/sessions";
 import { type LayoutV3, tabOfSession, withTabTiles } from "@/lib/tabs";
 import { cn } from "@/lib/utils";
@@ -123,6 +126,8 @@ export function SessionView({ sessionId }: { sessionId: string }) {
   });
   // The same restart the pane offers: the window comes back as what it was
   // opened as, its agent resumed in the same conversation where it can be.
+  // A restart the page made by itself leaves focus where it was.
+  const autoRestartRef = useRef<{ expectedStartedAt: string } | null>(null);
   const restartM = useMutation({
     mutationFn: async () => {
       if (!session) throw new Error("This session no longer exists.");
@@ -139,8 +144,13 @@ export function SessionView({ sessionId }: { sessionId: string }) {
           const saved = await sessions.update(sessionId, { agent_session_id: conversationId });
           updateSessionCaches(queryClient, saved);
         },
+        // An automatic restart names the run it means and leaves focus be.
+        focus: autoRestartRef.current === null,
         restart: async () => {
-          const saved = await sessions.restart(sessionId);
+          const saved = await sessions.restart(
+            sessionId,
+            autoRestartRef.current?.expectedStartedAt,
+          );
           updateSessionCaches(queryClient, saved);
           return saved;
         },
@@ -149,9 +159,21 @@ export function SessionView({ sessionId }: { sessionId: string }) {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["sessions"] });
       setErrorMessage(null);
-      requestAnimationFrame(() => getHandle()?.focus());
+      if (!autoRestartRef.current) requestAnimationFrame(() => getHandle()?.focus());
     },
-    onError: (error) => setErrorMessage(String(error)),
+    onSettled: () => {
+      autoRestartRef.current = null;
+    },
+    onError: (error) => {
+      // A restart nobody pressed shows nothing when it fails: the notice and
+      // its Restart stay as they were. A 409 means another device restarted
+      // or moved it first, so the row is read again.
+      if (autoRestartRef.current) {
+        if (isRestartConflict(error)) queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        return;
+      }
+      setErrorMessage(String(error));
+    },
   });
 
   // A command a restart queued for the fresh shell is typed the moment that
@@ -213,6 +235,19 @@ export function SessionView({ sessionId }: { sessionId: string }) {
       router.replace(memberWorkspace ? `/w/${memberWorkspace.id}` : "/");
     },
     onError: (error) => setErrorMessage(String(error)),
+  });
+  // "No longer running on <host>": restarted by itself, once, when the host
+  // has most likely lost it (`hooks/useLostSessionRestart.ts`).
+  const hostsQ = useQuery({ queryKey: ["hosts"], queryFn: hosts.list, staleTime: 30_000 });
+  const watchLostSession = useLostSessionRestart({
+    session,
+    host: hostsQ.data?.find((host) => host.id === session?.host_id) ?? null,
+    refusedRun: connInfo?.notRunningRun ?? null,
+    busy: restartM.isPending || closeM.isPending,
+    restart: (expectedStartedAt) => {
+      autoRestartRef.current = { expectedStartedAt };
+      restartM.mutate();
+    },
   });
 
   const closeSession = async () => {
@@ -387,7 +422,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
       )}
 
       <div className="flex min-h-0 flex-1">
-        <div className="relative min-h-0 min-w-0 flex-1 @container/term">
+        <div ref={watchLostSession} className="relative min-h-0 min-w-0 flex-1 @container/term">
           <div ref={attach} className="size-full" />
           {agentNotice === "update_installed" &&
             session.status === "running" &&

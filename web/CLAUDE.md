@@ -230,6 +230,26 @@ from the catalogue. Every claim about spawnd survives a diff against
   answered held them the same way (#182). Any `fetchQuery` a connection waits
   on needs the same care.
   Read `docs/DEVICE_CONNECTIONS.md` before changing attachment or control rules.
+- A terminal whose host answers `session_not_running` while the server's row
+  says `running` shows "This session is no longer running on <host>". The
+  pane and the session page restart it by themselves, through the menu's
+  Restart, once, when the host refused the very run the row names (the
+  terminal reports which, `notRunningRun`), the host is online and its
+  `reliable_exit_reports_since` is at or before the session's `started_at`,
+  the run is at least 15 seconds old (a run lost younger than that shows the
+  notice and is never restarted by itself; there is no timer), the terminal
+  is on screen in the tab in front, this browser has not done so
+  for the session in ten minutes (`spawn.lostSessionRestarts` in local
+  storage, and in the page's memory when storage is refused, kept a day), and
+  the row fetched again still says `running` with the same start time. The
+  restart names that run (`expected_started_at`); the server's 409
+  `restart_conflict` means another device got there first. Any failure of an
+  automatic restart shows nothing. It leaves keyboard focus where it is, and so does typing an
+  agent's resume it queued (`launchTakesFocus`). The rule is one pure
+  function, `lib/lost-session-restart.ts`, with its switch
+  `LOST_SESSION_RESTARTS`; `hooks/useLostSessionRestart.ts` only acts on it.
+  The phone has the same rule and numbers. Otherwise the notice and Restart
+  show as before.
 
 ## Account settings
 

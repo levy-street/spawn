@@ -218,6 +218,7 @@ export async function restartSessionAgent({
   transcripts,
   doneAsking,
   recordConversation,
+  focus = true,
 }: {
   session: Session;
   agents: readonly Agent[];
@@ -238,6 +239,9 @@ export async function restartSessionAgent({
    *  other devices agree. Best effort, and only for an agent SPAWN D launches
    *  under an id. */
   recordConversation?: (conversationId: string) => Promise<unknown>;
+  /** False for a restart the window makes by itself: the agent's resume is
+   *  typed without taking keyboard focus (`launchTakesFocus`). */
+  focus?: boolean;
 }): Promise<AgentRestartResult> {
   const agent = sessionAgent(session, agents);
   let live: ConversationInspection | null = null;
@@ -299,7 +303,11 @@ export async function restartSessionAgent({
     const flagged = planAgentRestart(record, agents, live, onRecord, { codexNoDaemon: true });
     const codexNoDaemon =
       flagged.kind === "agent" && flagged.command !== plan.command ? flagged.command : null;
-    pendingLaunch.set(session.id, session.host_id, { command: plan.command, codexNoDaemon });
+    pendingLaunch.set(session.id, session.host_id, {
+      command: plan.command,
+      codexNoDaemon,
+      ...(focus ? {} : { focus: false as const }),
+    });
   }
   try {
     await restart();

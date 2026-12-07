@@ -8,6 +8,7 @@ import {
 } from "@playwright/test";
 import {
   HOST_ID,
+  host,
   mockApp,
   pinKeyboard,
   SESSION_B_ID,
@@ -1947,4 +1948,174 @@ test("a host connection lost between attempts clears the restart notice", async 
     "close spawn.ctl",
     "close spawn.pty",
   ]);
+});
+
+/** A workspace pane on a session whose host will refuse it, with every call
+ *  about that session recorded in order. */
+async function lostSessionPane(
+  page: Page,
+  {
+    reliableSince,
+    startedAt,
+    restartedAs,
+    restartFails,
+  }: {
+    reliableSince: string;
+    /** The run's start. The page's clock stands at 1970-01-02T00:00:00Z
+     *  (`openWaitingTerminal`), and a run is restarted only once it is 15 s
+     *  old, so every start here is on 1970-01-01. */
+    startedAt: string;
+    restartedAs?: Record<string, unknown>;
+    restartFails?: { status: number; detail: string };
+  },
+) {
+  await installSessionRtcMock(page, [], { sendReady: false });
+  const store = await mockApp(page, {
+    sessions: [session({ started_at: startedAt })],
+    hosts: [{ ...host, reliable_exit_reports_since: reliableSince }],
+    workspaces: [
+      workspace({
+        layout: { version: 3, tiles: [{ session_id: SESSION_ID, x: 0, y: 0, w: 24, h: 24 }] },
+      }),
+    ],
+    restartSession: async (id, route, current) => {
+      if (restartFails) {
+        await route.fulfill({ status: restartFails.status, json: { detail: restartFails.detail } });
+        return;
+      }
+      const row = current.sessions.find((item) => item.id === id);
+      Object.assign(row ?? {}, restartedAs ?? {});
+      await route.fulfill({ json: row });
+    },
+  });
+  // The alert that another device restarted it never arrives here.
+  await page.routeWebSocket(/\/ws\/alerts/, () => {});
+  const calls: Array<{ method: string; path: string; body: string | null }> = [];
+  page.on("request", (req) => {
+    const { pathname } = new URL(req.url());
+    if (pathname.startsWith(`/api/sessions/${SESSION_ID}`))
+      calls.push({ method: req.method(), path: pathname, body: req.postData() });
+  });
+  const overlay = await openWaitingTerminal(page, `/w/${WORKSPACE_ID}`);
+  const title = `This session is no longer running on ${store.hosts[0].name}.`;
+  const refuse = (channel = "spawn.ctl") =>
+    page.evaluate(
+      ([label, frame]) => {
+        window.attachProbe.receive(label, frame);
+        window.attachProbe.close(label);
+      },
+      [channel, JSON.stringify(notRunningFrame)] as const,
+    );
+  const restarts = () =>
+    calls.filter((call) => call.method === "POST" && call.path.endsWith("/restart"));
+  const rechecks = () =>
+    calls.filter((call) => call.method === "GET" && call.path === `/api/sessions/${SESSION_ID}`);
+  const shows = async (text: string) => {
+    await expect
+      .poll(async () => {
+        await page.clock.runFor(50);
+        return (await overlay.textContent()) ?? "";
+      })
+      .toContain(text);
+  };
+  return { store, calls, title, refuse, restarts, rechecks, shows };
+}
+
+test("a session its reliable host lost restarts by itself, once, naming its run", async ({
+  page,
+}) => {
+  const started = "1970-01-01T12:00:00Z";
+  const { calls, title, refuse, restarts, rechecks, shows } = await lostSessionPane(page, {
+    reliableSince: "1970-01-01T00:00:00Z",
+    startedAt: started,
+    // Older than 15 s too, so only the ten minutes keep it from going again.
+    restartedAs: { status: "running", started_at: "1970-01-01T23:00:00Z" },
+  });
+  const before = rechecks().length;
+  await refuse();
+  await expect
+    .poll(async () => {
+      await page.clock.runFor(50);
+      return restarts().length;
+    })
+    .toBe(1);
+  // One re-check of the row, then the restart, which names the run it means.
+  const posted = calls.indexOf(restarts()[0]);
+  expect(calls.slice(0, posted).filter((call) => call.method === "GET").length - before).toBe(1);
+  expect(JSON.parse(restarts()[0].body ?? "{}")).toEqual({ expected_started_at: started });
+  // The new run is lost too, inside ten minutes: the notice, and nothing by itself.
+  const ptyAttaches = () =>
+    page.evaluate(
+      () => window.attachProbe.trace.filter(({ event }) => event === "attach spawn.pty").length,
+    );
+  const attached = await ptyAttaches();
+  await expect
+    .poll(async () => {
+      await page.clock.runFor(1_000);
+      return ptyAttaches();
+    })
+    .toBeGreaterThan(attached);
+  await refuse("spawn.pty");
+  await shows(title);
+  await page.clock.runFor(2_000);
+  expect(restarts()).toHaveLength(1);
+  expect(rechecks().length - before).toBe(1);
+});
+
+test("a refusal of an earlier run never restarts the run the list now shows", async ({ page }) => {
+  // Run one started before the host's reliable daemon.
+  const { store, title, refuse, restarts, rechecks, shows } = await lostSessionPane(page, {
+    reliableSince: "1970-01-01T06:00:00Z",
+    startedAt: "1970-01-01T01:00:00Z",
+  });
+  await refuse();
+  await shows(title);
+  await page.clock.runFor(1_000);
+  expect(restarts()).toHaveLength(0);
+  // Another device restarted it; this tab missed the alert and learns of run
+  // two from the list's poll, while its terminal still holds run one's refusal.
+  Object.assign(store.sessions[0], { started_at: "1970-01-01T12:00:00Z" });
+  const before = rechecks().length;
+  const listed = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/sessions");
+  await page.clock.fastForward(5_000);
+  await listed;
+  await page.clock.runFor(1_000);
+  expect(restarts()).toHaveLength(0);
+  expect(rechecks().length).toBe(before);
+  // The stale refusal is still on screen: it simply does not count for run two.
+  await shows(title);
+  expect(restarts()).toHaveLength(0);
+});
+
+test("a restart it made by itself that fails says nothing; one pressed says what failed", async ({
+  page,
+}) => {
+  const { title, refuse, restarts, shows } = await lostSessionPane(page, {
+    reliableSince: "1970-01-01T00:00:00Z",
+    startedAt: "1970-01-01T12:00:00Z",
+    restartFails: { status: 409, detail: "host daemon is offline" },
+  });
+  const failure = page.getByText("host daemon is offline");
+  await refuse();
+  await expect
+    .poll(async () => {
+      await page.clock.runFor(50);
+      return restarts().length;
+    })
+    .toBe(1);
+  await page.clock.runFor(500);
+  // The notice and its Restart stay as they were; no error is raised.
+  await shows(title);
+  await expect(failure).toHaveCount(0);
+  // Pressed, the same failure is reported as it always was.
+  await page.getByRole("button", { name: "palette options" }).click();
+  await page.getByRole("menuitem", { name: /^Restart/ }).click();
+  await expect
+    .poll(async () => {
+      await page.clock.runFor(50);
+      return restarts().length;
+    })
+    .toBe(2);
+  expect(JSON.parse(restarts()[1].body ?? "{}")).toEqual({});
+  await expect(failure).toBeVisible();
 });

@@ -44,9 +44,15 @@ export function patchSession(sessionId: string, body: SessionPatch): Promise<Ses
   });
 }
 
-export function restartSession(sessionId: string): Promise<SessionOut> {
+/** `expectedStartedAt` names the run meant (the `started_at` seen, as
+ *  served): the server answers 409 `restart_conflict` when the window has
+ *  started again since. Omitted, any run is restarted. */
+export function restartSession(sessionId: string, expectedStartedAt?: string): Promise<SessionOut> {
   return api(`/api/sessions/${pathPart(sessionId)}/restart`, {
     method: "POST",
+    ...(expectedStartedAt === undefined
+      ? {}
+      : { body: jsonBody({ expected_started_at: expectedStartedAt }) }),
     schema: SessionOutSchema,
   });
 }

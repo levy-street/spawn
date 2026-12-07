@@ -50,6 +50,10 @@ export const HostOutSchema = z.object({
   // and this app cannot join an account chain yet — so for these hosts the
   // possessing the host from this phone is the only admission, and the UI must say so.
   supports_account_chains: z.boolean().default(false),
+  // Since when the host's daemon has reported every session exit it sees,
+  // without a break; null for an older daemon
+  // (`data/selectors/lost-session-restart.ts`).
+  reliable_exit_reports_since: IsoDateTimeSchema.nullable().optional(),
   cpu_cores: z.number().int().nullable(),
   cpu_physical_cores: z.number().int().nullable(),
   cpu_model: z.string().nullable(),
