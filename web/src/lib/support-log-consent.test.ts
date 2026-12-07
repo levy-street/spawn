@@ -1,8 +1,23 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
 import vectors from "../../../proto/support-log-consent-v1-vectors.json";
 import fixture from "../../../proto/support-log-copy.json";
 import copy from "./support-log-copy.json";
+
+// The vector tests evict these modules to get a fresh app instance. Modules other
+// test files loaded keep the copies they imported (browser-device-registration
+// holds BrowserDeviceIdentityError), so those copies go back afterwards: left
+// evicted, the next importer loads a second copy whose classes fail `instanceof`.
+const evicted = ["./support-log-consent", "./browser-device-identity"].map((id) => {
+  const path = require.resolve(id);
+  return { path, held: Loader.registry.get(path) };
+});
+afterAll(() => {
+  for (const { path, held } of evicted) {
+    delete require.cache[path];
+    if (held) Loader.registry.set(path, held);
+  }
+});
 
 test("Account uses the shared diagnostic log copy", () => expect(copy).toEqual(fixture));
 
