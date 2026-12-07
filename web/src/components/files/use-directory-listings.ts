@@ -2,6 +2,7 @@
 
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef } from "react";
+import { type FolderPoller, LIVE_POLL_MS, startFolderPoller } from "@/lib/files/folder-poller";
 import {
   createV1DrainSource,
   type DirectoryListing,
@@ -17,7 +18,8 @@ import { type HostControlClient, HostControlError } from "@/lib/hostControl";
  * - A folder is drained once when it is first shown — every page, up to the
  *   host's 1,024 cap — so it can be sorted as a whole.
  * - While the tab is visible, page one of each folder on screen is re-read
- *   every 10 s, and every 30 s while the tab is hidden. One request a
+ *   every 10 s while the folder is live and every 60 s otherwise, and never
+ *   while the tab is hidden (`lib/files/folder-poller.ts`). One request a
  *   folder: a folder that fits on one page is replaced exactly; one bigger
  *   than a page whose first page moved is marked `changedOnHost` and says so
  *   ("This folder changed on <host>." with Refresh) instead of showing rows
@@ -29,8 +31,9 @@ import { type HostControlClient, HostControlError } from "@/lib/hostControl";
  * paid for forever.
  */
 
-export const VISIBLE_POLL_MS = 10_000;
-export const HIDDEN_POLL_MS = 30_000;
+/** How long a folder read in full counts as fresh. */
+export const VISIBLE_POLL_MS = LIVE_POLL_MS;
+const alwaysShowing = () => true;
 /** Focus and visibility both fire on a tab switch; one refresh answers both. */
 const FOCUS_REFRESH_GAP_MS = 5_000;
 
@@ -81,6 +84,7 @@ export function useDirectoryListings({
   paths,
   pollPaths,
   paused,
+  showing = alwaysShowing,
 }: {
   hostId: string;
   client: HostControlClient | null;
@@ -91,6 +95,8 @@ export function useDirectoryListings({
   pollPaths: readonly string[];
   /** Hold polling while a list that shifts would pull a row out from under someone. */
   paused: boolean;
+  /** Whether the browser is on screen at all (one can be mounted hidden by CSS). */
+  showing?: () => boolean;
 }) {
   const qc = useQueryClient();
   const source = useMemo<DirectorySource | null>(
@@ -131,47 +137,58 @@ export function useDirectoryListings({
     combine,
   });
 
-  const latest = useRef({ pollPaths, paused, source });
-  latest.current = { pollPaths, paused, source };
+  const latest = useRef({ pollPaths, paused, source, showing });
+  latest.current = { pollPaths, paused, source, showing };
+
+  const poller = useRef<FolderPoller | null>(null);
 
   useEffect(() => {
     if (!enabled) return;
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-      timer = setTimeout(tick, hidden ? HIDDEN_POLL_MS : VISIBLE_POLL_MS);
-    };
-    const tick = async () => {
+    const look = async () => {
       const { pollPaths: due, paused: held, source: current } = latest.current;
-      if (!held && current) {
-        for (const path of due) {
-          if (stopped) return;
-          const key = listingKey(hostId, path);
-          const known = qc.getQueryData<DirectoryListing>(key);
-          if (!known || qc.getQueryState(key)?.fetchStatus === "fetching") continue;
-          try {
-            const next = await current.poll(known);
-            // A full read that landed meanwhile is fresher than this page.
-            if (!stopped && next !== known && qc.getQueryData(key) === known) {
-              qc.setQueryData(key, next);
-            }
-          } catch (error) {
-            // A folder that vanished or closed is shown as such by a full read.
-            if (!stopped && isFinalListError(error)) {
-              void qc.invalidateQueries({ queryKey: key, exact: true });
-            }
+      if (held || !current) return false;
+      let changed = false;
+      for (const path of due) {
+        if (stopped) return changed;
+        const key = listingKey(hostId, path);
+        const known = qc.getQueryData<DirectoryListing>(key);
+        if (!known || qc.getQueryState(key)?.fetchStatus === "fetching") continue;
+        try {
+          const next = await current.poll(known);
+          // A full read that landed meanwhile is fresher than this page.
+          if (!stopped && next !== known && qc.getQueryData(key) === known) {
+            qc.setQueryData(key, next);
+            changed = true;
+          }
+        } catch (error) {
+          // A folder that vanished or closed is shown as such by a full read.
+          if (!stopped && isFinalListError(error)) {
+            void qc.invalidateQueries({ queryKey: key, exact: true });
+            changed = true;
           }
         }
       }
-      if (!stopped) schedule();
+      return changed;
     };
-    schedule();
+    const started = startFolderPoller({
+      look,
+      hidden: () => document.visibilityState === "hidden",
+      showing: () => latest.current.showing(),
+    });
+    poller.current = started;
+    const onVisibility = () => started.visibilityChanged();
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       stopped = true;
-      if (timer) clearTimeout(timer);
+      started.stop();
+      if (poller.current === started) poller.current = null;
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [enabled, hostId, qc]);
+
+  /** The person used the browser: its folders are looked at often again. */
+  const noteUse = useCallback(() => poller.current?.noteUse(), []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -181,8 +198,8 @@ export function useDirectoryListings({
       const now = Date.now();
       if (now - last < FOCUS_REFRESH_GAP_MS) return;
       last = now;
-      const { pollPaths: due, paused: held } = latest.current;
-      if (held) return;
+      const { pollPaths: due, paused: held, showing: drawn } = latest.current;
+      if (held || !drawn()) return;
       for (const path of due) {
         void qc.invalidateQueries({ queryKey: listingKey(hostId, path), exact: true });
       }
@@ -222,5 +239,5 @@ export function useDirectoryListings({
     [hostId, qc, source],
   );
 
-  return { folders, fetching, refresh, refreshAll, prefetch };
+  return { folders, fetching, refresh, refreshAll, prefetch, noteUse };
 }

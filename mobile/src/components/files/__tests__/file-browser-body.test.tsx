@@ -12,7 +12,7 @@ import {
   requestLog,
 } from "@/components/files/__tests__/fixtures";
 import { FileBrowserBody, type FolderNavigation } from "@/components/files/file-browser-body";
-import { HOST_LISTING_POLL_MS } from "@/data/queries/files";
+import { HOST_LISTING_IDLE_POLL_MS, HOST_LISTING_POLL_MS } from "@/data/queries/files";
 import { useConnectionStore } from "@/data/stores/connection";
 import {
   FILE_VIEW_OPTIONS_KEY,
@@ -688,6 +688,65 @@ describe("FileBrowserBody", () => {
     expect(await screen.findByText("fresh.log")).toBeOnTheScreen();
     const lists = requestLog(host.request).filter((line) => line.startsWith("fs.list"));
     expect(lists).toEqual([`fs.list ${HOME} 0`, `fs.list ${HOME} 0`]);
+  });
+
+  test("a folder nobody is using is looked at every minute; using it brings back ten seconds", async () => {
+    jest.useFakeTimers();
+    const host = fakeHost({ folders: { [HOME]: homeFolder() } });
+    mockTransport = host.transport;
+    await renderBody();
+    await screen.findByText("notes2.md");
+    const looks = () =>
+      requestLog(host.request).filter((line) => line === `fs.list ${HOME} 0`).length - 1;
+    const wait = (ms: number) =>
+      act(async () => {
+        await jest.advanceTimersByTimeAsync(ms);
+      });
+
+    // Opened is used: a look every ten seconds for the first minute …
+    await wait(HOST_LISTING_POLL_MS * 6);
+    expect(looks()).toBe(6);
+    // … then once a minute while nothing changes and nobody touches it.
+    await wait(HOST_LISTING_IDLE_POLL_MS - 1_000);
+    expect(looks()).toBe(6);
+    await wait(1_000);
+    expect(looks()).toBe(7);
+
+    // A touch anywhere on the folder: the next look is ten seconds away.
+    await fireEvent(screen.getByTestId("file-list"), "touchStart");
+    await wait(HOST_LISTING_POLL_MS);
+    expect(looks()).toBe(8);
+
+    // A minute later it is idle again; typing a filter is using it too.
+    await wait(HOST_LISTING_IDLE_POLL_MS * 2);
+    const idle = looks();
+    await fireEvent.changeText(screen.getByPlaceholderText("Filter this folder"), "notes");
+    await wait(HOST_LISTING_POLL_MS);
+    expect(looks()).toBe(idle + 1);
+  });
+
+  test("a look that finds a change keeps the folder at ten seconds", async () => {
+    jest.useFakeTimers();
+    const host = fakeHost({ folders: { [HOME]: homeFolder() } });
+    mockTransport = host.transport;
+    await renderBody();
+    await screen.findByText("notes2.md");
+    const looks = () =>
+      requestLog(host.request).filter((line) => line === `fs.list ${HOME} 0`).length - 1;
+    const wait = (ms: number) =>
+      act(async () => {
+        await jest.advanceTimersByTimeAsync(ms);
+      });
+    await wait(HOST_LISTING_POLL_MS * 6 + HOST_LISTING_IDLE_POLL_MS);
+    expect(looks()).toBe(7);
+    // Something changes on the host; the next slow look sees it …
+    host.tree.get(HOME)?.push(fileEntry(HOME, "fresh.log", { size: 1 }));
+    await wait(HOST_LISTING_IDLE_POLL_MS);
+    expect(await screen.findByText("fresh.log")).toBeOnTheScreen();
+    expect(looks()).toBe(8);
+    // … and the folder is live again.
+    await wait(HOST_LISTING_POLL_MS);
+    expect(looks()).toBe(9);
   });
 
   test("a one-page folder that grows past its page is read again in full", async () => {

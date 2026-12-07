@@ -282,6 +282,17 @@ function useCoarsePointer(): boolean {
   return coarse;
 }
 
+/** Whether the element is drawn at all: one hidden by CSS asks its host nothing. */
+function isShowing(ref: { current: HTMLElement | null }): () => boolean {
+  return () => {
+    const element = ref.current;
+    if (!element) return true;
+    return typeof element.checkVisibility === "function"
+      ? element.checkVisibility()
+      : element.getClientRects().length > 0;
+  };
+}
+
 export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(function FileBrowser(
   { hostId, layout, rootPath, rootLabel, initialPath, className, onPathChange },
   handleRef,
@@ -426,14 +437,19 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
 
   const paused =
     renaming !== null || creating !== null || menu !== null || openMenus > 0 || dropDir !== null;
-  const { folders, fetching, refresh, refreshAll, prefetch } = useDirectoryListings({
+  const rootRef = useRef<HTMLDivElement>(null);
+  const { folders, fetching, refresh, refreshAll, prefetch, noteUse } = useDirectoryListings({
     hostId,
     client,
     ready: controlReady,
     paths: neededPaths,
     pollPaths,
     paused,
+    showing: isShowing(rootRef),
   });
+  // Going somewhere is using the browser, however it was asked for.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the folder is the trigger
+  useEffect(() => noteUse(), [cwd, noteUse]);
   const cwdState = cwd ? folders.get(cwd) : undefined;
   const cwdListing = cwdState?.listing;
 
@@ -2055,7 +2071,14 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
   );
 
   return (
-    <div className={cn("@container/files flex min-h-0 flex-col", className)}>
+    <div
+      ref={rootRef}
+      className={cn("@container/files flex min-h-0 flex-col", className)}
+      // Any use of the browser keeps its folders looked at often.
+      onPointerDownCapture={noteUse}
+      onKeyDownCapture={noteUse}
+      onWheelCapture={noteUse}
+    >
       {layout === "page" && (
         <div
           role="toolbar"

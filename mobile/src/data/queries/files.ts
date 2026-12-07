@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
   type ChangeProbe,
   createFolderChecked,
@@ -251,15 +251,25 @@ export function useHostListing(
   });
 }
 
-/** How often a folder on screen looks at its first page again, on a host without fs.watch. */
+/** How often a live folder on screen looks at its first page again, on a host without fs.watch. */
 export const HOST_LISTING_POLL_MS = 10_000;
+/** How often it looks while nothing is changing and nobody is using it. */
+export const HOST_LISTING_IDLE_POLL_MS = 60_000;
+/** How long a change seen, or a person's use, keeps a folder live. */
+const LIVE_FOR_MS = 60_000;
 
 /**
- * Looks at page 1 of a folder on screen every ten seconds and folds what it
- * sees into the listing (`applyFirstPagePoll`): one request a tick, and a full
- * read only when a one-page folder has grown past its page. A folder that has
- * gone or been shut is read in full too, so it shows why rather than its old
- * rows. Skips a tick while the folder is being read in full.
+ * Looks at page 1 of a folder on screen and folds what it sees into the
+ * listing (`applyFirstPagePoll`): one request a look, and a full read only
+ * when a one-page folder has grown past its page. A folder that has gone or
+ * been shut is read in full too, so it shows why rather than its old rows.
+ * Skips a look while the folder is being read in full.
+ *
+ * Every ten seconds while the folder is live (a look found a change in the
+ * last minute, or the person used the screen in the last minute), otherwise
+ * every minute; never in the background (`enabled`). The browser keeps the
+ * same cadence (web `lib/files/folder-poller.ts`). Returns what the screen
+ * calls when the person uses it.
  */
 export function useHostListingPoll(
   hostId: string,
@@ -267,44 +277,74 @@ export function useHostListingPoll(
   transport: HostTransport | null,
   enabled: boolean,
   intervalMs = HOST_LISTING_POLL_MS,
-): void {
+): () => void {
   const queryClient = useQueryClient();
+  const noteUse = useRef<() => void>(() => {});
   useEffect(() => {
     if (!enabled || !transport || !path) return;
     const queryKey = qk.hostFiles(hostId, path);
     let stopped = false;
     let polling = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let dueAt = 0;
+    // Being shown is being used.
+    let usedAt = Date.now();
+    let changedAt = Number.NEGATIVE_INFINITY;
+    const schedule = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      if (stopped || polling) return;
+      const now = Date.now();
+      const live = now - usedAt < LIVE_FOR_MS || now - changedAt < LIVE_FOR_MS;
+      const delay = live ? intervalMs : HOST_LISTING_IDLE_POLL_MS;
+      dueAt = now + delay;
+      timer = setTimeout(() => void tick(), delay);
+    };
     const tick = async () => {
-      if (polling || queryClient.isFetching({ queryKey }) > 0) return;
+      timer = null;
       const before = queryClient.getQueryData<DirectoryListing>(queryKey);
-      if (!before) return;
+      if (!before || queryClient.isFetching({ queryKey }) > 0) {
+        schedule();
+        return;
+      }
       polling = true;
       try {
         const page = await fetchHostDirectoryPage(transport, path, 0);
         // A full read that landed meanwhile already knows better than this page.
         if (stopped || queryClient.getQueryData<DirectoryListing>(queryKey) !== before) return;
         const outcome = applyFirstPagePoll(before, page);
+        if (outcome.kind !== "same") changedAt = Date.now();
         if (outcome.kind === "reread") {
           void queryClient.invalidateQueries({ queryKey, exact: true });
         } else if (outcome.kind !== "same") {
           queryClient.setQueryData(queryKey, outcome.listing);
         }
       } catch (error) {
-        // A missed look is taken again next tick. A folder that vanished or
+        // A missed look is taken again next time. A folder that vanished or
         // was shut is read in full, which shows why.
         if (!stopped && isFinalListError(error)) {
+          changedAt = Date.now();
           void queryClient.invalidateQueries({ queryKey, exact: true });
         }
       } finally {
         polling = false;
+        schedule();
       }
     };
-    const timer = setInterval(() => void tick(), intervalMs);
+    noteUse.current = () => {
+      const now = Date.now();
+      usedAt = now;
+      // Waiting the slow minute: the next look comes at the live cadence.
+      if (!polling && (timer === null || dueAt - now > intervalMs)) schedule();
+    };
+    schedule();
     return () => {
       stopped = true;
-      clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
+      noteUse.current = () => {};
     };
   }, [enabled, hostId, intervalMs, path, queryClient, transport]);
+  return useCallback(() => noteUse.current(), []);
 }
 
 /**

@@ -235,7 +235,12 @@ export function FileBrowserBody({
         : linked.folder
       : "";
   const listing = useHostListing(hostId, folder, transport, ready && folder.length > 0);
-  useHostListingPoll(hostId, folder, transport, ready && appActive && listing.isSuccess);
+  const notePollUse = useHostListingPoll(
+    hostId,
+    folder,
+    transport,
+    ready && appActive && listing.isSuccess,
+  );
   const listingFailed = listing.isError && !listing.isFetching;
   // A folder that is gone or shut shows why, not the rows it used to have.
   const listingGone = listingFailed && isFinalListError(listing.error);
@@ -689,7 +694,10 @@ export function FileBrowserBody({
       : null;
 
   return (
-    <View style={[styles.root, { backgroundColor: theme.colors.background }]}>
+    <View
+      onTouchStart={notePollUse}
+      style={[styles.root, { backgroundColor: theme.colors.background }]}
+    >
       {holdsChannel ? (
         <HostTransportSurface
           hostId={hostId}
@@ -742,7 +750,11 @@ export function FileBrowserBody({
             <SearchField
               accessibilityLabel={FILTER_PLACEHOLDER}
               containerStyle={styles.filter}
-              onChangeText={setQuery}
+              onChangeText={(text) => {
+                setQuery(text);
+                // Typing a filter is using the folder, as every touch on it is.
+                notePollUse();
+              }}
               placeholder={FILTER_PLACEHOLDER}
               value={query}
             />

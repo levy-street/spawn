@@ -1175,7 +1175,7 @@ test("a folder bigger than a page that changed on the host says so instead of ke
   await expect(item(page, "f000.txt")).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "200 items" })).toBeVisible();
   // Not kept current on a timer, so it does not claim to be.
-  await expect(page.getByText("Refreshes every few seconds")).toHaveCount(0);
+  await expect(page.getByText("Refreshes automatically")).toHaveCount(0);
 
   // f000 is deleted on the host; the next look at page one notices.
   all.splice(0, 1);
@@ -1196,7 +1196,7 @@ test("a folder that fits on one page is kept current, and says so", async ({ pag
 
   await page.goto(`/hosts/${HOST_ID}/files`);
   await expect(item(page, "b.txt")).toBeVisible();
-  await expect(page.getByText("Refreshes every few seconds")).toBeVisible();
+  await expect(page.getByText("Refreshes automatically")).toBeVisible();
   entries.splice(1, 1);
   await page.clock.fastForward(11_000);
   await expect(item(page, "b.txt")).toHaveCount(0);

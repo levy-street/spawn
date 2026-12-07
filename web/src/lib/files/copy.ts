@@ -26,7 +26,7 @@ export const GO_TO_FOLDER_LABEL = "Go to folder";
  * of a folder that fits on one page: a bigger one is not kept up to date on a
  * timer, it says when it has changed (`changedOnHostNotice`).
  */
-export const POLLED_REFRESH_NOTE = "Refreshes every few seconds";
+export const POLLED_REFRESH_NOTE = "Refreshes automatically";
 
 export const EMPTY_FOLDER = "This folder is empty.";
 
