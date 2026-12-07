@@ -1313,6 +1313,7 @@ async fn serve_one_connection_with_loader(
         supports_account_chains: true,
         supports_device_connections: true,
         supports_support_log: true,
+        reliable_exit_reports: true,
     };
     let register_json = serde_json::to_string(&register)?;
     out_tx
@@ -9515,10 +9516,10 @@ mod tests {
                     .expect("valid daemon register frame")
                     .into_text()
                     .expect("text daemon register frame");
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&register).unwrap()["type"],
-                    "register"
-                );
+                let register: serde_json::Value = serde_json::from_str(&register).unwrap();
+                assert_eq!(register["type"], "register");
+                // What the server records, so clients can tell this daemon apart.
+                assert_eq!(register["reliable_exit_reports"], true);
                 for frame in [
                     serde_json::json!({"type": "registered", "host_id": host_id, "late_exit_reports": true}),
                     // Dispatch is serial: its pong means `registered` was handled.

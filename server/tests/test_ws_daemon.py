@@ -1292,6 +1292,56 @@ async def test_register_ratchets_account_chain_support(client):
         assert host is not None and host.supports_account_chains is True
 
 
+async def test_register_records_since_when_the_host_reports_exits_reliably(client):
+    """A daemon that delivers every session exit it sees, whatever connection
+    the session started on, says so at registration (daemon
+    `exit_reports.rs`). The host keeps the time of the first registration that
+    said so while each one does; a registration without it (an older build, a
+    rollback) clears it. `GET /api/hosts` carries it, null for an older
+    daemon."""
+
+    user_id, access_token = await _signup(client, "ws-reliable-exits@example.com")
+    host_id = await _create_host(user_id)
+    owner = {"Authorization": f"Bearer {access_token}"}
+
+    async def register(**fields: object) -> None:
+        ws = FakeDaemonWebSocket()
+        ws.queue_text({"type": "register", "host_name": "spawnd", "version": "0.2.0", **fields})
+        ws.queue_disconnect()
+        await daemon_ws(ws, token=auth.issue_daemon_token(host_id, user_id))  # type: ignore[arg-type]
+
+    async def stored() -> datetime | None:
+        async with get_sessionmaker()() as session:
+            host = await session.get(Host, host_id)
+            assert host is not None
+            return host.reliable_exit_reports_since
+
+    async def served() -> object:
+        response = await client.get("/api/hosts", headers=owner)
+        assert response.status_code == 200, response.text
+        (host,) = [item for item in response.json() if item["id"] == host_id]
+        return host["reliable_exit_reports_since"]
+
+    assert await served() is None
+    await register()
+    assert await stored() is None
+    assert await served() is None
+
+    await register(reliable_exit_reports=True)
+    first = await stored()
+    assert first is not None
+    assert await served() is not None
+
+    await register(reliable_exit_reports=True)
+    assert await stored() == first
+
+    for older in ({}, {"reliable_exit_reports": "yes"}, {"reliable_exit_reports": False}):
+        await register(reliable_exit_reports=True)
+        await register(**older)
+        assert await stored() is None
+        assert await served() is None
+
+
 async def test_daemon_ws_register_resyncs_only_owned_existing_agents_while_connected(client):
     user_id, _ = await _signup(client, "ws-daemon-resync@example.com")
     host_id = await _create_host(user_id, name="primary")

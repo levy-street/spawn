@@ -516,6 +516,7 @@ not to need one.
  "arch": "x86_64",
  "version": "0.1.0",
  "existing_sessions": ["uuid", ...],
+ "reliable_exit_reports": true,
  "spec": {"cpu_cores": 64,
           "cpu_physical_cores": 32,
           "cpu_model": "AMD Ryzen Threadripper",
@@ -542,6 +543,22 @@ not to need one.
 
 {"type": "session.foreground", "session_id": "uuid", "command": "claude"}
 ```
+
+`reliable_exit_reports: true` says the daemon delivers every session exit it
+sees whatever control connection the session started on (`session.exit`
+below). The server records the first registration that said so without a break
+since as `reliable_exit_reports_since` on `GET /api/hosts`, null for an older
+daemon. A session started since then that the server lists as running while
+its host answers `session_not_running` was most likely lost. It was in fact
+ended when the daemon restarted (a self-update, a crash, a service restart)
+while holding a report the server had not yet been shown to have handled; when
+the daemon was not running for more than the worker's 60-second linger as the
+session ended; when the exit could not be read at adoption; when the report
+went out on a connection that ended before confirming it and the next server
+did not take late reports (a rollback); or when the 256-report or 24-hour
+bound dropped the report (both times count only while the machine is awake, on
+Linux and macOS). Acting on it can therefore, rarely, bring back a shell
+someone ended.
 
 `existing_sessions` lists the session workers still running on the host,
 including those a restarted daemon adopted (`docs/SESSIOND.md`). Routing is

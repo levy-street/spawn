@@ -357,6 +357,15 @@ async def _prepare_host_activation(
     # even if an older build reconnects later.
     if registration.get("supports_account_chains") is True:
         values["supports_account_chains"] = True
+    # Describes the daemon registering now, and since when the host has had
+    # one like it without a break: a session started before that may have
+    # ended under a daemon that lost its exit, so its row proves nothing.
+    # An older build, or a rollback, clears it.
+    values["reliable_exit_reports_since"] = (
+        current.reliable_exit_reports_since or _utcnow()
+        if registration.get("reliable_exit_reports") is True
+        else None
+    )
     result = await session.execute(
         update(Host)
         .where(

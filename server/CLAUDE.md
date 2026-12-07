@@ -111,6 +111,17 @@ authorization and durable-state requirements for their replacement.
   That heartbeat answer is the daemon's only confirmation: it holds because
   the loop handles a daemon's frames in order and answers `host.heartbeat`
   after the frames before it.
+- A daemon that reports exits that way registers with
+  `reliable_exit_reports: true`. The host activation write keeps
+  `hosts.reliable_exit_reports_since` at the first registration that said
+  so while each one does, and clears it on any that does not (an older
+  build, a rollback), so a session started before it may have ended under a
+  daemon that lost the exit. `GET /api/hosts` carries it as
+  `reliable_exit_reports_since`, null for an older daemon; web and phone do
+  not read it yet. A running row of a session started since, which its host
+  does not run, was most likely lost, not certainly: `daemon/CLAUDE.md`
+  ("Session exits") names the cases where it was ended, and acting on it
+  can, rarely, bring back a shell someone ended.
 - A `/ws/host` socket that ends within 30 seconds of being accepted logs one
   WARNING, at most once every ten minutes per account and host (#176): how
   long it lived, the close code the client sent, whether `rtc.config` went

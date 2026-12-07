@@ -195,7 +195,20 @@ spawnd was attached stays a minute to hand over how; adoption takes that as
 the session's exit (`worker_backend::Adopted::Exited`), not a session to
 attach. A worker gone without handing it over (its minute over, a crash, a
 reboot) left nothing that says how the session ended, and nothing is
-reported: the server keeps listing it as running.
+reported: the server keeps listing it as running. The register frame says
+`reliable_exit_reports: true`, and the server records since when the host
+has had such a daemon without a break (`reliable_exit_reports_since` on `GET
+/api/hosts`). A session started since then that the server lists as running
+while this daemon does not run it was most likely lost. It was in fact ended
+when the daemon restarted (a self-update, a crash, a service restart) while
+holding a report the server had not yet been shown to have handled; when the
+daemon was not running for more than the worker's 60-second linger as the
+session ended; when the exit could not be read at adoption; when the report
+went out on a connection that ended before confirming it and the next server
+did not take late reports (a rollback); or when the 256-report or 24-hour
+bound dropped the report (both times count only while the machine is awake,
+on Linux and macOS). Acting on it can therefore, rarely, bring back a shell
+someone ended.
 
 ## Platform boundaries and Windows paths
 
