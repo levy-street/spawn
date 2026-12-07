@@ -153,6 +153,7 @@ import { sortEntries, toggleSort } from "@/lib/files/sort";
 import { flattenTree, outermostItems, type TreeRow } from "@/lib/files/tree";
 import { pushTypeAhead, type TypeAheadState, typeAheadMatch } from "@/lib/files/type-ahead";
 import { HostControlClient, HostControlError, type HostDirEntry } from "@/lib/hostControl";
+import { holdInFlight } from "@/lib/in-flight";
 import {
   detectAppleModifiers,
   type ExplorerShortcut,
@@ -1109,6 +1110,9 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
       );
       const done: EntryFlatRow[] = [];
       const failed: Array<{ row: EntryFlatRow; error: unknown }> = [];
+      // Not a mutation the query client counts, so it says itself that a
+      // reload would cut it off (`lib/in-flight.ts`) until the last answer.
+      const release = holdInFlight();
       try {
         for (const row of targets) {
           try {
@@ -1122,6 +1126,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
           }
         }
       } finally {
+        release();
         deletingRef.current = false;
       }
       for (const dir of new Set(targets.map((row) => row.parentDir))) void refresh(dir);
