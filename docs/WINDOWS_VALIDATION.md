@@ -146,8 +146,8 @@ certificate table, whatever the file is called.
   - **Source:** I-ipc.md, I-fix1.md
 
 - [ ] **Breakaway worker**
-  - **Do:** Launch supervisor outside a job, inside a breakaway-allowed job, and inside a denied job; inspect with Process Explorer.
-  - **Expect:** First two yield an out-of-job, no-console worker that survives restart; denied/still-in-job fails before HELLO/START with no endpoint. Only reservation + three NUL handles cross creation; output goes to worker.log.
+  - **Do:** In Task and in Run mode, launch supervisor outside a job, inside a breakaway-allowed job, and inside a denied job; inspect with Process Explorer.
+  - **Expect:** First two yield a no-console worker outside the supervisor's job that survives restart. A worker still in any job afterwards (one above the supervisor's forbids breakaway) fails before HELLO/START with no endpoint in Task mode and is kept in Run mode; the refusal or spawnd.log names the mode and the supervisor job's limit flags, process count and whether it lists the worker. A denied launch fails in both modes. Only reservation + three NUL handles cross creation; output goes to worker.log.
   - **Source:** I-ipc.md, I-fix1.md
 
 - [ ] **Adoption, TERM, KILL**

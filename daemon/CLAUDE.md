@@ -1144,6 +1144,67 @@ persisted manager, and an interactive `possess` offers the safe Run fallback
 after a denied Task Scheduler breakaway probe. Windows CI must run `cargo test --locked --target
 x86_64-pc-windows-msvc` and the standard-user breakaway integration probe.
 
+A session worker launches with `CREATE_BREAKAWAY_FROM_JOB`. Windows takes a
+breakaway child out of the job its parent runs in directly and out of each job
+above it that allows breakaway, stopping at the first that does not, so on a
+host that runs Explorer inside such a job every worker stays in some job. What
+that means depends on how the daemon was started (`service::supervisor_mode`,
+recorded once as `run` starts: Run when a background `run` belongs to an
+instance whose persisted manager is the Run watchdog, Task otherwise):
+
+- Task mode: Task Scheduler ends the task's job, and every job nested in it, to
+  stop the daemon, so a worker in any job is refused and terminated: SPAWN D's
+  original rule, the same question the startup breakaway probe asks.
+- Run mode: the watchdog stops the daemon by ending its process only. Nothing
+  of SPAWN D's creates a job around the daemon or the watchdog (the desktop
+  app's `possess` included), so no job of ours can end a worker, and a worker
+  is never refused for its jobs; one info line records what was seen.
+
+A refusal's text and that line carry the mode and what `spawnd` read about its
+own immediate job (`QueryInformationJobObject` with a NULL handle): its limit
+flags, its process count and whether it lists the worker
+(`endpoint::worker_job_verdict`, `SupervisorJobFacts`). A supervisor job that
+forbids breakaway fails the launch with access denied, and the log says that
+job does not allow breakaway. The worker then joins its own kill-on-close job,
+nested inside any job it is in (Windows 8 and later). Nesting needs that
+neither job sets UI limits: SPAWN D's sets none, but an outer job that does
+makes the assignment fail, and the worker then logs that to `worker.log` (its
+stderr is NUL) and exits before its endpoint exists, so the session does not
+start.
+
+A path the shell or a person reads carries no verbatim `\\?\` prefix, which
+`std::fs::canonicalize` adds on Windows and Explorer refuses: the Run value
+(started through the shell at sign-in), the launch record, the task's
+`<Command>` and `<WorkingDirectory>`, and the worker path in a failed
+session's log line (`platform::plain_windows_path`; a path whose plain form
+would reach 260 UTF-16 units stays verbatim, and `install` refuses a Run
+command that long). Comparisons of two paths for identity ignore the prefix,
+case and separators: the watchdog accepts its Run value however its
+executable is spelled, and only its arguments must match exactly. A Run
+value written verbatim by an earlier release is rewritten plain, once, by the
+watchdog as it starts — holding the watchdog lock, so no older watchdog is
+left to read the new spelling as a changed registration and stop — and then
+its launch record, so a watchdog from an earlier release started later finds
+the two alike. A plain value, written by hand or by `install`, is never
+rewritten, and the daemon never rewrites its own Run value: a watchdog from an
+earlier release would stop it.
+
+The daemon bridges the gap instead, once, for installs made before plain
+paths: a daemon the Run watchdog started whose Run value is still ours and
+verbatim writes the plain watchdog command (REG_SZ) to a value of the same
+name under `HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce`, unless
+the command would exceed 260 UTF-16 units or RunOnce already holds it
+(`run_once_bridge`; a failure is logged and the daemon starts anyway). At the
+next sign-in Windows deletes that value and runs it, the watchdog it starts
+performs the heal, and a watchdog from an earlier release never reads that
+key. A second watchdog started alongside cannot take the exclusive watchdog
+lock and exits. Uninstalling the Run watchdog (`disconnect`, `exorcise`, a
+mode switch) removes the RunOnce value with the Run value; a failure to
+remove it is logged and does not fail the uninstall, since a leftover starts
+a watchdog that finds no Run value and stops at once. So a host started
+by hand once, which then updated itself under its old watchdog, starts by
+itself at its next sign-in.
+
 Windows background logs identify process roles and PIDs. The Run watchdog logs
 each daemon launch, observed exit code, and stop reason, distinguishing removed
 or changed registration from a registry read error. Session restart progress

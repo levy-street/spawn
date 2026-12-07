@@ -334,8 +334,12 @@ pub async fn launch(spec: pty::LaunchSpec<'_>) -> Result<pty::Launched> {
             std::ffi::OsString::from("--reservation-handle"),
             std::ffi::OsString::from(reservation.raw_value().to_string()),
         ];
-        endpoint::spawn_worker(&bin, &args, &reservation)
-            .with_context(|| format!("spawning {}", bin.display()))?
+        // A person reads this in the host's log: no verbatim `\\?\` prefix.
+        let mode = crate::service::daemon_mode();
+        endpoint::spawn_worker(&bin, &args, &reservation, mode).with_context(|| {
+            let shown = crate::platform::plain_windows_path(&bin.to_string_lossy()).into_owned();
+            format!("spawning {shown}")
+        })?
     };
     #[cfg(windows)]
     let worker_pid = spawned_worker.pid;

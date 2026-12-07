@@ -44,8 +44,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
@@ -1155,7 +1156,19 @@ pub struct SpawnedWorker {
     _process: OwnedHandle,
 }
 
+/// Launch a session worker outside spawnd's job and judge where it ended up
+/// by how spawnd was started (`super::worker_job_verdict`). A refused worker
+/// is terminated before it is published.
 pub fn spawn_worker(
+    bin: &Path,
+    args: &[OsString],
+    reservation: &Reservation,
+    mode: super::SupervisorMode,
+) -> Result<SpawnedWorker> {
+    judge_worker_jobs(launch_worker(bin, args, reservation)?, mode)
+}
+
+fn launch_worker(
     bin: &Path,
     args: &[OsString],
     reservation: &Reservation,
@@ -1264,39 +1277,167 @@ pub fn spawn_worker(
     drop(attribute_guard);
     drop(reset_inherit);
     if let Some(error) = launch_error {
-        let context = if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-            "worker breakaway launch was denied"
-        } else {
-            "worker detached breakaway launch failed"
+        if error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+            return Err(error).context("worker detached breakaway launch failed");
+        }
+        // The job spawnd runs in directly refuses breakaway with exactly this
+        // error. Say so in the host's log, when spawnd is in a job at all.
+        let denied = Err(error).context("worker breakaway launch was denied");
+        return match super::breakaway_denial_explanation(this_process_in_any_job().ok()) {
+            Some(explanation) => denied.context(explanation),
+            None => denied,
         };
-        return Err(error).context(context);
     }
     // SAFETY: CreateProcessW returned two independent owned handles.
     let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess as RawHandle) };
     // SAFETY: the primary thread handle is not needed after creation and has
     // exactly one owner here.
     drop(unsafe { OwnedHandle::from_raw_handle(process.hThread as RawHandle) });
-    let mut in_job = 0;
-    // SAFETY: the child process handle is live, NULL asks whether it belongs
-    // to any job, and `in_job` is a valid BOOL out-pointer.
-    if unsafe { IsProcessInJob(raw_handle(&process_handle), null_mut(), &mut in_job) } == 0 {
-        let error = std::io::Error::last_os_error();
-        // SAFETY: this live child has not been published; terminating it is
-        // required because its breakaway status could not be established.
-        unsafe { TerminateProcess(raw_handle(&process_handle), 1) };
-        return Err(error).context("verifying worker job breakaway");
-    }
-    if in_job != 0 {
-        // SAFETY: this live child has not been published and retaining a
-        // supervisor-job member would violate the restart-survival contract.
-        unsafe { TerminateProcess(raw_handle(&process_handle), 1) };
-        bail!("worker launch remained inside the supervisor job");
-    }
     Ok(SpawnedWorker {
         pid: process.dwProcessId,
         _process: process_handle,
     })
 }
+
+/// Whether a just-launched worker may run, from its job membership and how
+/// spawnd was started. A worker in no job costs one call, as it always did;
+/// for one in a job, what spawnd can read about its own job goes into the
+/// refusal or the log line, so a host's log shows its job hierarchy.
+fn judge_worker_jobs(worker: SpawnedWorker, mode: super::SupervisorMode) -> Result<SpawnedWorker> {
+    let mut in_job = 0;
+    // SAFETY: the child process handle is live, NULL asks whether it belongs
+    // to any job, and `in_job` is a valid BOOL out-pointer.
+    if unsafe { IsProcessInJob(raw_handle(&worker._process), null_mut(), &mut in_job) } == 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: this live child has not been published; terminating it is
+        // required because its breakaway status could not be established.
+        unsafe { TerminateProcess(raw_handle(&worker._process), 1) };
+        return Err(error).context("verifying worker job breakaway");
+    }
+    let facts = (in_job != 0).then(|| supervisor_job_facts(worker.pid));
+    let listed = facts.is_some_and(|facts| facts.may_list_worker());
+    let facts = facts.unwrap_or(super::SupervisorJobFacts::Unknown);
+    match super::worker_job_verdict(mode, in_job != 0, listed) {
+        super::WorkerJobVerdict::Outside => {}
+        super::WorkerJobVerdict::KeptInJob => tracing::info!(
+            worker_pid = worker.pid,
+            "session worker stays in a job ({facts}); in {mode} nothing of SPAWN D's ends a job"
+        ),
+        super::WorkerJobVerdict::Refused => {
+            // SAFETY: this live child has not been published and retaining a
+            // member of a job Task Scheduler may end would violate the
+            // restart-survival contract.
+            unsafe { TerminateProcess(raw_handle(&worker._process), 1) };
+            bail!(super::worker_job_refusal(mode, facts));
+        }
+    }
+    Ok(worker)
+}
+
+/// Whether this process belongs to any job.
+fn this_process_in_any_job() -> Result<bool> {
+    let mut in_job = 0;
+    // SAFETY: the current-process pseudo-handle is always valid and needs no
+    // closing; NULL asks about any job and `in_job` is a live BOOL.
+    if unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("asking whether this process is in a job");
+    }
+    Ok(in_job != 0)
+}
+
+/// What spawnd can read about the job it runs in directly. It holds no
+/// handle to the job its service manager started it in: QueryInformationJobObject
+/// with a NULL handle names the caller's immediate job. Nothing here waits,
+/// and a part that cannot be read is reported as unknown.
+fn supervisor_job_facts(pid: u32) -> super::SupervisorJobFacts {
+    match this_process_in_any_job() {
+        Err(_) => super::SupervisorJobFacts::Unknown,
+        Ok(false) => super::SupervisorJobFacts::NoJob,
+        Ok(true) => {
+            let list = own_job_process_list(pid).ok();
+            super::SupervisorJobFacts::Job {
+                limit_flags: own_job_limit_flags().ok(),
+                processes: list.map(|(count, _)| count),
+                lists_worker: list.map(|(_, listed)| listed),
+            }
+        }
+    }
+}
+
+/// The limit flags of this process's immediate job.
+fn own_job_limit_flags() -> Result<u32> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: NULL names this process's immediate job; `limits` has the exact
+    // structure and size this information class requires.
+    if unsafe {
+        QueryInformationJobObject(
+            null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("reading the supervisor job's limits");
+    }
+    Ok(limits.BasicLimitInformation.LimitFlags)
+}
+
+/// How many processes this process's immediate job holds and whether it
+/// lists `pid`; a job's list includes its child jobs' processes. A partial
+/// list is never an answer.
+fn own_job_process_list(pid: u32) -> Result<(u32, bool)> {
+    let header_words =
+        std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+    let mut capacity = 1024_usize;
+    for _ in 0..JOB_PROCESS_LIST_ATTEMPTS {
+        let mut storage = vec![0_usize; header_words + capacity];
+        let bytes = u32::try_from(storage.len() * size_of::<usize>())
+            .context("sizing the supervisor job's process list")?;
+        // SAFETY: NULL names this process's immediate job; `storage` is
+        // usize-aligned as the structure requires and `bytes` long.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                null_mut(),
+                JobObjectBasicProcessIdList,
+                storage.as_mut_ptr().cast(),
+                bytes,
+                null_mut(),
+            )
+        };
+        let error = (queried == 0).then(std::io::Error::last_os_error);
+        // SAFETY: the header lies within `storage` and holds plain integers.
+        let header = unsafe {
+            storage
+                .as_ptr()
+                .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                .read()
+        };
+        let assigned = header.NumberOfAssignedProcesses as usize;
+        let listed = header.NumberOfProcessIdsInList as usize;
+        match error {
+            Some(error) if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) => {
+                return Err(error).context("listing the processes in the supervisor job");
+            }
+            None if listed >= assigned => {
+                let ids = &storage[header_words..];
+                let lists = ids[..listed.min(ids.len())].contains(&(pid as usize));
+                return Ok((header.NumberOfAssignedProcesses, lists));
+            }
+            _ => {}
+        }
+        capacity = assigned.max(capacity * 2).saturating_add(64);
+        if capacity > JOB_PROCESS_LIST_MAX {
+            bail!("the supervisor job lists too many processes to check");
+        }
+    }
+    bail!("the supervisor job kept growing while its processes were listed")
+}
+
+const JOB_PROCESS_LIST_ATTEMPTS: usize = 4;
+const JOB_PROCESS_LIST_MAX: usize = 1 << 16;
 
 struct AttributeList(*mut std::ffi::c_void);
 
@@ -1425,9 +1566,18 @@ pub fn create_worker_job() -> Result<WorkerJob> {
         return Err(std::io::Error::last_os_error()).context("configuring worker process-tree job");
     }
     // SAFETY: both handles remain live; the detached worker successfully
-    // broke away before assigning itself to its own job.
+    // broke away before assigning itself to its own job. A worker left in a
+    // host's outer job gets this job nested inside it (Windows 8 and later):
+    // kill-on-close is allowed in a nested job and no UI limit is set here,
+    // which nesting would not allow.
     if unsafe { AssignProcessToJobObject(raw_handle(&handle), GetCurrentProcess()) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("assigning worker process-tree job");
+        let error = std::io::Error::last_os_error();
+        if this_process_in_any_job().unwrap_or(false) {
+            return Err(error).context(
+                "assigning worker process-tree job inside the outer job the worker was started in",
+            );
+        }
+        return Err(error).context("assigning worker process-tree job");
     }
     Ok(WorkerJob {
         handle: Arc::new(handle),
@@ -1719,5 +1869,198 @@ mod tests {
         assert!(started.elapsed() <= Duration::from_millis(2500));
         responder.await.unwrap();
         drop(silent);
+    }
+
+    const OUTER_JOB_CHILD: &str = "SPAWN_TEST_OUTER_JOB_CHILD";
+
+    #[test]
+    fn a_worker_in_a_job_is_kept_in_run_mode_and_refused_in_task_mode() {
+        // Joining a job cannot be undone. Run the case in its own process,
+        // never in the parallel runner.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sessiond::endpoint::windows::tests::outer_job_launch_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(OUTER_JOB_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // The child ran, all of it: a misspelt filter would pass with none.
+        // A child that dies without a panic is named by its exit code
+        // (0xc0000005 an access violation, 0xc0000374 heap corruption) and
+        // by the last stage it announced on stderr.
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "outer-job child failed: {} (exit code {})\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            output.status.code().map_or_else(
+                || "none".to_owned(),
+                |code| format!("{:#010x}", code as u32)
+            ),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess helper for a_worker_in_a_job_is_kept_in_run_mode_and_refused_in_task_mode"]
+    fn outer_job_launch_child() {
+        use super::super::SupervisorMode::{Run, Task};
+        use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+
+        assert!(
+            std::env::var_os(OUTER_JOB_CHILD).is_some(),
+            "this helper must be invoked by its parent test"
+        );
+        // The host's outer job forbids breakaway, as on a host that runs
+        // Explorer inside one. Never kill-on-close: this process is in the
+        // job, and dropping its only handle as the case returns would end the
+        // process before the test harness reports. Each stand-in is ended
+        // here, and one left by a failure exits by itself within 30 seconds.
+        let outer = join_new_job(0);
+        eprintln!("outer-job case: joined outer job");
+        // spawnd's own job, nested inside it, allows breakaway.
+        let supervisor = join_new_job(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        eprintln!("outer-job case: joined inner job");
+        assert!(own_job_process_list(std::process::id()).unwrap().1);
+        assert_eq!(
+            own_job_limit_flags().unwrap(),
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        );
+
+        let (_temp, dir) = protected_tempdir();
+        let endpoint = super::super::endpoint_for(&dir, "", Uuid::new_v4()).unwrap();
+        let LockAttempt::Acquired(reservation) = try_reserve(&endpoint).unwrap() else {
+            panic!("new worker reservation was busy");
+        };
+        // An inert stand-in for the worker that outlives the checks.
+        let ping =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+                .join("System32")
+                .join("PING.EXE");
+        let args = [
+            OsString::from("-n"),
+            OsString::from("30"),
+            OsString::from("127.0.0.1"),
+        ];
+        let in_job = |worker: &SpawnedWorker, job: &OwnedHandle| {
+            let mut member = 0;
+            // SAFETY: both handles are live and `member` is a live BOOL.
+            let queried = unsafe {
+                IsProcessInJob(raw_handle(&worker._process), raw_handle(job), &mut member)
+            };
+            assert_ne!(queried, 0, "{}", std::io::Error::last_os_error());
+            member != 0
+        };
+        let stop = |worker: SpawnedWorker| {
+            // SAFETY: the stand-in is live and owned by this case.
+            unsafe { TerminateProcess(raw_handle(&worker._process), 1) };
+        };
+
+        // Breakaway left spawnd's job and stopped at the outer one.
+        eprintln!("outer-job case: launching, Run mode");
+        let kept = spawn_worker(&ping, &args, &reservation, Run)
+            .expect("Run mode keeps a worker left in an outer job");
+        assert!(
+            in_job(&kept, &outer),
+            "breakaway stops at a job that forbids it"
+        );
+        assert!(
+            !in_job(&kept, &supervisor),
+            "breakaway left the supervisor job"
+        );
+        assert!(!own_job_process_list(kept.pid).unwrap().1);
+        stop(kept);
+        eprintln!("outer-job case: launching, Task mode");
+        let text = format!(
+            "{:#}",
+            spawn_worker(&ping, &args, &reservation, Task)
+                .err()
+                .expect("Task mode refuses a worker in any job")
+        );
+        assert!(
+            text.contains(
+                "worker launch remained inside the supervisor job (Task mode; SPAWN D's own job: limit flags 0x00000800, "
+            ) && text.contains(", does not list the worker)"),
+            "{text}"
+        );
+
+        // Still listed in spawnd's own job, as when something on the host
+        // assigns new processes to it: assign the launched stand-in to that
+        // job before the same judgment spawn_worker makes.
+        let listed = |mode: super::super::SupervisorMode| {
+            eprintln!("outer-job case: staging a listed worker, {mode}");
+            let worker = launch_worker(&ping, &args, &reservation).unwrap();
+            // SAFETY: both handles are live; the job already holds this
+            // process's parent chain, so the hierarchy stays valid.
+            let assigned = unsafe {
+                AssignProcessToJobObject(raw_handle(&supervisor), raw_handle(&worker._process))
+            };
+            assert_ne!(assigned, 0, "{}", std::io::Error::last_os_error());
+            eprintln!("outer-job case: judging the listed worker, {mode}");
+            judge_worker_jobs(worker, mode)
+        };
+        let kept = listed(Run).expect("Run mode keeps a worker its own job lists");
+        assert!(in_job(&kept, &supervisor));
+        stop(kept);
+        let text = format!(
+            "{:#}",
+            listed(Task)
+                .err()
+                .expect("Task mode refuses a worker its own job lists")
+        );
+        assert!(
+            text.contains("(Task mode; SPAWN D's own job: limit flags 0x00000800, ")
+                && text.contains(", lists the worker)"),
+            "{text}"
+        );
+
+        // A supervisor job that forbids breakaway refuses the launch itself,
+        // and the error says which job did.
+        eprintln!("outer-job case: denial case");
+        let _denying = join_new_job(0);
+        let error = spawn_worker(&ping, &args, &reservation, Run)
+            .err()
+            .expect("a job without breakaway refuses the launch");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("does not allow breakaway")
+                && text.contains("worker breakaway launch was denied"),
+            "{text}"
+        );
+        eprintln!("outer-job case: every stage passed");
+    }
+
+    /// Put this process in a new job with `limit_flags`, nested inside any job
+    /// it is already in. A runner that cannot nest one fails the case: it must
+    /// not pass without having run.
+    fn join_new_job(limit_flags: u32) -> OwnedHandle {
+        // SAFETY: null security/name pointers request one unnamed job.
+        let job = owned_handle(unsafe { CreateJobObjectW(null(), null()) }).unwrap();
+        if limit_flags != 0 {
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = limit_flags;
+            // SAFETY: `limits` has the exact structure/size for this class.
+            let set = unsafe {
+                SetInformationJobObject(
+                    raw_handle(&job),
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+        }
+        // SAFETY: the job handle is live and the pseudo-handle is always valid.
+        let assigned = unsafe { AssignProcessToJobObject(raw_handle(&job), GetCurrentProcess()) };
+        assert_ne!(
+            assigned,
+            0,
+            "this runner cannot nest a job: {}",
+            std::io::Error::last_os_error()
+        );
+        job
     }
 }
