@@ -2705,7 +2705,12 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     term.textarea?.addEventListener("beforeinput", onBeforeInput, { capture: true });
     term.textarea?.addEventListener("input", onInput, { capture: true });
 
-    const copyLiveSelectionOnMouseUp = () => {
+    // Only the primary button ends a selection (a drag, a double or triple
+    // click). Copying on any release let a right-click write a selection
+    // still highlighted from earlier over whatever had been copied since, and
+    // the browser's menu then pasted the older text.
+    const copyLiveSelectionOnMouseUp = (event: MouseEvent) => {
+      if (event.button !== 0) return;
       const selection = term.getSelection();
       if (!selection) return;
       void navigator.clipboard?.writeText(selection).catch(() => {});

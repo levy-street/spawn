@@ -1608,6 +1608,44 @@ test("Shift+right-click takes the mouse back from a program that has it", async 
   expect(binaryText(messages).slice(before)).toBe("z");
 });
 
+test.describe("copy on select", () => {
+  test.use({ permissions: ["clipboard-read", "clipboard-write"] });
+
+  test("a right-click does not copy an old selection over the clipboard", async ({ page }) => {
+    await openTerminalWithMockSocket(page, { history: "OLDTEXT here\r\n" });
+    await expect(liveTerminalRows(page)).toContainText("OLDTEXT");
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText().catch(() => ""));
+    const screen = await liveTerminal(page).locator(".xterm-screen").boundingBox();
+    if (!screen) throw new Error("no terminal screen");
+    const row = screen.y + 8;
+    const select = async () => {
+      await page.mouse.move(screen.x + 2, row);
+      await page.mouse.down();
+      await page.mouse.move(screen.x + 60, row, { steps: 5 });
+      await page.mouse.up();
+    };
+
+    await page.evaluate(() => navigator.clipboard.writeText("before"));
+    await select();
+    await expect.poll(clipboard).toContain("OLDTEXT");
+
+    // Something copied since, elsewhere; the old selection is still lit.
+    await page.evaluate(() => navigator.clipboard.writeText("copied since"));
+    await page.mouse.click(screen.x + screen.width / 2, screen.y + screen.height / 2, {
+      button: "right",
+    });
+    await page.mouse.click(screen.x + screen.width / 2, screen.y + screen.height / 2, {
+      button: "middle",
+    });
+    await page.waitForTimeout(300);
+    expect(await clipboard()).toBe("copied since");
+
+    // A selection made with the primary button still copies.
+    await select();
+    await expect.poll(clipboard).toContain("OLDTEXT");
+  });
+});
+
 test("DECSCUSR switches the rendered cursor shape", async ({ page }) => {
   await openTerminalWithMockSocket(page, { history: "ready\r\n" });
   await page.getByLabel("Session terminal").click();
