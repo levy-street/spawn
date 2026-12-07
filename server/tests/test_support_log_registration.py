@@ -200,6 +200,7 @@ async def test_registered_wire_size_gates_only_support(app, pump, monkeypatch, c
     ordinary = dict(
         type="registered",
         host_id=host,
+        late_exit_reports=True,
         account_id=owner,
         browser_device_ids=roster,
         browser_pins=[],
