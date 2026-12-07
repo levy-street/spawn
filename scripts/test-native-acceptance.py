@@ -37,6 +37,155 @@ fixture_module = load("native-acceptance-fixture")
 suite = load("native-acceptance-suite")
 
 
+class ShortBackgroundAttempts(unittest.IsolatedAsyncioTestCase):
+    """An over-long cycle is an unmet precondition; a short one is the verdict."""
+
+    def cycles(self, *results, seconds=1.0):
+        # Each cycle advances self.clock by `seconds` of simulated wall time.
+        script = list(results)
+        calls = []
+        self.now = 0.0
+
+        async def cycle():
+            calls.append(len(calls) + 1)
+            self.now += seconds
+            result = script.pop(0)
+            if isinstance(result, BaseException):
+                raise result
+            measured, same_parent = result
+            return {
+                "background_ms": 0,
+                "measured_background_ms": measured,
+                "same_parent": same_parent,
+                "recovery_ms": 1.0,
+            }
+
+        return cycle, calls
+
+    def clock(self):
+        return self.now
+
+    def test_budget_is_eight_attempts_and_six_minutes(self):
+        self.assertEqual(suite.BACKGROUND_GRACE_MS, 3000)
+        self.assertEqual(suite.SHORT_BACKGROUND_ATTEMPTS, 8)
+        self.assertEqual(suite.SHORT_BACKGROUND_BUDGET_SECONDS, 360)
+
+    async def test_over_long_cycle_is_repeated_and_every_measurement_recorded(self):
+        # The app retired its parent after 3.6 s, as it should: not a verdict.
+        cycle, calls = self.cycles((3646.0, False), (3000.0, True), (812.0, True))
+        result = await suite.short_background(cycle)
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(result["measured_background_ms"], 812.0)
+        self.assertEqual(
+            result["background_attempts"],
+            [
+                {"measured_background_ms": 3646.0, "within_grace": False, "kept_parent": False},
+                {"measured_background_ms": 3000.0, "within_grace": False, "kept_parent": True},
+                {"measured_background_ms": 812.0, "within_grace": True, "kept_parent": True},
+            ],
+        )
+
+    async def test_a_late_short_cycle_that_kept_its_parent_passes(self):
+        long = [(3005.0, False), (3094.0, True), (4389.0, False), (10292.0, False), (3528.0, False)]
+        cycle, calls = self.cycles(*long, (2450.0, True), (812.0, True), seconds=40)
+        result = await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(result["measured_background_ms"], 2450.0)
+        self.assertEqual(
+            [item["measured_background_ms"] for item in result["background_attempts"]],
+            [3005.0, 3094.0, 4389.0, 10292.0, 3528.0, 2450.0],
+        )
+        self.assertEqual(
+            [item["within_grace"] for item in result["background_attempts"]],
+            [False, False, False, False, False, True],
+        )
+
+    async def test_first_short_cycle_that_retires_the_parent_fails_without_a_retry(self):
+        cycle, calls = self.cycles((900.0, False), (900.0, True))
+        with self.assertRaisesRegex(
+            AssertionError, r"retired the parent \(attempt 1 of 8; measured 900 ms\)"
+        ):
+            await suite.short_background(cycle)
+        self.assertEqual(calls, [1])
+
+    async def test_short_cycle_after_an_over_long_one_is_still_judged(self):
+        cycle, calls = self.cycles((3646.0, False), (812.0, False), (700.0, True))
+        with self.assertRaisesRegex(
+            AssertionError, r"retired the parent \(attempt 2 of 8; measured 3646, 812 ms\)"
+        ):
+            await suite.short_background(cycle)
+        self.assertEqual(calls, [1, 2])
+
+    async def test_a_late_short_cycle_that_retired_its_parent_fails_at_once(self):
+        long = [(3646.0, False), (3100.0, True), (4200.0, False), (3001.0, False)]
+        cycle, calls = self.cycles(*long, (812.0, False), (700.0, True), seconds=40)
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"retired the parent \(attempt 5 of 8; measured 3646, 3100, 4200, 3001, 812 ms\)$",
+        ):
+            await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3, 4, 5])
+
+    async def test_no_short_cycle_fails_after_the_bounded_attempts(self):
+        long = [3646.0, 3100.0, 4200.0, 3005.0, 3094.0, 4389.0, 10292.0, 3528.0]
+        cycle, calls = self.cycles(*[(value, False) for value in long], (1.0, True), seconds=40)
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"exceeded the grace interval on all 8 attempts "
+            r"\(measured 3646, 3100, 4200, 3005, 3094, 4389, 10292, 3528 ms\)$",
+        ):
+            await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3, 4, 5, 6, 7, 8])
+
+    async def test_the_clock_ends_the_case_before_the_attempt_count(self):
+        # Each cycle takes 100 s; none starts once 360 s have passed.
+        long = [(3646.0, False), (3100.0, False), (4200.0, False), (3005.0, False)]
+        cycle, calls = self.cycles(*long, (812.0, True), seconds=100)
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"exceeded the grace interval on all 4 attempts "
+            r"\(measured 3646, 3100, 4200, 3005 ms\); "
+            r"its 360 s budget was spent after 400 s$",
+        ):
+            await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3, 4])
+
+    async def test_a_cycle_under_way_when_the_budget_runs_out_is_still_judged(self):
+        # The third cycle starts at 240 s and ends at 360 s, the budget.
+        cycle, calls = self.cycles((3646.0, False), (3100.0, False), (812.0, True), seconds=120)
+        result = await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(result["measured_background_ms"], 812.0)
+        cycle, calls = self.cycles((3646.0, False), (3100.0, False), (812.0, False), seconds=120)
+        with self.assertRaisesRegex(
+            AssertionError, r"retired the parent \(attempt 3 of 8; measured 3646, 3100, 812 ms\)$"
+        ):
+            await suite.short_background(cycle, clock=self.clock)
+        self.assertEqual(calls, [1, 2, 3])
+
+    async def test_a_failure_inside_an_over_long_cycle_is_not_retried(self):
+        # Shell survival, launch identity and recovery are checked inside every
+        # cycle, whatever its length; such a failure ends the case at once.
+        cycle, calls = self.cycles(
+            AssertionError("backgrounding replaced a live shell"), (812.0, True)
+        )
+        with self.assertRaisesRegex(AssertionError, "^backgrounding replaced a live shell$"):
+            await suite.short_background(cycle)
+        self.assertEqual(calls, [1])
+        cycle, calls = self.cycles(
+            (3646.0, False),
+            AssertionError("two sessions did not recover on one measured peer"),
+            (812.0, True),
+        )
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"did not recover on one measured peer \(attempt 2 of 8; "
+            r"earlier cycles measured 3646 ms\)",
+        ):
+            await suite.short_background(cycle)
+        self.assertEqual(calls, [1, 2])
+
+
 class FixtureBoundaries(unittest.IsolatedAsyncioTestCase):
     def test_lifecycle_interval_uses_retained_callbacks_after_the_case_start(self):
         before = {"launchId": "same-process", "lifecycleSequence": 3}
@@ -517,6 +666,106 @@ class FixtureBoundaries(unittest.IsolatedAsyncioTestCase):
             native=True,
             timeout=10,
         )
+
+    def record_boot(self, status, launch_id, **values):
+        self.fixture.record(
+            {
+                "type": "boot",
+                "status": status,
+                "details": {
+                    "candidate_commit": self.fixture.candidate,
+                    "source_clean": True,
+                    "platform": "ios",
+                    "schema_kind": "native_simulator",
+                    "launchId": launch_id,
+                    "values": {"runId": self.fixture.run_id, **values},
+                },
+            }
+        )
+
+    def configure_boot(
+        self,
+        *relaunched_boots,
+        error="ControlUnanswered: Acceptance control /__acceptance/device got no answer",
+    ):
+        # Hosted evidence: the app's device request outlasted its 15 s limit,
+        # the fixture answered it after 20 s, and the first boot report failed.
+        self.configure_suite()
+        self.fixture.args.timeout = 60
+        self.fixture.phase = "ready"
+        self.fixture.source_clean = True
+        self.fixture.health = AsyncMock(return_value={"ready": True})
+        self.record_boot("failed", "first-launch", error=error)
+        later = list(relaunched_boots)
+
+        async def command(action, payload=None, **kwargs):
+            if action == "relaunch" and later:
+                self.record_boot(*later.pop(0))
+            return {}
+
+        self.fixture.command = AsyncMock(side_effect=command)
+
+    def relaunches(self):
+        return [
+            call
+            for call in self.fixture.command.await_args_list
+            if call.args[0] == "relaunch"
+        ]
+
+    async def test_a_failed_first_boot_is_relaunched_once_and_a_good_boot_proceeds(self):
+        self.configure_boot(("passed", "second-launch"))
+        # A direct transport is refused right after the boot checks, so the
+        # run stops there with a reason that proves boot itself passed.
+        self.fixture.args.transport = "direct"
+        with self.assertRaisesRegex(AssertionError, "direct-only smoke"):
+            await asyncio.wait_for(suite.exercise(self.fixture), 5)
+        self.assertEqual(len(self.relaunches()), 1)
+        self.assertEqual(self.relaunches()[0].kwargs["native"], True)
+        self.assertLessEqual(self.relaunches()[0].kwargs["timeout"], 60)
+        report = json.loads((self.fixture.output / "evidence.json").read_text())
+        self.assertEqual(report["launch_id"], "second-launch")
+        self.assertIn("got no answer", report["boot_relaunched_after"])
+
+    async def test_a_second_failed_boot_still_fails_without_another_relaunch(self):
+        self.configure_boot(("failed", "second-launch"))
+        with self.assertRaisesRegex(AssertionError, "native app boot failed"):
+            await asyncio.wait_for(suite.exercise(self.fixture), 5)
+        self.assertEqual(len(self.relaunches()), 1)
+        report = json.loads((self.fixture.output / "evidence.json").read_text())
+        self.assertEqual(report["failure_reason"], "native app boot failed")
+
+    async def test_a_product_boot_error_is_not_relaunched_and_fails_at_once(self):
+        # A relaunch keeps storage and takes the restored-login path, so it
+        # could pass a fault only a first launch reaches.
+        for error in (
+            "Error: Authenticated app did not initialize.",
+            "Error: Fixture candidate differs from the embedded native candidate.",
+            "Error: Acceptance control /__acceptance/device: 503",
+        ):
+            with self.subTest(error=error):
+                self.configure_boot(("passed", "second-launch"), error=error)
+                with self.assertRaisesRegex(AssertionError, "native app boot failed"):
+                    await asyncio.wait_for(suite.exercise(self.fixture), 5)
+                self.assertEqual(self.relaunches(), [])
+                report = json.loads((self.fixture.output / "evidence.json").read_text())
+                self.assertNotIn("boot_relaunched_after", report)
+                self.fixture.events.clear()
+
+    async def test_the_report_names_its_fixture_run(self):
+        self.configure_boot(("passed", "second-launch"))
+        self.fixture.args.transport = "direct"
+        with self.assertRaisesRegex(AssertionError, "direct-only smoke"):
+            await asyncio.wait_for(suite.exercise(self.fixture), 5)
+        report = json.loads((self.fixture.output / "evidence.json").read_text())
+        self.assertEqual(report["run_id"], self.fixture.run_id)
+
+    async def test_a_relaunch_that_never_boots_fails_inside_the_same_budget(self):
+        self.configure_boot()
+        with patch.object(suite, "NATIVE_BOOT_TIMEOUT_SECONDS", 0.5, create=True):
+            with self.assertRaisesRegex(AssertionError, "never booted after one relaunch"):
+                await asyncio.wait_for(suite.exercise(self.fixture), 5)
+        self.assertEqual(len(self.relaunches()), 1)
+        self.assertLessEqual(self.relaunches()[0].kwargs["timeout"], 0.5)
 
     async def test_http_trace_is_bounded_and_excludes_request_secrets(self):
         messages = []

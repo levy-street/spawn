@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import re
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -205,23 +207,30 @@ def _metadata(host_id: str, version: int = HOST_CONTROL_VERSION) -> dict[str, ob
 
 
 async def _start_daemon(
-    user_id: str, host_id: str, *, shared: bool = True
+    user_id: str,
+    host_id: str,
+    *,
+    shared: bool = True,
+    keeps_peers: bool = False,
+    live_bindings: list[dict[str, object]] | None = None,
 ) -> tuple[FakeWebSocket, asyncio.Task[None]]:
     socket = FakeWebSocket(
         authorization=f"Bearer {auth.issue_daemon_token(host_id, user_id)}",
         subprotocols=["spawn.control.v3"],
     )
     task = asyncio.create_task(daemon_ws(socket))  # type: ignore[arg-type]
-    socket.queue_text(
-        {
-            "type": "register",
-            "host_name": "test-daemon",
-            "os": "linux",
-            "arch": "x86_64",
-            "version": "test",
-            "supports_device_connections": shared,
-        }
-    )
+    register: dict[str, object] = {
+        "type": "register",
+        "host_name": "test-daemon",
+        "os": "linux",
+        "arch": "x86_64",
+        "version": "test",
+        "supports_device_connections": shared,
+    }
+    if keeps_peers:
+        register["keeps_peers_across_reconnect"] = True
+        register["live_bindings"] = live_bindings or []
+    socket.queue_text(register)
     await _wait_until(
         lambda: any(message.get("type") == "registered" for message in _json_messages(socket))
     )
@@ -501,6 +510,12 @@ async def test_host_signaling_rejects_non_owner_and_cross_host_session(client):
         sum(message.get("type") == "rtc.offer" for message in _json_messages(second_daemon_ws))
         == second_rtc_count
     )
+    refused = [
+        message
+        for message in _json_messages(second_ws)
+        if message.get("type") == "rtc.status" and message.get("status") == "failed"
+    ]
+    assert "code" not in refused[0], "a session id in use is no want of room"
 
     second_ws.queue_text(
         {
@@ -941,6 +956,12 @@ async def test_host_signaling_rejects_repeated_offers_and_caps_pending_sessions(
         )
     )
     assert sum(message.get("type") == "rtc.offer" for message in _json_messages(daemon_socket)) == 1
+    repeated = [
+        message
+        for message in _json_messages(browser_socket)
+        if message.get("type") == "rtc.status" and message.get("session_id") == "pending-0"
+    ]
+    assert "code" not in repeated[-1], "a repeated offer is no want of room"
 
     for index in range(1, 8):
         browser_socket.queue_text(
@@ -965,10 +986,82 @@ async def test_host_signaling_rejects_repeated_offers_and_caps_pending_sessions(
             message.get("type") == "rtc.status"
             and message.get("session_id") == "over-cap"
             and message.get("status") == "failed"
+            and message.get("code") == "capacity"
             for message in _json_messages(browser_socket)
         )
     )
     assert sum(message.get("type") == "rtc.offer" for message in _json_messages(daemon_socket)) == 8
+
+    browser_socket.queue_disconnect()
+    await asyncio.gather(browser_task, _stop_daemon(daemon_socket, daemon_task))
+
+
+async def test_an_offer_with_no_daemon_connected_is_answered_host_offline(client):
+    """No daemon holds the host: the server answers the offer itself, with
+    `unavailable` as before and the one code only the server uses."""
+    user_id, token = await _signup(client, "host-rtc-offline@example.com")
+    host_id = await _create_host(user_id, "offline-host")
+    browser_socket = FakeWebSocket(authorization=f"Bearer {token}")
+    browser_task = asyncio.create_task(host_ws(browser_socket, host_id=host_id))  # type: ignore[arg-type]
+    await _wait_until(lambda: bool(browser_socket.sent_text))
+    browser_socket.queue_text(
+        {"type": "rtc.offer", "session_id": "nobody-home", "sdp": "v=0\r\n", **_metadata(host_id)}
+    )
+    await _wait_until(
+        lambda: any(
+            message.get("type") == "rtc.status" and message.get("session_id") == "nobody-home"
+            for message in _json_messages(browser_socket)
+        )
+    )
+    status = next(
+        message
+        for message in _json_messages(browser_socket)
+        if message.get("type") == "rtc.status" and message.get("session_id") == "nobody-home"
+    )
+    assert status["status"] == "unavailable"
+    assert status["code"] == "host_offline"
+    assert "message" not in status
+    browser_socket.queue_disconnect()
+    await asyncio.wait_for(browser_task, timeout=1)
+
+
+async def test_a_host_binding_cap_reached_at_the_daemon_is_answered_capacity(client, monkeypatch):
+    """The daemon's side of the server registers the binding; at the per-host
+    cap it answers `failed` itself, as before, and now says it was for want
+    of room."""
+    from spawn_server.ws import host_signal
+
+    monkeypatch.setattr(host_signal, "MAX_HOST_RTC_SESSIONS_PER_HOST", 1)
+    user_id, token = await _signup(client, "host-rtc-host-cap@example.com")
+    host_id = await _create_host(user_id, "host-cap")
+    daemon_socket, daemon_task = await _start_daemon(user_id, host_id)
+    browser_socket = FakeWebSocket(authorization=f"Bearer {token}")
+    browser_task = asyncio.create_task(host_ws(browser_socket, host_id=host_id))  # type: ignore[arg-type]
+    await _wait_until(lambda: bool(browser_socket.sent_text))
+
+    browser_socket.queue_text(
+        {"type": "rtc.offer", "session_id": "holds-the-cap", "sdp": "v=0\r\n", **_metadata(host_id)}
+    )
+    await _wait_until(
+        lambda: any(message.get("type") == "rtc.offer" for message in _json_messages(daemon_socket))
+    )
+    browser_socket.queue_text(
+        {"type": "rtc.offer", "session_id": "past-the-cap", "sdp": "v=0\r\n", **_metadata(host_id)}
+    )
+    await _wait_until(
+        lambda: any(
+            message.get("type") == "rtc.status" and message.get("session_id") == "past-the-cap"
+            for message in _json_messages(browser_socket)
+        )
+    )
+    status = next(
+        message
+        for message in _json_messages(browser_socket)
+        if message.get("type") == "rtc.status" and message.get("session_id") == "past-the-cap"
+    )
+    assert status["status"] == "failed"
+    assert status["code"] == "capacity"
+    assert sum(message.get("type") == "rtc.offer" for message in _json_messages(daemon_socket)) == 1
 
     browser_socket.queue_disconnect()
     await asyncio.gather(browser_task, _stop_daemon(daemon_socket, daemon_task))
@@ -1028,3 +1121,449 @@ async def test_new_daemon_claim_actively_revokes_established_old_worker_session(
 
     browser_socket.queue_disconnect()
     await asyncio.gather(browser_task, _stop_daemon(new_socket, new_task))
+
+
+async def test_statuses_after_a_rebind_reach_the_browser_from_the_current_owner(
+    client, monkeypatch
+):
+    """A binding carried over to a re-registered daemon is that daemon's now.
+
+    The browser's signal pump accepts a status only from the binding's active
+    owner, which `rebound` moved to the new daemon. The statuses the server
+    derives when that daemon's socket goes — `signalling_lost`, then the
+    orphan expiry's `unavailable` — must carry its generation, not the one the
+    binding was first made under, or the browser drops both and keeps a dead
+    connection for good (#120).
+    """
+    from spawn_server.ws import daemon as daemon_mod
+
+    user_id, token = await _signup(client, "host-rtc-rebind-statuses@example.com")
+    host_id = await _create_host(user_id, "rebind-host")
+    first_socket, first_task = await _start_daemon(user_id, host_id, keeps_peers=True)
+    browser_socket = FakeWebSocket(authorization=f"Bearer {token}")
+    browser_task = asyncio.create_task(host_ws(browser_socket, host_id=host_id))  # type: ignore[arg-type]
+    session_id = "rebound-twice"
+
+    def statuses() -> list[str]:
+        return [
+            str(message.get("status"))
+            for message in _json_messages(browser_socket)
+            if message.get("type") == "rtc.status" and message.get("session_id") == session_id
+        ]
+
+    try:
+        await _wait_until(lambda: bool(browser_socket.sent_text))
+        browser_socket.queue_text(
+            {"type": "rtc.offer", "session_id": session_id, "sdp": "v=0\r\n", **_metadata(host_id)}
+        )
+        await _wait_until(
+            lambda: any(m.get("type") == "rtc.offer" for m in _json_messages(first_socket))
+        )
+        offer = [m for m in _json_messages(first_socket) if m.get("type") == "rtc.offer"][-1]
+        first_socket.queue_text(
+            {
+                "type": "rtc.status",
+                "session_id": session_id,
+                "binding_nonce": offer["binding_nonce"],
+                "status": "connected",
+                **_metadata(host_id),
+            }
+        )
+        await _wait_until(lambda: statuses() == ["connected"])
+
+        # The first daemon's socket drops; the peer it holds lives on.
+        await _stop_daemon(first_socket, first_task)
+        await _wait_until(lambda: statuses() == ["connected", "signalling_lost"])
+
+        # It comes back inside the orphan window and names the binding.
+        live = {
+            "session_id": session_id,
+            "binding_nonce": offer["binding_nonce"],
+            "binding_generation": offer["binding_generation"],
+            **_metadata(host_id),
+        }
+        second_socket, second_task = await _start_daemon(
+            user_id, host_id, keeps_peers=True, live_bindings=[live]
+        )
+        await _wait_until(lambda: statuses()[-1:] == ["rebound"])
+        binding = await get_broker().rtc_session_for(session_id)
+        assert binding is not None and binding.daemon.host_generation is not None
+        assert binding.daemon.host_generation > offer["binding_generation"]
+
+        # Its socket drops too, and this time it does not come back.
+        monkeypatch.setattr(daemon_mod, "RTC_BINDING_ORPHAN_GRACE_SECONDS", 0.05)
+        await _stop_daemon(second_socket, second_task)
+        with contextlib.suppress(AssertionError):
+            await _wait_until(lambda: len(statuses()) >= 5)
+        assert statuses() == [
+            "connected",
+            "signalling_lost",
+            "rebound",
+            "signalling_lost",
+            "unavailable",
+        ]
+        assert await get_broker().rtc_session_for(session_id) is None
+    finally:
+        browser_socket.queue_disconnect()
+        await asyncio.wait_for(browser_task, timeout=1)
+        for task in list(daemon_mod._daemon_orphan_expiry_tasks):
+            task.cancel()
+
+
+# A short-lived attach socket says why it ended (#176). Its clock is a fake one
+# that moves only when the client's close arrives; nothing here waits on time.
+
+
+class _Clock:
+    def __init__(self, now: float = 1_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _TimedWebSocket(FakeWebSocket):
+    """A browser socket that stays open `lifetime` seconds of the fake clock."""
+
+    def __init__(self, clock: _Clock, *, lifetime: float, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.clock = clock
+        self.lifetime = lifetime
+
+    async def receive(self) -> dict[str, Any]:
+        message = await super().receive()
+        if message["type"] == "websocket.disconnect":
+            self.clock.now += self.lifetime
+        return message
+
+    def queue_close(self, code: int) -> None:
+        self._incoming.put_nowait({"type": "websocket.disconnect", "code": code})
+
+    def queue_bytes(self, payload: bytes) -> None:
+        self._incoming.put_nowait({"type": "websocket.receive", "bytes": payload})
+
+
+def _short_lived_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "spawn.ws.host"
+        and record.levelname == "WARNING"
+        and record.getMessage().startswith("short-lived host signaling socket")
+    ]
+
+
+def _assert_names_no_one(lines: list[str], *secrets: str) -> None:
+    assert lines
+    for line in lines:
+        for secret in secrets:
+            assert secret not in line
+        # No id, key, e-mail or address of any shape.
+        assert (
+            re.search(r"[0-9a-f]{8}-|[0-9a-f]{16}|[A-Za-z0-9_-]{32}|@|\d+\.\d+\.\d+", line) is None
+        )
+
+
+@pytest.fixture
+def short_lived_clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    from spawn_server.ws import host as host_mod
+
+    clock = _Clock()
+    monkeypatch.setattr(host_mod, "_socket_clock", clock)
+    monkeypatch.setattr(host_mod, "_short_lived_sockets", host_mod._ShortLivedSockets())
+    return clock
+
+
+async def test_a_short_lived_host_socket_says_why_it_ended(client, short_lived_clock, caplog):
+    user_id, token = await _signup(client, "host-ws-short-lived@example.com")
+    host_id = await _create_host(user_id, "short-lived")
+    ws = _TimedWebSocket(short_lived_clock, lifetime=0.4, authorization=f"Bearer {token}")
+    session_id = str(uuid.uuid4())
+    ws.queue_text({"type": "pong", "ts": 1})
+    ws.queue_text(
+        {"type": "rtc.offer", "session_id": session_id, "sdp": "v=0\r\n", **_metadata(host_id)}
+    )
+    # A type the client made up is counted, never named.
+    ws.queue_text({"type": f"probe-{host_id}", **_metadata(host_id), "session_id": session_id})
+    ws.queue_close(1000)
+    with caplog.at_level("WARNING", logger="spawn.ws.host"):
+        await asyncio.wait_for(host_ws(ws, host_id=host_id), timeout=5)  # type: ignore[arg-type]
+
+    # No daemon: the server itself answered the offer.
+    statuses = [frame for frame in _json_messages(ws) if frame.get("type") == "rtc.status"]
+    assert [frame["status"] for frame in statuses] == ["unavailable"]
+    assert _short_lived_lines(caplog) == [
+        "short-lived host signaling socket: ended 0.4 s after accept; client close code 1000; "
+        "rtc.config sent; received other=1, pong=1, rtc.offer=1; "
+        "last rtc.status sent unavailable (this socket's answer to a frame); "
+        "this line stands for 1 such socket of one account and host since the last line like this"
+    ]
+    _assert_names_no_one(_short_lived_lines(caplog), host_id, user_id, token, session_id)
+
+
+async def test_short_lived_host_sockets_are_told_once_every_ten_minutes_per_account_and_host(
+    client, short_lived_clock, caplog
+):
+    user_id, token = await _signup(client, "host-ws-short-lived-pacing@example.com")
+    first_host = await _create_host(user_id, "short-lived-first")
+    second_host = await _create_host(user_id, "short-lived-second")
+
+    async def attach(host_id: str, lifetime: float = 1.0) -> None:
+        ws = _TimedWebSocket(short_lived_clock, lifetime=lifetime, authorization=f"Bearer {token}")
+        ws.queue_close(1001)
+        await asyncio.wait_for(host_ws(ws, host_id=host_id), timeout=5)  # type: ignore[arg-type]
+
+    # Each socket lives one second of the fake clock; the first line is
+    # written at 1001.
+    with caplog.at_level("WARNING", logger="spawn.ws.host"):
+        await attach(first_host)
+        assert len(_short_lived_lines(caplog)) == 1
+        short_lived_clock.now += 70
+        await attach(first_host)  # 71 s on, past a minute: counted, not written
+        assert len(_short_lived_lines(caplog)) == 1
+        await attach(second_host)  # another host has its own ten minutes
+        assert len(_short_lived_lines(caplog)) == 2
+        short_lived_clock.now += 520
+        await attach(first_host)  # 593 s on: still counted, not written
+        assert len(_short_lived_lines(caplog)) == 2
+        short_lived_clock.now += 10
+        await attach(first_host)  # 604 s on: written, standing for all three
+
+    lines = _short_lived_lines(caplog)
+    assert len(lines) == 3
+    since = "of one account and host since the last line like this"
+    assert lines[0].endswith(f"this line stands for 1 such socket {since}")
+    assert lines[1].endswith(f"this line stands for 1 such socket {since}")
+    assert lines[2].endswith(f"this line stands for 3 such sockets {since}")
+    assert all(
+        "client close code 1001; rtc.config sent; received nothing;" in line for line in lines
+    )
+    assert all("last rtc.status sent none;" in line for line in lines)
+    _assert_names_no_one(lines, first_host, second_host, user_id, token)
+
+
+async def test_a_long_lived_host_socket_says_nothing_and_is_not_counted(
+    client, short_lived_clock, caplog
+):
+    user_id, token = await _signup(client, "host-ws-long-lived@example.com")
+    host_id = await _create_host(user_id, "long-lived")
+
+    async def attach(lifetime: float) -> None:
+        ws = _TimedWebSocket(short_lived_clock, lifetime=lifetime, authorization=f"Bearer {token}")
+        ws.queue_close(1000)
+        await asyncio.wait_for(host_ws(ws, host_id=host_id), timeout=5)  # type: ignore[arg-type]
+
+    with caplog.at_level("WARNING", logger="spawn.ws.host"):
+        await attach(30.0)
+        assert _short_lived_lines(caplog) == []
+        await attach(1.0)
+    lines = _short_lived_lines(caplog)
+    assert len(lines) == 1
+    assert lines[0].endswith(
+        "this line stands for 1 such socket of one account and host since the last line like this"
+    )
+
+
+async def test_a_status_from_the_signal_channel_is_not_credited_to_the_daemon(
+    short_lived_clock, caplog
+):
+    # The host's signal channel carries the daemon's statuses and the ones the
+    # server makes on its behalf, with nothing to tell them apart.
+    from spawn_server.ws import host as host_mod
+
+    conn = HostBrowserConn("owner", "host-1", FakeWebSocket())  # type: ignore[arg-type]
+    conn.accepted_at = short_lived_clock.now
+    binding = BrowserRtcSession("relayed", "a" * 32, 1, "1" * 32, float("inf"))
+    assert await _forward_if_exact_binding(
+        conn,
+        {
+            "type": "rtc.status",
+            "session_id": "relayed",
+            "binding_nonce": binding.nonce,
+            "status": "connected",
+        },
+        binding,
+        {"relayed": binding},
+        {},
+        asyncio.Lock(),
+        connected=True,
+    )
+    with caplog.at_level("WARNING", logger="spawn.ws.host"):
+        host_mod._log_short_lived_socket(conn, short_lived_clock.now + 2.5)
+    assert _short_lived_lines(caplog) == [
+        "short-lived host signaling socket: ended 2.5 s after accept; client close code none; "
+        "rtc.config not sent; received nothing; "
+        "last rtc.status sent connected "
+        "(through the host's signal channel, from the daemon or the server); "
+        "this line stands for 1 such socket of one account and host since the last line like this"
+    ]
+
+
+async def test_a_failure_in_the_short_lived_bookkeeping_changes_nothing(
+    client, short_lived_clock, monkeypatch, caplog
+):
+    from spawn_server.ws import host as host_mod
+
+    user_id, token = await _signup(client, "host-ws-short-lived-failure@example.com")
+    host_id = await _create_host(user_id, "short-lived-failure")
+
+    async def binary_frame() -> _TimedWebSocket:
+        ws = _TimedWebSocket(short_lived_clock, lifetime=0.0, authorization=f"Bearer {token}")
+        ws.queue_text({"type": "pong", "ts": 1})
+        ws.queue_bytes(b"\x00")
+        await asyncio.wait_for(host_ws(ws, host_id=host_id), timeout=5)  # type: ignore[arg-type]
+        return ws
+
+    with caplog.at_level("WARNING", logger="spawn.ws.host"):
+        healthy = await binary_frame()
+    assert healthy.closed == (4002, "binary frames are not allowed on the signaling websocket")
+    assert len(_short_lived_lines(caplog)) == 1
+    caplog.clear()
+
+    def broken(*_args: object) -> int:
+        raise RuntimeError("bookkeeping broke")
+
+    monkeypatch.setattr(host_mod._short_lived_sockets, "note", broken)
+    with caplog.at_level("WARNING", logger="spawn.ws.host"):
+        failing = await binary_frame()
+    assert failing.closed == healthy.closed
+    assert [frame.get("type") for frame in _json_messages(failing)] == [
+        frame.get("type") for frame in _json_messages(healthy)
+    ]
+    assert _short_lived_lines(caplog) == []
+    assert "crashed" not in caplog.text
+    assert "bookkeeping broke" not in caplog.text
+
+
+# A browser that gives up a peer before its offer says why (#182): one
+# `rtc.abandon` frame carrying a reason and the stage that peer had reached,
+# each from a fixed list, and nothing else.
+
+
+async def test_a_browser_that_gave_up_before_an_offer_says_why_in_the_line(
+    client, short_lived_clock, caplog
+):
+    user_id, token = await _signup(client, "host-ws-abandon@example.com")
+    host_id = await _create_host(user_id, "abandon")
+    session_id = str(uuid.uuid4())
+    ws = _TimedWebSocket(short_lived_clock, lifetime=0.6, authorization=f"Bearer {token}")
+    ws.queue_text({"type": "rtc.abandon", "reason": "identity_missing", "stage": "trust"})
+    ws.queue_text({"type": "rtc.close", "session_id": session_id, **_metadata(host_id)})
+    ws.queue_disconnect()
+    with caplog.at_level("WARNING", logger="spawn.ws.host"):
+        await asyncio.wait_for(host_ws(ws, host_id=host_id), timeout=5)  # type: ignore[arg-type]
+
+    # The frame is never answered: the socket heard only its greeting.
+    assert [frame.get("type") for frame in _json_messages(ws)] == ["rtc.config"]
+    assert ws.closed is None
+    assert _short_lived_lines(caplog) == [
+        "short-lived host signaling socket: ended 0.6 s after accept; client close code none; "
+        "rtc.config sent; received rtc.abandon=1, rtc.close=1; last rtc.status sent none; "
+        "client gave up on a peer before its offer: identity_missing (at trust); "
+        "this line stands for 1 such socket of one account and host since the last line like this"
+    ]
+    _assert_names_no_one(_short_lived_lines(caplog), host_id, user_id, token, session_id)
+
+
+async def test_an_abandon_reason_or_stage_off_the_list_is_not_named_and_the_last_one_counts(
+    client, short_lived_clock, caplog
+):
+    user_id, token = await _signup(client, "host-ws-abandon-other@example.com")
+    host_id = await _create_host(user_id, "abandon-other")
+
+    async def attach(*frames: dict[str, object]) -> str:
+        caplog.clear()
+        short_lived_clock.now += 601
+        ws = _TimedWebSocket(short_lived_clock, lifetime=1.0, authorization=f"Bearer {token}")
+        for frame in frames:
+            ws.queue_text({"type": "rtc.abandon", **frame})
+        ws.queue_disconnect()
+        with caplog.at_level("WARNING", logger="spawn.ws.host"):
+            await asyncio.wait_for(host_ws(ws, host_id=host_id), timeout=5)  # type: ignore[arg-type]
+        [line] = _short_lived_lines(caplog)
+        _assert_names_no_one([line], host_id, user_id, token)
+        return line
+
+    gave_up = "client gave up on a peer before its offer:"
+    assert f"{gave_up} other;" in await attach({"reason": f"leaked-{host_id}"})
+    assert f"{gave_up} other (at offer);" in await attach(
+        {"reason": "Timed_Out_Trust", "stage": "offer"}
+    )
+    # A stage off the list is not given: the line has no bracket, never the word.
+    for stage in (f"leaked-{host_id}", "Trust", "trust ", 3, None, ["trust"], {"at": "trust"}):
+        line = await attach({"reason": "timed_out_trust", "stage": stage})
+        assert f"{gave_up} timed_out_trust;" in line
+        assert "(at" not in line
+        assert "Trust" not in line
+    for stage in ("starting", "trust", "offer", "endorsements"):
+        line = await attach({"reason": "replaced", "stage": stage})
+        assert f"{gave_up} replaced (at {stage});" in line
+    # The last frame's reason and stage go together: an earlier stage is not
+    # carried over to a frame that gave none.
+    last = await attach(
+        {"reason": "start_failed", "stage": "starting"}, {"reason": "timed_out_endorsements"}
+    )
+    assert "received rtc.abandon=2;" in last
+    assert f"{gave_up} timed_out_endorsements;" in last
+    assert "start_failed" not in last
+    assert "(at" not in last
+
+
+async def test_a_malformed_abandon_frame_changes_nothing_else(client, short_lived_clock, caplog):
+    user_id, token = await _signup(client, "host-ws-abandon-malformed@example.com")
+    host_id = await _create_host(user_id, "abandon-malformed")
+    session_id = str(uuid.uuid4())
+
+    async def attach(*frames: dict[str, Any]) -> _TimedWebSocket:
+        short_lived_clock.now += 601
+        ws = _TimedWebSocket(short_lived_clock, lifetime=0.0, authorization=f"Bearer {token}")
+        ws.queue_text({"type": "pong", "ts": 1})
+        for frame in frames:
+            ws.queue_text(frame)
+        # An offer the server must still answer as it always has.
+        ws.queue_text(
+            {"type": "rtc.offer", "session_id": session_id, "sdp": "v=0\r\n", **_metadata(host_id)}
+        )
+        ws.queue_text({"type": "pong", "ts": 2})
+        ws.queue_disconnect()
+        with caplog.at_level("WARNING", logger="spawn.ws.host"):
+            await asyncio.wait_for(host_ws(ws, host_id=host_id), timeout=5)  # type: ignore[arg-type]
+        return ws
+
+    plain = await attach()
+    malformed = await attach(
+        {"type": "rtc.abandon"},
+        {"type": "rtc.abandon", "reason": 7},
+        {"type": "rtc.abandon", "reason": None},
+        {"type": "rtc.abandon", "reason": ["identity_missing"]},
+        {
+            "type": "rtc.abandon",
+            "reason": "identity_missing",
+            "session_id": session_id,
+            "stack": f"Error at {host_id}",
+            **_metadata(host_id),
+        },
+        {"type": "rtc.abandon", "reason": "identity_missing", "stage": f"at {host_id}"},
+        {"type": "rtc.abandon", "reason": "identity_missing", "stage": {"nested": True}},
+        {"type": "rtc.abandon", "reason": {"nested": True}, "stage": "trust"},
+    )
+
+    def answers(ws: _TimedWebSocket) -> list[tuple[object, object, object]]:
+        return [
+            (frame.get("type"), frame.get("status"), frame.get("session_id"))
+            for frame in _json_messages(ws)
+        ]
+
+    # The same frames back, the same close, the offer answered alike.
+    assert answers(malformed) == answers(plain)
+    assert answers(plain) == [
+        ("rtc.config", None, None),
+        ("rtc.status", "unavailable", session_id),
+    ]
+    assert malformed.closed == plain.closed
+    lines = _short_lived_lines(caplog)
+    assert len(lines) == 2
+    assert "client gave up" not in lines[0]
+    assert "received pong=2, rtc.abandon=8, rtc.offer=1;" in lines[1]
+    assert "client gave up on a peer before its offer: other (at trust);" in lines[1]
+    _assert_names_no_one(lines, host_id, user_id, token, session_id)

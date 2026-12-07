@@ -121,6 +121,8 @@ export interface SignalChannelLike {
 }
 
 export interface SessionTransportOptions {
+  /** Capture the current run's notice callback when a channel pair is opened. */
+  attachResultListener?: () => ((notRunning: boolean) => void) | undefined;
   sessionId: string;
   hostIdentityPublicKey: string;
   initialSize: { cols: number; rows: number };
@@ -131,6 +133,9 @@ export interface SessionTransportOptions {
   hostId?: string;
   /** Defaults to {@link CONNECT_TIMEOUT_MS}; lower values support deterministic tests. */
   connectTimeoutMs?: number;
+  /** Which run of the session the view is for, read as it attaches; the host's
+   *  word that it does not run the session holds for that run only. */
+  run?: () => string;
 }
 
 export interface SessionTransport {
@@ -145,6 +150,8 @@ export interface SessionTransport {
   /** Retains the app-owned daemon connection before the terminal WebView loads. */
   prepare?(): void;
   networkChanged?(): void;
+  /** The session has a new run: a long wait for the last one ends at once. */
+  runChanged?(run: string): void;
   open(): Promise<void>;
   close(): void;
   write(bytes: Uint8Array): void;
@@ -171,7 +178,10 @@ export interface SessionTransport {
  * agent installed a newer version of itself in the background and is still
  * running the old one.
  */
-export type AgentNotice = "update_installed";
+/** What the terminal recognises on screen: an agent's "update installed"
+ *  status, or a Codex refusing `--no-daemon` (`codex_no_daemon_refused`),
+ *  which the launch that typed it answers by typing it again without. */
+export type AgentNotice = "update_installed" | "codex_no_daemon_refused";
 
 export interface HostControlError {
   code: string;
@@ -323,6 +333,9 @@ export interface HostTransportOptions {
   probeTrustResult?: (hostId: string) => Promise<DeviceHostTrustResult>;
   /** Defaults to {@link CONNECT_TIMEOUT_MS}; lower values support deterministic tests. */
   connectTimeoutMs?: number;
+  /** Whether the app is in the foreground; defaults to React Native's
+   *  `AppState`. A host whose quick attempts are spent tries again only then. */
+  isForeground?: () => boolean;
 }
 
 export interface HostTransport {
@@ -333,6 +346,9 @@ export interface HostTransport {
   readonly capabilities?: HostCapabilities | null;
   prepare?(): void;
   networkChanged?(): void;
+  /** Whether the server lists this host as online, as its connection's owner
+   *  last heard. Until told otherwise a host counts as online. */
+  setListedOnline?(online: boolean): void;
   open(): Promise<void>;
   close(): void;
   request<T>(operation: string, payload?: unknown, options?: HostRequestOptions): Promise<T>;
@@ -351,6 +367,9 @@ export interface HostTransport {
     sessionId: string,
     options?: HostRequestOptions,
   ): Promise<import("@/terminal/transport/conversation-codec").ConversationInspection>;
+  /** Whether the Codex a window is about to run accepts `--no-daemon`
+   *  (`conv.launch`, gated on `conv.v1`). */
+  codexNoDaemon?(sessionId: string, options?: HostRequestOptions): Promise<boolean | null>;
   readRange?(
     path: string,
     offset: number,
@@ -386,6 +405,10 @@ export interface HostTransport {
   on(ev: "state", fn: (state: TransportState) => void): () => void;
   on(ev: "error", fn: (error: TransportError) => void): () => void;
   on(ev: "diagnostic", fn: (diagnostic: WorkerDiagnostic) => void): () => void;
+  /** A channel opened on the connection after the person was told SPAWN D
+   *  cannot open terminals on the host ({@link CANNOT_OPEN_MESSAGE}): that is
+   *  over, and whatever said so says so no longer. */
+  on(ev: "working", fn: () => void): () => void;
 }
 
 /** Production host-control surface. HostTransport keeps stream members optional for test doubles. */
@@ -396,6 +419,7 @@ export interface StreamingHostTransport extends HostTransport {
     sessionId: string,
     options?: HostRequestOptions,
   ): Promise<import("@/terminal/transport/conversation-codec").ConversationInspection>;
+  codexNoDaemon(sessionId: string, options?: HostRequestOptions): Promise<boolean | null>;
   readFile(path: string, options?: HostRequestOptions): Promise<HostReadableFile>;
   readRange(
     path: string,
@@ -547,5 +571,53 @@ export function iceServersNeedRefresh(
 export const CONNECT_TIMEOUT_MS = 25_000;
 export const CONNECT_TIMEOUT_MESSAGE =
   "The host did not answer in time. It may be offline, or it may not have approved this device.";
+/** Final: said only by a host tool whose own channel could not be restored in
+ *  three minutes while the host's connection was ready. A host's connection
+ *  itself is never given up (`CANNOT_OPEN_MESSAGE`). */
 export const LOST_CONNECTION_MESSAGE =
   "SPAWN D lost the connection to this host and could not restore it.";
+/** A host's connection does not work and replacing it has not helped: three
+ *  replacements in a row have not produced a working connection, or it could
+ *  not be restored in its three minutes of quick attempts. It is not given up:
+ *  replacements go on within their row, slow attempts come every five minutes
+ *  while the app is in the foreground and the server lists the host as
+ *  online, and Retry tries at once (`host-transport.ts`). */
+export const CANNOT_OPEN_CODE = "cannot_open_terminals";
+/** What the host's card and a terminal that has drawn nothing yet say
+ *  meanwhile, until a channel opens on the connection. The browser says
+ *  exactly the same. */
+export const CANNOT_OPEN_MESSAGE =
+  "SPAWN D can't open terminals on this host right now. It keeps trying.";
+/**
+ * The `rtc.status` codes the phone acts on. The full, fixed list of the codes
+ * a daemon gives with `failed` or `unavailable` is `RTC_STATUS_CODES` in
+ * `daemon/src` (`rtc.rs`), mirrored in `server/spawn_server/ws/`
+ * (`host_signal.py`), where the server adds its own; older daemons and
+ * servers send none. A code not named here, an unknown one, and none at all
+ * leave a status meaning what it always meant.
+ */
+export const RTC_STATUS_CODES = {
+  /** No room for another connection, at the host or at the server: not a
+   *  refusal, and nothing to replace. The phone keeps trying as it does after
+   *  `unavailable`. */
+  capacity: "capacity",
+  /** No daemon is connected for the host (the server's own code): as
+   *  `unavailable`, whatever the status. */
+  hostOffline: "host_offline",
+  /** The server's: the host's daemon cannot share its connection. Final. */
+  daemonUpdateRequired: "daemon_update_required",
+} as const;
+export const HOST_NO_ROOM_CODE = "host_no_room";
+/** What the host's card and a terminal that has drawn nothing yet say while
+ *  the host's newest word is that it has no room. The browser says the same. */
+export const HOST_NO_ROOM_MESSAGE =
+  "This host has no room for another connection right now. SPAWN D keeps trying.";
+/** A peer on which no new channel opens is being replaced: its channels went
+ *  unanswered while its host answered on the root, or the WebView could not
+ *  create one on it while it was ready (`worker/worker-channel-watch.js`). */
+export const CHANNELS_UNANSWERED_CODE = "channels_unanswered";
+/** What a terminal and the host's card say meanwhile. The browser says the
+ *  same, in a terminal and in the host's row (web `REBUILDING_MESSAGE`,
+ *  `lib/channel-watch.ts`). */
+export const CHANNELS_UNANSWERED_MESSAGE =
+  "The connection stopped opening new terminals and tools. SPAWN D is making a new one.";

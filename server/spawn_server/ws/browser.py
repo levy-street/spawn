@@ -24,6 +24,8 @@ from .close_codes import (
 )
 from .host_signal import (
     HOST_RTC_SESSION_TTL_SECONDS,
+    RTC_STATUS_CODE_CAPACITY,
+    RTC_STATUS_CODE_HOST_OFFLINE,
     RTC_TERMINAL_STATUSES,
     HostPresenceOwner,
     HostSignalEnvelope,
@@ -689,6 +691,7 @@ async def browser_ws(
                             "session_id": session_id,
                             "status": "unavailable",
                             "message": "No daemon is connected.",
+                            "code": RTC_STATUS_CODE_HOST_OFFLINE,
                         }
                         if valid_rtc_binding_nonce(proposed_nonce):
                             unavailable["binding_nonce"] = proposed_nonce
@@ -701,6 +704,7 @@ async def browser_ws(
                             "session_id": session_id,
                             "status": "unavailable",
                             "message": "No accepted daemon generation is connected.",
+                            "code": RTC_STATUS_CODE_HOST_OFFLINE,
                         }
                         if valid_rtc_binding_nonce(proposed_nonce):
                             unavailable["binding_nonce"] = proposed_nonce
@@ -801,6 +805,7 @@ async def browser_ws(
                                 "binding_generation": generation,
                                 "status": "failed",
                                 "message": "RTC session limit reached.",
+                                "code": RTC_STATUS_CODE_CAPACITY,
                             }
                         )
                         continue
@@ -817,6 +822,8 @@ async def browser_ws(
                         ttl_seconds=HOST_RTC_SESSION_TTL_SECONDS,
                     )
                     if not registered:
+                        # Not `capacity`: what it says is an id in use, and the
+                        # caps were answered above.
                         await conn.send_text(
                             {
                                 "type": "rtc.status",

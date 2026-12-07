@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location(
@@ -156,6 +157,50 @@ class NativeRunnerSetup(unittest.TestCase):
         with patch.object(module.subprocess, "run", side_effect=native):
             self.runner.install()
         self.assertEqual(order, ["warm-settings", "fixture", "app"])
+
+    def test_settings_warm_up_that_times_out_once_is_tried_again_with_the_same_limit(self):
+        # Hosted evidence: bootstatus had finished, the install took 33 s, and
+        # the first Settings launch then hung for its whole 120 s.
+        order, limits = [], []
+
+        def native(command, **kwargs):
+            if command[:3] == ("xcrun", "simctl", "launch"):
+                self.assertEqual(command[-1], "com.apple.Preferences")
+                limits.append(kwargs["timeout"])
+                order.append("warm-settings")
+                if len(limits) == 1:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return self.completed(command, **kwargs)
+
+        self.runner.start_fixture = Mock(side_effect=lambda: order.append("fixture"))
+        self.runner.launch = Mock(side_effect=lambda: order.append("app"))
+        with patch.object(module.subprocess, "run", side_effect=native):
+            self.runner.install()
+        self.assertEqual(order, ["warm-settings", "warm-settings", "fixture", "app"])
+        self.assertEqual(limits, [120, 120])
+
+    def test_settings_warm_up_fails_setup_after_a_second_timeout_or_any_other_failure(self):
+        for failure in ("timeout", "exit"):
+            with self.subTest(failure=failure):
+                self.runner.device = None
+                self.runner.control.reset_mock()
+                self.runner.launch.reset_mock()
+                launches = []
+
+                def native(command, **kwargs):
+                    if command[:3] == ("xcrun", "simctl", "launch"):
+                        launches.append(command)
+                        if failure == "timeout":
+                            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                        raise subprocess.CalledProcessError(3, command, "", "launch refused")
+                    return self.completed(command, **kwargs)
+
+                with patch.object(module.subprocess, "run", side_effect=native):
+                    with self.assertRaises(subprocess.SubprocessError):
+                        self.runner.install()
+                self.assertEqual(len(launches), 2 if failure == "timeout" else 1)
+                self.runner.control.assert_not_called()
+                self.runner.launch.assert_not_called()
 
     def test_ios_foreground_activates_without_url_prompt_or_process_termination(self):
         self.runner.device = DEVICE
@@ -408,6 +453,97 @@ class NativeRunnerSetup(unittest.TestCase):
         self.runner.screenshot.assert_called_once_with("runner-failure", timeout=30)
         self.runner.accessibility_dump.assert_called_once()
         self.runner.event.assert_called_once_with("finish", {"status": "failed"}, "fixture-command")
+
+    def write_evidence(self, **fields):
+        evidence = {"candidate_commit": "candidate", "run_id": "fixture-run", "status": "passed",
+                    "completed_at": "2026-12-01T12:15:14+00:00", "cleanup_passed": True, **fields}
+        evidence = {key: value for key, value in evidence.items() if value is not None}
+        (self.runner.args.output / "evidence.json").write_text(json.dumps(evidence))
+
+    def refused_after_final_screenshot(self):
+        # Hosted evidence: the suite recorded a pass, asked for its final
+        # screenshot with a 10 s wait, and stopped; the screenshot took 19 s.
+        self.runner.device = self.runner.validated_device = DEVICE
+        self.runner.collect_logs.reset_mock()
+        self.runner.install = Mock()
+        refused = urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+        commands = iter([{"id": "final-screenshot", "action": "screenshot"}])
+        self.runner.control = Mock(side_effect=lambda path, body=None: next(commands))
+        self.runner.perform = Mock(return_value={"screenshot": "acceptance-final.png"})
+        self.runner.event.side_effect = refused
+        self.runner.capture_failure = Mock()
+        return refused
+
+    def test_refusal_after_the_suite_recorded_a_pass_ends_the_run_passed(self):
+        self.refused_after_final_screenshot()
+        self.write_evidence()
+        self.assertEqual(self.runner.execute(), 0)
+        self.runner.capture_failure.assert_not_called()
+        self.runner.collect_logs.assert_called_once()
+        trace = (self.runner.args.output / "native-runner.jsonl").read_text()
+        self.assertIn("stopped after recording a passed verdict", trace)
+
+    def test_refusal_without_a_completed_pass_for_this_candidate_still_fails(self):
+        for evidence in (None, {"status": "running"}, {"status": "failed"},
+                         {"completed_at": None}, {"candidate_commit": "other"},
+                         {"run_id": "other-run"}, {"run_id": None}):
+            with self.subTest(evidence=evidence):
+                refused = self.refused_after_final_screenshot()
+                path = self.runner.args.output / "evidence.json"
+                if evidence is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    self.write_evidence(**evidence)
+                with self.assertRaises(urllib.error.URLError) as error:
+                    self.runner.execute()
+                self.assertIs(error.exception, refused)
+                self.runner.capture_failure.assert_called_once()
+
+    def test_a_recorded_pass_waits_for_its_cleanup_record(self):
+        # The fixture records cleanup only after its API has stopped refusing.
+        self.refused_after_final_screenshot()
+        self.write_evidence(cleanup_passed=None)
+        waits = []
+
+        def cleanup_recorded(seconds):
+            waits.append(seconds)
+            self.write_evidence()
+
+        with patch.object(module.time, "sleep", side_effect=cleanup_recorded):
+            self.assertEqual(self.runner.execute(), 0)
+        self.assertEqual(waits, [module.CLEANUP_RECORD_POLL_SECONDS])
+
+    def test_a_pass_whose_cleanup_is_never_recorded_fails_after_its_wait(self):
+        refused = self.refused_after_final_screenshot()
+        self.write_evidence(cleanup_passed=None)
+        with patch.object(module, "CLEANUP_RECORD_TIMEOUT_SECONDS", 0.05), \
+                patch.object(module, "CLEANUP_RECORD_POLL_SECONDS", 0.01):
+            with self.assertRaises(urllib.error.URLError) as error:
+                self.runner.execute()
+        self.assertIs(error.exception, refused)
+        self.runner.capture_failure.assert_called_once()
+
+    def test_a_pass_rewritten_failed_by_cleanup_fails(self):
+        refused = self.refused_after_final_screenshot()
+        self.write_evidence(cleanup_passed=None)
+
+        def cleanup_failed(seconds):
+            self.write_evidence(status="failed", cleanup_passed=False,
+                                failure_reason="cleanup: fixture worker cleanup failed")
+
+        with patch.object(module.time, "sleep", side_effect=cleanup_failed):
+            with self.assertRaises(urllib.error.URLError) as error:
+                self.runner.execute()
+        self.assertIs(error.exception, refused)
+
+    def test_other_errors_after_a_recorded_pass_still_fail(self):
+        self.refused_after_final_screenshot()
+        self.write_evidence()
+        failure = urllib.error.URLError(TimeoutError("timed out"))
+        self.runner.event.side_effect = failure
+        with self.assertRaises(urllib.error.URLError) as error:
+            self.runner.execute()
+        self.assertIs(error.exception, failure)
 
     def test_failed_action_reporting_cannot_replace_original_runtime_error(self):
         self.configure_android_capture()

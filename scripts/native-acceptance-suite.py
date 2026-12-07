@@ -9,15 +9,98 @@ import math
 import os
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
 NATIVE_BOOT_TIMEOUT_SECONDS = 180
+# How the app's controller reports one of its requests to this fixture that
+# got no HTTP answer (mobile/e2e/native-controller.tsx, ControlUnanswered).
+HARNESS_UNANSWERED = "ControlUnanswered: Acceptance control /__acceptance/"
+# The app retires its parent connection once it has spent three seconds in the
+# background (mobile/src/terminal/TerminalSurface.tsx, HostTransportSurface.tsx).
+BACKGROUND_GRACE_MS = 3000
+# A slow hosted simulator can take longer than the grace interval just to leave
+# and re-enter the app, and the suite cannot tell that from an app reporting its
+# lifecycle late. A cycle measured at or beyond the interval is not judged; the
+# short case repeats it until one lands inside the interval or its budget is
+# spent: at most SHORT_BACKGROUND_ATTEMPTS cycles, and no cycle starts once
+# SHORT_BACKGROUND_BUDGET_SECONDS have passed since its first cycle began.
+# On a slow hosted macOS runner a cycle that runs long costs about 40 s (three
+# took 114 s together): each of its two `simctl launch` app switches took 3 to
+# 14 s, and the app then rebuilds the parent it retired. Eight such cycles take
+# about five and a half minutes, so the clock ends the case first only when
+# cycles average more than about 50 s. The worst case, the budget plus the one
+# cycle already under way, stays well inside the native runner's 30-minute
+# command budget (.github/workflows/native-acceptance.yml), of which the other
+# cases use about four minutes.
+SHORT_BACKGROUND_ATTEMPTS = 8
+SHORT_BACKGROUND_BUDGET_SECONDS = 360
 
 
 def require(condition: Any, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+async def short_background(
+    cycle: Any, *, clock: Callable[[], float] = time.monotonic
+) -> dict[str, Any]:
+    """Judge the first background cycle that is actually short.
+
+    `cycle()` backgrounds and foregrounds the app once and returns only after
+    the app has recovered to one ready, measured parent with fresh input and
+    the same session shells. A cycle measured at or beyond the grace interval
+    is an unmet precondition, not a verdict: the app may rightly have retired
+    its parent then, and the next cycle measures from the recovered parent.
+    The first cycle inside the interval must keep the parent it started with.
+    Cycles repeat until one is inside the interval, SHORT_BACKGROUND_ATTEMPTS
+    have run, or SHORT_BACKGROUND_BUDGET_SECONDS have passed; a cycle under
+    way when the budget runs out still completes and is judged.
+    """
+    attempts: list[dict[str, Any]] = []
+    started = clock()
+
+    def measured() -> str:
+        return ", ".join(f"{item['measured_background_ms']:.0f}" for item in attempts)
+
+    for number in range(1, SHORT_BACKGROUND_ATTEMPTS + 1):
+        if attempts and clock() - started >= SHORT_BACKGROUND_BUDGET_SECONDS:
+            break
+        try:
+            result = await cycle()
+        except AssertionError as error:
+            if not attempts:
+                raise
+            raise AssertionError(
+                f"{error} (attempt {number} of {SHORT_BACKGROUND_ATTEMPTS}; "
+                f"earlier cycles measured {measured()} ms)"
+            ) from error
+        within_grace = result["measured_background_ms"] < BACKGROUND_GRACE_MS
+        attempts.append(
+            {
+                "measured_background_ms": result["measured_background_ms"],
+                "within_grace": within_grace,
+                "kept_parent": result["same_parent"],
+            }
+        )
+        if within_grace:
+            require(
+                result["same_parent"],
+                "short background unexpectedly retired the parent "
+                f"(attempt {number} of {SHORT_BACKGROUND_ATTEMPTS}; measured {measured()} ms)",
+            )
+            return {**result, "background_attempts": attempts}
+    spent = (
+        ""
+        if len(attempts) == SHORT_BACKGROUND_ATTEMPTS
+        else f"; its {SHORT_BACKGROUND_BUDGET_SECONDS} s budget was spent after "
+        f"{clock() - started:.0f} s"
+    )
+    raise AssertionError(
+        "short-background test exceeded the grace interval on all "
+        f"{len(attempts)} attempts (measured {measured()} ms){spent}"
+    )
 
 
 def lifecycle_interval(before: dict, after: dict) -> tuple[float, float] | None:
@@ -124,6 +207,9 @@ async def exercise(fixture: Any) -> None:
         "suite": "native_connections",
         "status": "running",
         "candidate_commit": fixture.candidate,
+        # The native runner ends a run with this report's verdict only when
+        # the report names the fixture run it is driving.
+        "run_id": fixture.run_id,
         "source_clean": fixture.source_clean,
         "baseline_commit": fixture.args.baseline,
         "physical_device": False,
@@ -268,11 +354,45 @@ async def exercise(fixture: Any) -> None:
             message="native fixture was never provisioned",
         )
         await fixture.health()
+        boot_deadline = time.monotonic() + min(
+            fixture.args.timeout, NATIVE_BOOT_TIMEOUT_SECONDS
+        )
         event = await eventually(
             boot,
-            timeout=min(fixture.args.timeout, NATIVE_BOOT_TIMEOUT_SECONDS),
+            timeout=boot_deadline - time.monotonic(),
             message="native app never booted",
         )
+        boot_error = str(event["details"].get("values", {}).get("error", ""))
+        if (
+            event.get("status") != "passed"
+            and boot_error.startswith(HARNESS_UNANSWERED)
+            and boot_deadline > time.monotonic()
+        ):
+            # The runner launches the app once. On a loaded runner the app's
+            # request to this fixture can outlast its 15-second limit (the
+            # fixture answered a device endorsement after 20 seconds), and the
+            # app reports a failed boot. That one harness failure gets one
+            # relaunch inside the same budget; a second failed boot, or none,
+            # still fails. Any other failed boot is the product's and fails at
+            # once: a relaunch keeps storage and would take the restored-login
+            # path, hiding a fault only a first launch reaches.
+            failed_launch = event["details"].get("launchId")
+            report["boot_relaunched_after"] = boot_error[:500]
+            await fixture.command(
+                "relaunch", native=True, timeout=boot_deadline - time.monotonic()
+            )
+
+            async def relaunched() -> dict[str, Any] | None:
+                latest = await boot()
+                if latest and latest["details"].get("launchId") != failed_launch:
+                    return latest
+                return None
+
+            event = await eventually(
+                relaunched,
+                timeout=boot_deadline - time.monotonic(),
+                message="native app never booted after one relaunch",
+            )
         metadata = event["details"]
         require(
             fixture.source_clean,
@@ -379,7 +499,7 @@ async def exercise(fixture: Any) -> None:
         await case("shared_transport", shared)
         initial_pids = process_ids()
 
-        async def background(milliseconds: int) -> dict[str, Any]:
+        async def background_cycle(milliseconds: int) -> dict[str, Any]:
             before = await snapshot()
             started = time.monotonic()
             await fixture.command(
@@ -400,41 +520,45 @@ async def exercise(fixture: Any) -> None:
             measured_ms = active_ms - inactive_ms
             after = await wait_ready(min_sample_ms=active_ms)
             require(measured_ms > 0, "native background interval was not measured")
-            same_parent = (
-                before["peer"]["workerId"] == after["peer"]["workerId"]
-                and before["peer"]["createdPeerCount"]
-                == after["peer"]["createdPeerCount"]
-            )
+            # No background of any length may replace a session shell.
             require(
                 process_ids() == initial_pids, "backgrounding replaced a live shell"
             )
-            if milliseconds < 3000:
-                require(
-                    measured_ms < 3000,
-                    "short-background test exceeded the grace interval",
-                )
-                require(
-                    same_parent,
-                    "short background unexpectedly retired the parent",
-                )
-            else:
-                require(
-                    measured_ms >= 3000,
-                    "long-background test did not cross the retirement interval",
-                )
-                require(not same_parent, "long background did not retire the parent")
             return {
                 "background_ms": milliseconds,
                 "measured_background_ms": measured_ms,
+                "same_parent": (
+                    before["peer"]["workerId"] == after["peer"]["workerId"]
+                    and before["peer"]["createdPeerCount"]
+                    == after["peer"]["createdPeerCount"]
+                ),
                 "recovery_ms": (time.monotonic() - started) * 1000,
                 "shell_pids": initial_pids,
                 "live_peers": after["peer"]["livePeerCount"],
             }
 
+        async def background(milliseconds: int) -> dict[str, Any]:
+            result = await background_cycle(milliseconds)
+            same_parent = result.pop("same_parent")
+            require(
+                result["measured_background_ms"] >= BACKGROUND_GRACE_MS,
+                "long-background test did not cross the retirement interval",
+            )
+            require(not same_parent, "long background did not retire the parent")
+            return result
+
         # OS activation itself takes time. Immediately request foreground for
         # the short case; accept it only if real callbacks prove a nonzero gap
-        # below three seconds and the original parent survives unchanged.
-        await case("background_short", lambda: background(0))
+        # below three seconds and the parent the judged cycle started with
+        # survives unchanged. A cycle measured at three seconds or longer is
+        # repeated (short_background); the suite cannot tell OS latency from
+        # app latency.
+        async def short() -> dict[str, Any]:
+            result = await short_background(lambda: background_cycle(0))
+            del result["same_parent"]  # Kept per attempt as kept_parent.
+            return result
+
+        await case("background_short", short)
         await case("background_retire", lambda: background(5000))
 
         async def restart() -> dict[str, Any]:

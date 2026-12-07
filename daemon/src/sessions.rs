@@ -2,7 +2,7 @@
 //! holds the durable view; we use this map only to route inbound frames to
 //! the right PTY and to enumerate `existing_sessions` on (re)connect.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -20,9 +20,13 @@ pub struct SessionRegistry {
     /// One-shot guard for startup worker discovery. The first WS session of
     /// the process triggers discovery; reconnects skip.
     discovery_done: Arc<AtomicBool>,
-    /// Serializes lazy worker adoption so concurrent snapshot/input bursts do
-    /// not create competing connections to the same worker.
-    attach_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The validated directory used by the completed startup scan.
+    discovered_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    /// Preserve serialization of the existing lazy adoption path.
+    attach_lock: Arc<AsyncMutex<()>>,
+    /// Launch, lazy adoption and the whole restart have gaps outside the
+    /// generation transition. A device may inspect only between those jobs.
+    worker_gates: Arc<Mutex<HashMap<Uuid, Weak<tokio::sync::RwLock<()>>>>>,
     /// Serializes the linearization point between a concrete backend
     /// generation and RTC peer insertion/teardown for its UUID. The registry
     /// entry itself remains behind the small synchronous lock above; this
@@ -33,7 +37,14 @@ pub struct SessionRegistry {
 struct RegistryEntry {
     generation: u64,
     handle: SessionHandle,
+    /// The environment this daemon started the window's shell with, when it
+    /// started it (not for a worker it adopted): what `codex_launch` asks the
+    /// window's Codex with.
+    launch_env: Option<LaunchEnv>,
 }
+
+/// The environment this daemon started a window's shell with.
+pub type LaunchEnv = Arc<BTreeMap<String, String>>;
 
 /// Immutable identity of one concrete backend registered for a session UUID.
 ///
@@ -94,9 +105,27 @@ impl SessionRegistry {
         !self.discovery_done.swap(true, Ordering::SeqCst)
     }
 
-    /// Guard held for the duration of a lazy worker adoption.
     pub async fn lock_attach(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.attach_lock.lock().await
+    }
+
+    pub fn finish_discovery(&self, dir: std::path::PathBuf) {
+        let _ = self.discovered_dir.set(dir);
+    }
+
+    pub fn discovered_dir(&self) -> Option<&std::path::PathBuf> {
+        self.discovered_dir.get()
+    }
+
+    pub fn worker_gate(&self, id: Uuid) -> Arc<tokio::sync::RwLock<()>> {
+        let mut gates = self.worker_gates.lock().expect("worker gates");
+        if let Some(gate) = gates.get(&id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        gates.insert(id, Arc::downgrade(&gate));
+        gate
     }
 
     /// Lock one session UUID's backend-generation transition.
@@ -123,6 +152,29 @@ impl SessionRegistry {
         transition.lock_owned().await
     }
 
+    /// Whether anyone holds or waits for `id`'s generation transition: a
+    /// registration, restart, exit or attach is in the middle of changing or
+    /// reading what runs under that id.
+    pub fn generation_transition_in_progress(&self, id: Uuid) -> bool {
+        self.generation_transitions
+            .lock()
+            .expect("session generation transitions lock")
+            .get(&id)
+            .is_some_and(|transition| transition.strong_count() > 0)
+    }
+
+    /// How many hold or wait for `id`'s generation transition right now. A
+    /// test that holds the transition itself reads two once something else
+    /// has reached the lock and is parked on it.
+    #[cfg(test)]
+    pub(crate) fn generation_transition_holders(&self, id: Uuid) -> usize {
+        self.generation_transitions
+            .lock()
+            .expect("session generation transitions lock")
+            .get(&id)
+            .map_or(0, Weak::strong_count)
+    }
+
     pub fn contains(&self, id: Uuid) -> bool {
         self.inner.lock().expect("sessions lock").contains_key(&id)
     }
@@ -146,13 +198,24 @@ impl SessionRegistry {
             .is_some_and(|entry| entry.generation == binding.generation)
     }
 
+    #[cfg(test)]
     pub fn insert(&self, handle: SessionHandle) -> u64 {
+        self.insert_launched(handle, None)
+    }
+
+    /// `insert`, with the environment this daemon started the shell with when
+    /// it started it (`handle_session_create`; none for an adopted worker).
+    pub fn insert_launched(&self, handle: SessionHandle, launch_env: Option<LaunchEnv>) -> u64 {
         let id = handle.session_id;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.inner
-            .lock()
-            .expect("sessions lock")
-            .insert(id, RegistryEntry { generation, handle });
+        self.inner.lock().expect("sessions lock").insert(
+            id,
+            RegistryEntry {
+                generation,
+                handle,
+                launch_env,
+            },
+        );
         generation
     }
 
@@ -216,7 +279,7 @@ impl SessionRegistry {
             .map(|entry| entry.handle.control.clone())
     }
 
-    /// The shell a window's processes hang from, for read-only inspection
+    /// The shell a window's processes hang from, for inspecting them
     /// (`host_conv`). `None` for an unknown session or a worker that never
     /// reported its shell.
     pub fn shell_pid(&self, id: Uuid) -> Option<u32> {
@@ -225,6 +288,41 @@ impl SessionRegistry {
             .expect("sessions lock")
             .get(&id)
             .and_then(|entry| entry.handle.shell_pid())
+    }
+
+    /// Note the environment the window's current shell was started with, as
+    /// `insert_launched` does.
+    #[cfg(all(test, unix))]
+    pub fn set_launch_env(&self, id: Uuid, env: LaunchEnv) {
+        if let Some(entry) = self.inner.lock().expect("sessions lock").get_mut(&id) {
+            entry.launch_env = Some(env);
+        }
+    }
+
+    /// The environment and folder the window's current shell was started
+    /// with, when this daemon started it.
+    pub fn launch_context(&self, id: Uuid) -> Option<(LaunchEnv, Arc<str>)> {
+        let guard = self.inner.lock().expect("sessions lock");
+        let entry = guard.get(&id)?;
+        Some((entry.launch_env.clone()?, Arc::clone(&entry.handle.cwd)))
+    }
+
+    /// Every window whose worker has reported both its shell and what runs
+    /// in its foreground: (session, shell pid, foreground basename), for
+    /// `host_conv::watch`.
+    pub fn foregrounds(&self) -> Vec<(Uuid, u32, String)> {
+        self.inner
+            .lock()
+            .expect("sessions lock")
+            .iter()
+            .filter_map(|(id, entry)| {
+                Some((
+                    *id,
+                    entry.handle.shell_pid()?,
+                    entry.handle.control.foreground()?,
+                ))
+            })
+            .collect()
     }
 
     pub fn cwd_for_binding(&self, binding: SessionBinding) -> Option<Arc<str>> {

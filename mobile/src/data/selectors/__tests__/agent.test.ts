@@ -8,6 +8,7 @@ import {
   commandBasename,
   identifyAgent,
   newAgentConversationId,
+  queuedLaunch,
   runningAgent,
   sessionAgent,
   sortAgents,
@@ -41,6 +42,7 @@ const BUILT_INS = [
     command: "aider --model claude-sonnet-4-6",
   }),
   agent({ id: "hermes", name: "hermes", kind: "hermes", command: "hermes" }),
+  agent({ id: "antigravity", name: "antigravity", kind: "antigravity", command: "agy" }),
 ];
 
 describe("agent identity", () => {
@@ -50,8 +52,15 @@ describe("agent identity", () => {
     ["opencode", "opencode", "OpenCode"],
     ["aider", "aider", "Aider Sonnet"],
     ["hermes", "hermes", "Hermes Agent"],
+    ["agy", "antigravity", "Antigravity CLI"],
   ])("recognizes %s", (command, logoKey, displayName) => {
     expect(identifyAgent(command, BUILT_INS)).toMatchObject({ logoKey, displayName });
+  });
+
+  it("knows agy by its whole executable name, with no definition to go on", () => {
+    expect(identifyAgent("agy", [])).toMatchObject({ logoKey: "antigravity" });
+    expect(identifyAgent("agy.exe", [])).toMatchObject({ logoKey: "antigravity" });
+    expect(identifyAgent("stagy", [])).toMatchObject({ logoKey: null, displayName: "stagy" });
   });
 
   it("matches a custom definition by executable basename", () => {
@@ -169,6 +178,7 @@ describe("conversation grammar", () => {
   const claude = agent({ kind: "claude-code", command: "claude", name: "Claude Code" });
   const codex = agent({ kind: "codex", command: "codex", name: "codex" });
   const hermes = agent({ kind: "hermes", command: "hermes", name: "hermes" });
+  const agy = agent({ kind: "antigravity", command: "agy", name: "antigravity" });
   const id = "3f1c9b6e-2c7e-4f39-9a55-0d5b7d2f1a10";
 
   test("Claude Code is launched under an id SPAWN D chose and resumed by it", () => {
@@ -194,17 +204,74 @@ describe("conversation grammar", () => {
     );
   });
 
-  test("Codex names its own sessions: resumed by an id the host named, else the latest one", () => {
+  test("Codex names its own sessions: resumed by an id the host named, else its own picker", () => {
     expect(newAgentConversationId("codex", () => id)).toBeNull();
     expect(agentLaunchCommand(codex, id)).toBe("codex");
     expect(agentResumeCommand(codex, id)).toBe(`codex resume ${id}`);
-    expect(agentResumeCommand(codex, null)).toBe("codex resume --last");
+    expect(agentResumeCommand(codex, null)).toBe("codex resume");
     expect(
       agentResumeCommand(
         { ...codex, yolo: true, yolo_args: "--dangerously-bypass-approvals-and-sandbox" },
         null,
       ),
-    ).toBe("codex --dangerously-bypass-approvals-and-sandbox resume --last");
+    ).toBe("codex --dangerously-bypass-approvals-and-sandbox resume");
+  });
+
+  test("Codex can be built with --no-daemon, for the terminal to type where the host allows it", () => {
+    // `--no-daemon`, typed only where the window's host says, just before
+    // typing, that the window's `codex` accepts it.
+    const facts = { codexNoDaemon: true };
+    expect(agentLaunchCommand(codex, null, facts)).toBe("codex --no-daemon");
+    expect(agentResumeCommand(codex, id, facts)).toBe(`codex --no-daemon resume ${id}`);
+    expect(agentResumeCommand(codex, null, facts)).toBe("codex --no-daemon resume");
+    const yolo = { ...codex, yolo: true, yolo_args: "--dangerously-bypass-approvals-and-sandbox" };
+    expect(agentResumeCommand(yolo, id, facts)).toBe(
+      `codex --no-daemon --dangerously-bypass-approvals-and-sandbox resume ${id}`,
+    );
+    expect(
+      agentInstallAndLaunchCommand({ ...codex, install: "npm i -g @openai/codex" }, null, facts),
+    ).toBe("npm i -g @openai/codex && codex --no-daemon");
+    // Without the option: Codex as it always was.
+    for (const said of [undefined, { codexNoDaemon: false }]) {
+      expect(agentLaunchCommand(codex, null, said)).toBe("codex");
+      expect(agentResumeCommand(codex, id, said)).toBe(`codex resume ${id}`);
+    }
+    // Only the plain `codex` the host asks about, with the window's PATH;
+    // never another agent.
+    expect(agentLaunchCommand({ ...codex, command: "npx @openai/codex" }, null, facts)).toBe(
+      "npx @openai/codex",
+    );
+    expect(agentLaunchCommand({ ...codex, env: { PATH: "/opt/old/bin" } }, null, facts)).toBe(
+      "PATH=/opt/old/bin codex",
+    );
+    expect(agentLaunchCommand(claude, id, facts)).toBe(`claude --session-id ${id}`);
+    // Queued: both forms for a plain Codex, one for anything else.
+    expect(queuedLaunch((options) => agentLaunchCommand(codex, null, options))).toEqual({
+      command: "codex",
+      codexNoDaemon: "codex --no-daemon",
+    });
+    expect(queuedLaunch((options) => agentLaunchCommand(claude, id, options))).toEqual({
+      command: `claude --session-id ${id}`,
+      codexNoDaemon: null,
+    });
+  });
+
+  test("Antigravity CLI names its own conversations: resumed by a named id, else this folder's latest", () => {
+    expect(newAgentConversationId("antigravity", () => id)).toBeNull();
+    expect(agentLaunchCommand(agy, id)).toBe("agy");
+    expect(agentResumeCommand(agy, id)).toBe(`agy --conversation ${id}`);
+    expect(agentResumeCommand(agy, null)).toBe("agy --continue");
+    expect(agentResumeCommand(agy, "--dangerously-skip-permissions")).toBe("agy --continue");
+    expect(
+      agentResumeCommand({ ...agy, yolo: true, yolo_args: "--dangerously-skip-permissions" }, null),
+    ).toBe("agy --dangerously-skip-permissions --continue");
+    expect(agentCanResume("antigravity")).toBe(true);
+    // Codex's `--no-daemon` is Codex's alone: an Antigravity launch is queued
+    // in one form.
+    expect(queuedLaunch((options) => agentResumeCommand(agy, null, options) ?? "")).toEqual({
+      command: "agy --continue",
+      codexNoDaemon: null,
+    });
   });
 
   test("an agent with no grammar launches plainly and cannot be resumed", () => {
@@ -233,7 +300,7 @@ describe("conversation grammar", () => {
     ]) {
       expect(agentLaunchCommand(yolo, bad)).toBe("claude");
       expect(agentResumeCommand(yolo, bad)).toBe("claude --continue");
-      expect(agentResumeCommand(codex, bad)).toBe("codex resume --last");
+      expect(agentResumeCommand(codex, bad)).toBe("codex resume");
       expect(agentInstallAndLaunchCommand({ ...claude, install: "npm i -g x" }, bad)).toBe(
         "npm i -g x && claude",
       );

@@ -1,7 +1,8 @@
-import { act, render, screen } from "@testing-library/react-native";
+import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import { StyleSheet, type ViewStyle } from "react-native";
 
 import { ConnectionStateOverlay } from "@/components/terminal-ui/connection-status";
+import { useConnectionStore } from "@/data/stores/connection";
 import { ThemeProvider } from "@/theme";
 
 function bannerStyle(testID: string): ViewStyle {
@@ -116,6 +117,25 @@ describe("a terminal blocked on this device's approval", () => {
     expect(screen.queryByText("Connection failed")).toBeNull();
   });
 
+  test("a host with no room is not a host that has not approved this device", async () => {
+    const noRoom = "This host has no room for another connection right now. SPAWN D keeps trying.";
+    await render(
+      <ThemeProvider>
+        <ConnectionStateOverlay
+          error={{ code: "host_no_room", message: noRoom, retryable: true }}
+          hasEverBeenReady={false}
+          onDeviceTrust={jest.fn()}
+          onRetry={jest.fn()}
+          state="reconnecting"
+        />
+      </ThemeProvider>,
+    );
+
+    expect(screen.getByText(noRoom)).toBeOnTheScreen();
+    expect(screen.queryByText("Waiting for approval")).toBeNull();
+    expect(screen.queryByText("Approve this device")).toBeNull();
+  });
+
   test("an ordinary failure is still an ordinary failure", async () => {
     await render(
       <ThemeProvider>
@@ -135,6 +155,79 @@ describe("a terminal blocked on this device's approval", () => {
   });
 });
 
+describe("a terminal that has drawn nothing, on a host SPAWN D cannot open terminals on", () => {
+  const HOST = "00112233-4455-6677-8899-aabbccddeeff";
+  const CANNOT_OPEN = {
+    code: "cannot_open_terminals",
+    message: "SPAWN D can't open terminals on this host right now. It keeps trying.",
+    retryable: true,
+  };
+
+  test("offers the host connection's own Retry, the one on the host's card", async () => {
+    const retry = jest.fn();
+    useConnectionStore.getState().setHostRetry(HOST, retry);
+    let view: Awaited<ReturnType<typeof render>> | undefined;
+    try {
+      view = await render(
+        <ThemeProvider>
+          <ConnectionStateOverlay
+            error={CANNOT_OPEN}
+            hasEverBeenReady={false}
+            hostId={HOST}
+            onRetry={jest.fn()}
+            sharedConnectionUnavailable
+            state="reconnecting"
+          />
+        </ThemeProvider>,
+      );
+      expect(screen.getByText(CANNOT_OPEN.message)).toBeOnTheScreen();
+      await fireEvent.press(screen.getByRole("button", { name: "Retry connection" }));
+      expect(retry).toHaveBeenCalledTimes(1);
+    } finally {
+      // Unmounted first: putting the store back is then no update to anything.
+      await view?.unmount();
+      useConnectionStore.getState().setHostRetry(HOST, null);
+    }
+  });
+
+  test("offers no more than before for any other notice, or once the terminal has drawn", async () => {
+    useConnectionStore.getState().setHostRetry(HOST, jest.fn());
+    let view: Awaited<ReturnType<typeof render>> | undefined;
+    try {
+      view = await render(
+        <ThemeProvider>
+          <ConnectionStateOverlay
+            error={{ code: "connection_lost", message: "Lost.", retryable: true }}
+            hasEverBeenReady={false}
+            hostId={HOST}
+            onRetry={jest.fn()}
+            sharedConnectionUnavailable
+            state="reconnecting"
+          />
+        </ThemeProvider>,
+      );
+      expect(screen.queryByText("Retry")).toBeNull();
+      await view.rerender(
+        <ThemeProvider>
+          <ConnectionStateOverlay
+            error={CANNOT_OPEN}
+            hasEverBeenReady
+            hostId={HOST}
+            onRetry={jest.fn()}
+            sharedConnectionUnavailable
+            state="reconnecting"
+          />
+        </ThemeProvider>,
+      );
+      expect(screen.getByText("Connection paused")).toBeOnTheScreen();
+      expect(screen.queryByText("Retry")).toBeNull();
+    } finally {
+      await view?.unmount();
+      useConnectionStore.getState().setHostRetry(HOST, null);
+    }
+  });
+});
+
 test("shared host reconnect leaves copying available and keeps Retry at host level", async () => {
   await render(
     <ThemeProvider>
@@ -150,4 +243,54 @@ test("shared host reconnect leaves copying available and keeps Retry at host lev
   expect(screen.getByText("Your terminal output is still available to copy.")).toBeOnTheScreen();
   expect(screen.queryByText("Retry")).toBeNull();
   expect(screen.getByTestId("connection-state-failed").props["pointerEvents"]).toBe("none");
+});
+
+describe("a terminal that has been ready, whose host does not run its session (#190)", () => {
+  const NOTICE = "This session is no longer running on the host.";
+  const HINT = "Choose Restart from the window menu to start it again.";
+
+  function overlayWith(props: {
+    notRunningNotice?: string;
+    sharedConnectionUnavailable?: boolean;
+  }) {
+    return (
+      <ThemeProvider>
+        <ConnectionStateOverlay
+          hasEverBeenReady
+          onRetry={jest.fn()}
+          sharedConnectionReady={!props.sharedConnectionUnavailable}
+          state="reconnecting"
+          {...props}
+        />
+      </ThemeProvider>
+    );
+  }
+
+  test("says so in the bar at the foot, never 'Connection paused'", async () => {
+    const view = await render(overlayWith({ notRunningNotice: NOTICE }));
+    expect(screen.getByText(NOTICE)).toBeOnTheScreen();
+    expect(screen.getByText(HINT)).toBeOnTheScreen();
+    expect(screen.queryByText("Connection paused")).toBeNull();
+    // A bar across the foot, not a card over the output: what was drawn
+    // above it stays on screen to select and copy.
+    const style = bannerStyle("connection-state-reconnecting");
+    expect(style.bottom).toBe(0);
+    expect(style.top).toBeUndefined();
+
+    // Read while the host's connection is reported down, the notice still
+    // wins, and touches pass through as they do under "Connection paused".
+    await view.rerender(
+      overlayWith({ notRunningNotice: NOTICE, sharedConnectionUnavailable: true }),
+    );
+    expect(screen.getByText(NOTICE)).toBeOnTheScreen();
+    expect(screen.queryByText("Connection paused")).toBeNull();
+    expect(screen.getByTestId("connection-state-reconnecting").props["pointerEvents"]).toBe("none");
+
+    // Without that answer, a host connection that is down is "Connection paused" as before.
+    await view.rerender(overlayWith({ sharedConnectionUnavailable: true }));
+    expect(screen.getByText("Connection paused")).toBeOnTheScreen();
+    expect(screen.getByText("Your terminal output is still available to copy.")).toBeOnTheScreen();
+    expect(screen.queryByText(NOTICE)).toBeNull();
+    expect(screen.getByTestId("connection-state-reconnecting").props["pointerEvents"]).toBe("none");
+  });
 });

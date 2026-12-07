@@ -138,6 +138,32 @@ the id names, which are located and read only over the device's host channel
 (`agent.transcripts` then `fs.read`). Also kept: agent-definition names,
 kinds, commands, environment prefixes, and install commands; skill names, descriptions, bodies, defaults, and session
 grants; public trust material; connection/signaling timing; and IP addresses.
+A browser's device connection that gives up a peer before its offer says why
+in one word from a fixed list, and how far that peer had got in a word from
+another (`rtc.abandon`, #182). Why: its saved host approvals could not be read;
+its device key could not be read or is missing; the server sent a key this
+browser had approved and then revoked, or, for a host it approved, a different
+key or none; for a host it has not approved, the server named no usable key;
+the peer or the offer could not be made; a step ran out of time; its socket
+was replaced; or another reason. How far: creating the peer, the trust
+decision, making the offer, or fetching the account's endorsements. The frame
+carries nothing else, and the server keeps only the last reason and stage on
+the socket, for its log line about a socket that ended soon after it opened.
+In the other direction, a host's `failed` or `unavailable` for a connection
+carries one word from a fixed list saying why: refused on trust, no room, the
+offer unusable, never connected, its path lost or failed, its channels or
+association ended, superseded by the same device's newer connection, the
+session backend it served gone (ended, restarted or replaced), and the like
+(`RTC_STATUS_CODES` in `daemon/src/rtc.rs`). The server relays that word only
+from its own copy of the list and keeps nothing of it. On a host's `failed`
+that carries no message, and on a session offer's `failed`, which says only
+that negotiation failed, the word is new to the server: it says whether the
+offer was refused for want of room, as unusable, because its session backend
+was gone, or for some other reason. Elsewhere the host's message already says
+as much, with one exception: a refusal worded as an unapproved device is
+`other` when the fault was the host's own and `bad_offer` when the offer's
+sender could not be read. The server's own answers to an offer
+carry `host_offline` or `capacity` the same way.
 Host-agent availability flows expose the definition target, installed
 path/version data, and errors. Historical install output/errors, policy, and
 update timestamps can remain stored. Server-driven installation and agent
@@ -201,6 +227,241 @@ on a host it no longer owns.
 | Cross-host file transfer | former server source-read/forward path | removed in reviewed/merged P2-HOST-02 at `4e7c89b`; current source is browser-mediated across two host channels |
 | Agent commands, paths, installed/latest versions, output, and detailed errors | current checks: REST plus `host.agents.check`; install definitions and historical policy/errors remain stored | installation is refused and automation disabled; checks remain server-readable and execute server-selected binaries; endpoint-only replacement is not implemented |
 | Free-form daemon errors | current master: `Outbound::Error.message` and other detailed status strings are forwarded and logged by `ws/daemon.py` | P2-ERROR-01 target: stable content-free server code plus E2E detail; not implemented |
+
+### Optional support log sharing
+
+**Only the operator on the server can request a diagnostic log. Sharing starts
+off.** The local command records a reason and an operator label. The host
+decides whether it can send a bundle. Storage requires a usable private
+directory outside the checkout, configured with `SPAWN_SUPPORT_LOG_DIR`.
+
+In Settings ▸ Account on the web and phone, the switch appears when the server
+offers log storage. A device with a registered identity can sign a change.
+The apps attach available approval records. SPAWN D sends the choice to machines
+while connected or when they reconnect. Each machine decides whether the signer
+is approved. If it declines a collection because it did not take the setting,
+the list says so.
+
+On a ready server, an owner's app can read the stored choice, the signing
+device and time, and each host's last declared capability and last seen time.
+The server reports when sharing is off because the signer was removed.
+Collection history shows up to 100 requests from the past 365 days, newest
+first. Each entry gives the request ID, host, reason, state, any decline
+code, size and request, completion, expiry and deletion times. The server
+keeps the operator label in its own record. It stores a statement signed by
+a current device on that account and relays the choice to capable hosts.
+A successful save reports what the server stored.
+
+The server's background pump alone sends statements and collection requests.
+Registration sends the ordinary trust data. The pump then sends the current
+signed statement or null in a separate `host.support_log_consent` frame before
+any collect. A host can skip intermediate choices. About ten seconds is the
+idle delay between passes. A pass over many hosts with stalled sockets takes
+longer, and shutdown waits for the send or database operation in progress.
+The daemon accepts this separate frame. The wire document describes delivery
+inside `registered` and should be aligned when the daemon next changes. There
+is no receipt confirming that the host applied the change.
+
+If ordinary registration exceeds 65,536 UTF-8 bytes, the released daemon
+denies sharing until its process restarts and tries once to erase its saved
+statement. The server keeps all trust data and allows a 1,024-byte margin.
+Above 64,512 bytes it logs once and sends neither a statement nor a collect for
+that connection. Lifting the daemon limit requires a daemon change. The
+operator command cannot see that connection's size, so a request can wait and
+expire. An oversized statement also waits until the current one fits.
+
+A host can have one open request, with at least five
+minutes between dispatches. An account has a limit of ten requests in any 24
+hours, and at most ten can be dispatched in that period. Across the server at
+most two collections occupy dispatch slots. An upload body still being read
+occupies its slot even after its request closes. A request
+is sent at most once, even if the connection breaks during that send.
+
+When collection is later enabled, the server stores the **plain log bundle,
+not encrypted at rest**, on its disk outside database backups. Only the
+operator with access to that server can read the
+whole bundle as the machine reported it. The server checks its form and
+cannot guarantee what the events contain. Before display, the command
+verifies its size, SHA-256 and JSON object framing. Default `show` prints one
+object per line with terminal controls escaped. `show --raw` writes the stored
+bytes unchanged and refuses a terminal. Metadata commands omit tokens, keys and
+signatures. An account-scoped lookup exposes no other account's data.
+Bundles expire after seven days and a bounded sweep runs at startup and every
+15 minutes, so deletion can follow the expiry time. A signed withdrawal cancels open requests and marks the existing collected
+bundles for deletion in the same commit. The orphan sweep removes their files
+once the files are more than ten minutes old.
+After the account is deleted and the response is sent, a background task tries
+to remove its bundles.
+A busy or unusable store leaves files for the orphan sweep.
+The database retains the current signed statement and collection metadata
+(reason, requester, host snapshot, outcome, times, sizes and digest). Collection
+records are swept after 365 days; statements have no expiry. A missing file is
+reported as missing, never presented as an empty log.
+The stored time range and line count are what the machine reported, checked
+only for form and framing, not verified against event contents. Each server
+process permits one upload per record and four body reads at once; excess
+requests receive 409 or 503 before reading, leaving the record untouched.
+Each body has a total receive deadline of 60 seconds; expiry returns 408 and
+marks the record failed.
+
+The server cannot turn sharing on. It checks statements to keep malformed data
+out of storage, but the daemon independently decides whether the owner's
+statement and signer are valid. Removing the signing device makes server-side
+sharing checks false immediately, without erasing or rewriting the signed row.
+The server process is the only writer of sharing statements. The app route
+runs in that process. While a statement commit is in progress, an unsent claim
+returns to requested for a later pass. If the pump sees a completed statement
+change between claim and handoff, it cancels the request. The operator can
+request again under the usual pacing limits.
+A collect already handed to the socket cannot be recalled.
+A collect already claimed can still be sent just after a device removal commits.
+The daemon learns of the removal through its ordinary trust update. At the
+start of a request it checks its own stored on statement and that it still
+admits the signer. One bundle of up to 900 KiB can already be in flight when
+sharing is turned off. The upload route refuses it if sharing is off at arrival
+and checks sharing again before retaining it.
+Durable withdrawal remains a signed off statement, not a missing row or null.
+
+If the trust change reaches the released daemon before a statement signed by
+the removed device, it refuses that statement and stops sharing. Turning
+sharing on again takes effect only after SPAWN D restarts on that machine.
+This can also happen on a fresh connection if the stored turn-off was signed
+by a device that has since been removed.
+
+The support log is a separate, bounded local record. It holds event times,
+producer builds, levels, source locations, reviewed counters/identifiers/fixed
+choices and a small reviewed set of local paths and classified filesystem
+errors. Paths can reveal information about the machine's folders. There is no collection path for terminal input/output, terminal history, file
+excerpts, command arguments, environment values, credential fields, arbitrary
+event messages or third-party message/field content. Construction enforces this: unknown fields are withheld
+before formatting; allowed scalar/identity/choice fields have typed rules; path
+origins and error callsites are inventoried in a checked-in policy. Sanitizing
+is a second, heuristic defense and cannot reliably remove short secrets from an
+admitted path. The source guard and canaries cover these boundaries. The
+collection reader opens exactly the two versioned support files, never lists a
+folder, and never reads ordinary daemon output or terminal storage. A typed
+header adds only the documented state counters, classified error kind/time and
+parsed build identity; it never adds general state-file text.
+
+Through the support log route, the machine sends either a refusal code that
+the server records or a support log bundle that the server checks for size,
+digest and line framing and stores as a file without interpreting its events.
+`scripts/check-no-server-agent-upload.sh` names it as the single exception to
+the rule that keeps agent upload routes off the server.
+
+The owner decides through a statement signed by an approved device. Each host
+requires an account proven by its own retained device approvals; a server-named
+account never enables support sharing. Unknown account disables sharing until
+a device approval establishes it. The same direct-pin/carried-chain admission
+rule is used for connections, with an additional attribution check: the signed
+device ID must match the pin or verified final approval. Legacy connection
+admission and its direct-pin-before-chain-cap order are preserved. Newest time
+wins, off wins a tie, and signers use `max(now, current + 1)` within the 24-hour
+future bound. Consent has no expiry. Null disables; an identical current valid
+statement can clear server-off.
+
+One optional sequential actor owns sharing across control reconnects. Its queue
+exists immediately; startup opens no support storage. Dispatch for trust/consent
+clones the parsed support payload, advances one generation with a compare-exchange
+loop, clears the request-started bit, tries the bounded queue and notifies the
+actor. It does no support filesystem or cryptographic work. Queue operations may
+allocate and payload destruction may occur. Actual trust changes, failed or
+timed-out credential observations, consent, teardown and shutdown advance the
+generation; unchanged observations deliver nothing.
+
+The actor takes one input at a time, in arrival order, and finishes it before
+taking another. A combined trust/consent update stays one input. Received trust
+and revocations are retained before writes. Collection runs inside that same
+loop: one preparation job (statement existence, authorization, durable reservation,
+snapshot and encoding), one final disk authorization job, atomic start claim,
+request selected against generation change, then one final receipt job. During
+collection, delivery still advances the generation immediately, while queued
+updates wait for collection to finish. Every filesystem job is awaited to
+completion or its deadline; healthy work is never abandoned. Lock waits are
+bounded at about two seconds. No job queues behind unfinished work. The dedicated
+thread is not joined at daemon shutdown. The collector's custom HTTP resolver
+runs OS lookup as one job on that same thread, under the collection deadline;
+no lookup uses Tokio's blocking pool. An unfinished lookup prevents any later
+job, enters terminal denial, and cannot hold runtime shutdown. This client
+ignores environment proxies; ordinary daemon HTTP clients are unchanged.
+
+Collection admission is charged at delivery, before enqueueing (one per minute,
+burst three). A busy gate or full queue drops/counts a collection and never
+triggers overflow denial. At dequeue, an expired usable deadline or stale
+generation is dropped/counts without a storage job or POST. Before any other
+collection work, absence of the instance's consent file drops/counts the frame:
+no write, receipt, DNS lookup, connection or POST. Counts stay in memory for the
+current UTC day; a running daemon exposes them through its normal heartbeat and
+`spawnd status`. A stopped daemon shows no count.
+
+Any update failure enters terminal `Denied(reason)` for the rest of this process:
+storage I/O failure, lock wait expiry, storage job deadline, stopped/panicked
+storage worker, the consent write budget, the 256-key support revocation floor,
+consent/trust delivery queue overflow or gate contention, invalid support update, or
+generation exhaustion (a terminal atomic word prevents any start claim). Collection storage-job deadlines, worker death and receipt
+write failures also deny. Later inputs are drained and ignored, and stored consent
+is removed once, best-effort; a dead or unfinished worker can prevent that removal.
+No collection is admitted in `Denied`. Status gives the reason in plain words and
+says restarting SPAWN D on that machine clears the process denial. The normal
+heartbeat can be up to 30 seconds old, and storage failure can prevent reporting.
+
+An account whose server delivers more than 256 removed devices cannot share from
+that host. Restart does not cure it while that history is redelivered. Connection
+revocations remain uncapped, as on master. More than 30 sharing changes in ten
+minutes pauses sharing on that host until restart; ordinary toggles across devices
+can reach this budget. Unchanged effective state skips writes, including a
+comparison of the carried approvals: a refreshed approval path is persisted.
+
+Successful persistence survives restart; terminal process denial and the admission
+bucket do not. Removing the statement also removes its timestamp/revocation floor;
+failed removal can leave an old on. An honest server must redeliver current consent
+after registration and before collection. A dishonest server can withhold withdrawal or
+replay an old valid on after state loss. There is no host acknowledgement that it
+applied a turn-off; apps must not claim one. Capability, silence and collection
+receipts do not provide that confirmation.
+
+A process-wide admission budget allows one request per minute, burst three,
+across reconnects. Excess requests are counted and dropped without file work,
+receipts or POSTs. Admitted collection has one 30-second deadline including
+audit (two seconds reserved for final audit), a five-second connect and
+15-second HTTP timeout. One flight, durable limits of one bundle per five
+minutes/twelve per day (refusals count), a 60-second to 72-hour window and a 900 KiB NDJSON
+body cap (header included) bound disclosure. All support filesystem/encoding work
+runs serially on one bounded, dedicated thread. Every job is awaited to completion or its three-second deadline (final audit
+uses the remaining collection deadline); nothing queues behind unfinished work. A stalled thread cannot hold daemon shutdown. HTTPS uses the configured origin and path prefix, the daemon token,
+no redirects/retries, and only 2xx succeeds. Body provenance is guarded by typed
+construction, source markers and canaries; the guard is not a proof.
+
+Request start means the single atomic compare-exchange from
+`(collection generation, not started)` to `(collection generation, started)`,
+after the final disk authorization job returns and immediately before `send()`
+is created and polled. Generation and started bit occupy one atomic word.
+Delivery before this transition makes the claim fail: no request is created,
+and the receipt is `cancelled`. Delivery after it abandons the request best-effort.
+
+A collection may begin sending only if, immediately before the request is
+started, the statement stored on this host is valid, enabled, not switched off,
+and its signer is still admitted, as read from disk by this process. A change
+this process receives before the request has been started prevents it. Once the
+request has been started it is abandoned on a best-effort basis when a later
+change arrives, but its body (one bundle, at most 900 KiB) may still be delivered,
+and it ends within the 15-second request timeout in any case. A change written
+by another process of the same instance is seen at the next authorisation read.
+Cancellation attempts a typed `cancelled` receipt and never promises that no
+bytes were sent. The server can ask before relaying off; transport buffering
+cannot strengthen that ordering guarantee.
+
+Collector construction starts no storage job; inputs are processed lazily as
+they arrive. Logout (both variants), reset and exorcise retain master's
+ordinary error behavior and cleanup order; support failure adds a warning only.
+Without a proven account no consent statement is stored or honoured; lock,
+receipt and revocation files may still exist. Status explains unavailable account
+proof, terminal denial reasons and admission drops using the normal heartbeat
+(up to 30 seconds old; storage failure may prevent reporting), alongside bounded
+local receipts. No receipt proves server retention. A dishonest server can
+collect within the limits while sharing is on, withhold removals/withdrawal, or
+omit a request from its future history. A maliciously delivered app or web client
+could sign without the person's action; trusted client delivery remains required.
 
 ### Host capacity (2026-08-21)
 

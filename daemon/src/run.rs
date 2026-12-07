@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use futures_util::{stream::FuturesUnordered, StreamExt};
+use futures_util::StreamExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -30,8 +30,8 @@ use crate::proto::{
     Outbound, SessionCreate,
 };
 use crate::pty::{self, WsOutbound};
-use crate::rtc::{HostRtcSignal, RtcAnswerSigner, RtcSessions};
-use crate::sessions::SessionRegistry;
+use crate::rtc::{HostRtcSignal, RtcAnswerSigner, RtcCode, RtcSessions};
+use crate::sessions::{SessionLifecycleSnapshot, SessionRegistry};
 use crate::worker_backend;
 use crate::ws::{self, WsInbound};
 use spawnd::acct_endorsement::{signature_from_wire, AcctEndorsementTranscript};
@@ -50,6 +50,34 @@ const OUTBOUND_CHANNEL_DEPTH: usize = 1024;
 const TOOL_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const SHELL_PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The whole of a host agents check, from the request to the reply. The
+/// server stops waiting at 15 s and answers its caller 504; inside this the
+/// daemon answers with what it has found, and a probe still running then is
+/// stopped.
+const HOST_AGENTS_CHECK_DEADLINE: Duration = Duration::from_secs(10);
+/// The part of that deadline the user's shell gets to say which PATH the
+/// agents are looked up on: one shell, both modes, at their own timeout.
+const HOST_AGENTS_ENV_SHARE: Duration = Duration::from_secs(4);
+/// At most this many host agents checks run at once; one more waits for a
+/// place within its own deadline. Only the host's owner can ask
+/// (`routes/hosts.py`, `_get_owned_host`) and every ask from one owner names
+/// the same agents, which `AgentCheckFlights` runs once: two covers that
+/// list changing while a check runs.
+const MAX_CONCURRENT_AGENT_CHECKS: usize = 2;
+/// At most this many of one check's agents are probed at once; the five
+/// built-in agents all are.
+const MAX_AGENTS_PROBED_AT_ONCE: usize = 8;
+/// How long a check's reply may wait for room on the connection it answers.
+const AGENT_CHECK_REPLY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// A probe that ran out of time is logged once per this interval for each
+/// agent and probe: the clients ask every minute.
+const PROBE_DEADLINE_WARN_EVERY: Duration = Duration::from_secs(600);
+/// How long a program's output is read after it exits. Its own output is in
+/// the pipe by then; what can hold a pipe open past this is something it
+/// started and left running with the output it inherited, and the caller
+/// does not wait for that (`finish_leftovers` does, until the program's own
+/// timeout).
+const EXITED_PROGRAM_DRAIN: Duration = Duration::from_millis(200);
 const DEFAULT_SESSION_COLS: u16 = 120;
 const DEFAULT_SESSION_ROWS: u16 = 32;
 /// Credential storage has no portable cross-process notification primitive.
@@ -313,6 +341,7 @@ struct LiveCredentialSnapshot {
     /// Token, host signing key, trust domain, and browser pins are owned as one
     /// indivisible loaded record. No live code reloads individual fields.
     record: StoredCreds,
+    support_trust: Arc<crate::support::Trust>,
     revision: CredentialRevision,
     generation: u64,
     record_id: Uuid,
@@ -366,8 +395,10 @@ impl LiveCredentialSnapshot {
                 "stored credentials have no revisioned whole-record generation; run `spawnd login` again"
             )
         })?;
+        let support_trust = Arc::new(crate::support::Trust::from_record(&record));
         Ok(Self {
             record,
+            support_trust,
             revision,
             generation,
             record_id,
@@ -407,7 +438,35 @@ enum ServeOutcome {
 
 struct SessionEnd {
     result: Result<()>,
-    stable: bool,
+    registered_for: Option<Duration>,
+}
+
+#[derive(Default)]
+struct RevokedLoginBackoff {
+    credential_generation: u64,
+    refusals: usize,
+}
+
+impl RevokedLoginBackoff {
+    fn after_session(
+        &mut self,
+        generation: u64,
+        registered_for: Option<Duration>,
+        refusal: Option<ws::AuthRefusal>,
+    ) -> Option<Duration> {
+        // The credential monitor already interrupts the sleep on a new generation.
+        if generation != self.credential_generation || registered_for.is_some() {
+            self.credential_generation = generation;
+            self.refusals = 0;
+        }
+        if refusal != Some(ws::AuthRefusal::Revoked) {
+            return None;
+        }
+        const MINUTES: [u64; 4] = [1, 5, 30, 60];
+        let delay = Duration::from_secs(MINUTES[self.refusals] * 60);
+        self.refusals = (self.refusals + 1).min(MINUTES.len() - 1);
+        Some(delay)
+    }
 }
 
 enum ActiveSessionEvent {
@@ -418,32 +477,68 @@ enum ActiveSessionEvent {
 async fn wait_for_credential_change(
     active: &LiveCredentialSnapshot,
     loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
 ) -> Result<LiveCredentialSnapshot> {
-    wait_for_credential_change_with(active, CREDENTIAL_RELOAD_INTERVAL, loader).await
+    wait_for_credential_change_with(active, CREDENTIAL_RELOAD_INTERVAL, loader, support).await
 }
 
 async fn credential_change_now(
     active: &LiveCredentialSnapshot,
     loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
 ) -> Result<Option<LiveCredentialSnapshot>> {
-    credential_change_now_with(active, loader).await
+    credential_change_now_with(active, loader, support).await
+}
+
+// A competing wake can cancel the monitor while its backend read is in flight.
+// Finish that read before a state-file lock or fsync can use up its deadline.
+async fn pending_credential_change(
+    active: &LiveCredentialSnapshot,
+    loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
+) -> Option<Result<LiveCredentialSnapshot>> {
+    loader.pending.as_ref()?;
+    credential_change_now(active, loader, support)
+        .await
+        .transpose()
 }
 
 async fn credential_change_now_with(
     active: &LiveCredentialSnapshot,
     loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
 ) -> Result<Option<LiveCredentialSnapshot>> {
-    let record = loader
+    let observed = loader
         .load()
         .await
-        .context("reloading credentials before websocket admission")?;
-    active.classify_reload(record)
+        .context("reloading credentials before websocket admission")
+        .and_then(|record| active.classify_reload(record));
+    deliver_credential_observation(active, support, &observed);
+    observed
+}
+
+fn deliver_credential_observation(
+    active: &LiveCredentialSnapshot,
+    support: Option<&crate::support::Collector>,
+    observed: &Result<Option<LiveCredentialSnapshot>>,
+) {
+    let Some(support) = support else {
+        return;
+    };
+    match observed {
+        Ok(Some(next)) if next.support_trust != active.support_trust => {
+            support.trust(Arc::clone(&next.support_trust), None, None)
+        }
+        Err(_) => support.fence(),
+        _ => {} // Unchanged credentials are observations, not support inputs.
+    }
 }
 
 async fn wait_for_credential_change_with(
     active: &LiveCredentialSnapshot,
     poll_interval: Duration,
     loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
 ) -> Result<LiveCredentialSnapshot> {
     let start = tokio::time::Instant::now() + poll_interval;
     let mut ticker = tokio::time::interval_at(start, poll_interval);
@@ -456,11 +551,13 @@ async fn wait_for_credential_change_with(
             _ = ticker.tick() => {}
             _ = credentials_touched_notify().notified() => {}
         }
-        let record = loader
+        let observed = loader
             .load()
             .await
-            .context("reloading the complete credential record")?;
-        if let Some(next) = active.classify_reload(record)? {
+            .context("reloading the complete credential record")
+            .and_then(|record| active.classify_reload(record));
+        deliver_credential_observation(active, support, &observed);
+        if let Some(next) = observed? {
             return Ok(next);
         }
     }
@@ -484,6 +581,7 @@ fn exec_into(path: &Path) -> std::io::Error {
         command.arg0(argv0);
     }
     command.args(argv);
+    crate::support_log::flush_before_exit();
     command.exec()
 }
 
@@ -578,8 +676,11 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
     // wired into clap), then the URL we logged in against.
     let server_url = config::server_url_for_instance(server_cli, stored.server_url.as_deref())?;
     let ws_url = config::ws_url(&server_url)?;
-    let mut live_credentials = LiveCredentialSnapshot::initial(stored, &server_url)?;
+    let live_credentials = LiveCredentialSnapshot::initial(stored, &server_url)?;
 
+    // The actor processes inputs lazily as they arrive; startup opens no support storage.
+    // Its delivery queue already exists, so early trust/withdrawal is retained.
+    let support = crate::support::Collector::start(config_dir.clone(), server_url.to_string());
     let registry = SessionRegistry::new();
     #[cfg(windows)]
     crate::service::instance_state_dir(&config_dir)?;
@@ -596,21 +697,71 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
     let rtc_sessions = RtcSessions::new();
     let state_registry = registry.clone();
     let state_rtc_sessions = rtc_sessions.clone();
+    let heartbeat_store = Arc::clone(&state_store);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await;
         loop {
             interval.tick().await;
-            // Sessions and the RTC peer cap, for `spawnd status`. Written
-            // here, on the daemon's own clock and off the offer path: peers
-            // keep opening and closing through a server outage, and the
-            // state file write is an fsync.
-            state_store.heartbeat(
+            // Sessions, the RTC peer cap and what the peers have come to,
+            // for `spawnd status`. Written here, on the daemon's own clock
+            // and off the offer path: peers keep opening and closing through
+            // a server outage, and the state file write is an fsync.
+            heartbeat_store.rtc_heartbeat(
                 state_registry.ids().len(),
-                Some(state_rtc_sessions.admission_gauge().await),
+                state_rtc_sessions.admission_gauge().await,
+                state_rtc_sessions.outcomes().await,
             );
         }
     });
+    // Keep the OS temp cleaner off live workers' reservation files and
+    // scrollback: once at startup (the first tick is immediate), then hourly.
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(worker_backend::WORKER_FILE_REFRESH_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let refreshed = tokio::task::spawn_blocking(worker_backend::refresh_worker_files)
+                .await
+                .unwrap_or(0);
+            tracing::debug!(refreshed, "refreshed worker file timestamps");
+        }
+    });
+    // What each Codex window is in, kept on this host so a restart after
+    // Codex has gone still names its thread (`host_conv`).
+    if let Some(memory) = conversation_notes() {
+        let windows = registry.clone();
+        let runs = registry.clone();
+        tokio::spawn(crate::host_conv::watch(
+            move || windows.foregrounds(),
+            move |id| runs.shell_pid(id),
+            memory,
+        ));
+    }
+    supervise_connections(
+        server_url,
+        ws_url,
+        live_credentials,
+        credential_loader,
+        registry,
+        rtc_sessions,
+        state_store,
+        support,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_connections(
+    server_url: url::Url,
+    ws_url: url::Url,
+    mut live_credentials: LiveCredentialSnapshot,
+    mut credential_loader: CredentialLoader,
+    registry: SessionRegistry,
+    rtc_sessions: RtcSessions,
+    state_store: Arc<crate::state::StateStore>,
+    support: Option<crate::support::Collector>,
+) -> Result<()> {
     // Process-lifetime monotonic floor for the account deny-list (device mesh
     // §3). Owned here — above the per-connection loop — so a reconnect cannot
     // reset it: a key revoked on one control connection stays revoked on every
@@ -636,20 +787,26 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
     let mut supersession_count = 0_u8;
     let mut supersession_logged = false;
     let mut unauthorized_logged = false;
+    let mut revoked_login = RevokedLoginBackoff::default();
 
-    'supervisor: loop {
+    loop {
         // A session close or backoff timer can become ready in the same
         // scheduler turn as a credential write. Never let that select race
         // carry the stale snapshot into another socket: reread the whole
         // record through the hard-deadline loader before every attempt.
-        let immediate_reload =
-            match credential_change_now(&live_credentials, &mut credential_loader).await {
-                Ok(reload) => reload,
-                Err(error) => {
-                    rtc_sessions.invalidate_trust_and_close_all().await;
-                    return Err(error);
-                }
-            };
+        let immediate_reload = match credential_change_now(
+            &live_credentials,
+            &mut credential_loader,
+            support.as_ref(),
+        )
+        .await
+        {
+            Ok(reload) => reload,
+            Err(error) => {
+                rtc_sessions.invalidate_trust_and_close_all().await;
+                return Err(error);
+            }
+        };
         if let Some(next) = immediate_reload {
             // The prior socket-end branch may have won over a simultaneously
             // ready reload. Its ordinary close cannot authorize an offer that
@@ -667,6 +824,7 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
                 &rtc_sessions,
                 &mut credential_loader,
                 &mut daemon_revoked,
+                support.as_ref(),
             );
             tokio::pin!(session_fut);
 
@@ -683,7 +841,7 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
                 }
             }
         }?;
-        let res = match outcome {
+        let ended = match outcome {
             ServeOutcome::CredentialsChanged(next) => {
                 tracing::info!(
                     generation = next.generation,
@@ -694,25 +852,34 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
                 continue;
             }
             ServeOutcome::SessionEnded(ended) => {
-                if ended.stable {
+                if ended
+                    .registered_for
+                    .is_some_and(|age| age >= Duration::from_secs(60))
+                {
                     attempt = 0;
                     unauthorized_logged = false;
                 } else {
                     attempt = attempt.saturating_add(1);
                 }
-                ended.result
+                ended
             }
         };
-        if let Err(error) = &res {
+        let res = ended.result;
+        let refusal = res.as_ref().err().and_then(ws::auth_refusal);
+        let revoked_delay =
+            revoked_login.after_session(live_credentials.generation, ended.registered_for, refusal);
+        let (kind, detail) = if let Err(error) = &res {
             let class = ws::failure_class(error);
             let (kind, default_detail) = crate::state::connection_error_class(class);
-            let detail = ws::auth_refusal(error)
+            let detail = refusal
                 .map(ws::AuthRefusal::as_str)
                 .unwrap_or(default_detail);
-            crate::state::active_disconnected(kind, detail, registry.ids().len());
+            (kind, detail)
         } else {
-            crate::state::active_disconnected("protocol", "socket_closed", registry.ids().len());
-        }
+            ("protocol", "socket_closed")
+        };
+        let revoked_deadline =
+            state_store.disconnected(kind, detail, registry.ids().len(), revoked_delay);
         let protocol_required = matches!(&res, Err(error) if ws::is_protocol_required(error));
         let reconnect_now = res.as_ref().err().and_then(ws::close_disposition)
             == Some(ws::CloseDisposition::ImmediateReconnect);
@@ -765,9 +932,19 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
                 Some(ws::CloseDisposition::Unauthorized) => {
                     if !unauthorized_logged {
                         unauthorized_logged = true;
-                        tracing::error!(class = "unauthorized", "token expired — run spawnd login");
+                        if refusal == Some(ws::AuthRefusal::Revoked) {
+                            tracing::error!(
+                                class = "unauthorized",
+                                "the server revoked this machine's token — see spawnd status"
+                            );
+                        } else {
+                            tracing::error!(
+                                class = "unauthorized",
+                                "token expired — run spawnd login"
+                            );
+                        }
                     }
-                    Duration::from_secs(60)
+                    revoked_delay.unwrap_or(Duration::from_secs(60))
                 }
                 Some(ws::CloseDisposition::Superseded) => {
                     let now = Instant::now();
@@ -820,43 +997,84 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
         if reconnect_now {
             attempt = 0;
         }
-        let reloaded = {
-            let sleep_fut = tokio::time::sleep(delay);
-            let reload_fut = wait_for_credential_change(&live_credentials, &mut credential_loader);
-            tokio::pin!(sleep_fut);
-            tokio::pin!(reload_fut);
-            tokio::select! {
-                _ = &mut sleep_fut => None,
-                reloaded = &mut reload_fut => Some(reloaded),
-                _ = sighup_signal() => {
-                    attempt = 0;
-                    None
-                }
-                r = tokio::signal::ctrl_c() => {
-                    r.context("ctrl-c handler")?;
-                    tracing::info!("Ctrl-C received; exiting (session workers are preserved)");
-                    return Ok(());
-                }
-                _ = shutdown_signal() => {
-                    tracing::info!("graceful service shutdown requested; exiting (session workers are preserved)");
-                    return Ok(());
-                }
+        match wait_for_retry(
+            revoked_deadline,
+            delay,
+            &live_credentials,
+            &mut credential_loader,
+            support.as_ref(),
+            &rtc_sessions,
+            sighup_signal(),
+            async { state_store.clear_pending_retry() },
+        )
+        .await?
+        {
+            RetryWake::Timer => {}
+            RetryWake::Reconnect => attempt = 0,
+            RetryWake::Shutdown => return Ok(()),
+            RetryWake::Credentials(reloaded) => {
+                live_credentials = reloaded?;
+                attempt = 0;
             }
-        };
-        if let Some(reloaded) = reloaded {
-            let reloaded = match reloaded {
-                Ok(reloaded) => reloaded,
-                Err(error) => {
-                    rtc_sessions.invalidate_trust_and_close_all().await;
-                    return Err(error);
-                }
-            };
-            rtc_sessions.invalidate_trust_and_close_all().await;
-            live_credentials = reloaded;
-            attempt = 0;
-            continue 'supervisor;
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryWake<T> {
+    Timer,
+    Reconnect,
+    Credentials(T),
+    Shutdown,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_retry(
+    revoked_deadline: Option<tokio::time::Instant>,
+    delay: Duration,
+    active: &LiveCredentialSnapshot,
+    loader: &mut CredentialLoader,
+    support: Option<&crate::support::Collector>,
+    rtc_sessions: &RtcSessions,
+    reconnect: impl Future<Output = ()>,
+    clear_pending_retry: impl Future<Output = ()>,
+) -> Result<RetryWake<Result<LiveCredentialSnapshot>>> {
+    let sleep = match revoked_deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline),
+        None => tokio::time::sleep(delay),
+    };
+    let mut wake = tokio::select! {
+        _ = sleep => RetryWake::Timer,
+        reloaded = wait_for_credential_change(active, loader, support) => RetryWake::Credentials(reloaded),
+        _ = reconnect => RetryWake::Reconnect,
+        r = tokio::signal::ctrl_c() => {
+            r.context("ctrl-c handler")?;
+            tracing::info!("Ctrl-C received; exiting (session workers are preserved)");
+            RetryWake::Shutdown
+        }
+        _ = shutdown_signal() => {
+            tracing::info!("graceful service shutdown requested; exiting (session workers are preserved)");
+            RetryWake::Shutdown
+        }
+    };
+    if revoked_deadline.is_some() {
+        match wake {
+            RetryWake::Timer | RetryWake::Reconnect => {
+                if let Some(reload) = pending_credential_change(active, loader, support).await {
+                    wake = RetryWake::Credentials(reload);
+                }
+            }
+            RetryWake::Shutdown => drop(loader.pending.take()),
+            RetryWake::Credentials(_) => {}
+        }
+    }
+    if matches!(wake, RetryWake::Credentials(_)) {
+        rtc_sessions.invalidate_trust_and_close_all().await;
+    }
+    if revoked_deadline.is_some() {
+        clear_pending_retry.await;
+    }
+    Ok(wake)
 }
 
 fn reconnect_notify() -> &'static tokio::sync::Notify {
@@ -900,8 +1118,9 @@ async fn serve_one_connection(
     rtc_sessions: &RtcSessions,
     loader: &mut CredentialLoader,
     daemon_revoked: &mut RevocationSet,
+    support: Option<&crate::support::Collector>,
 ) -> Result<ServeOutcome> {
-    serve_one_connection_with_loader(
+    let outcome = serve_one_connection_with_loader(
         live_credentials,
         ws_url,
         registry,
@@ -909,8 +1128,20 @@ async fn serve_one_connection(
         CREDENTIAL_RELOAD_INTERVAL,
         loader,
         daemon_revoked,
+        support,
     )
-    .await
+    .await?;
+    // Only a revoked login adds a retry deadline write. Other closes keep
+    // their disposition and leave the monitor read for the supervisor.
+    let revoked = matches!(&outcome, ServeOutcome::SessionEnded(ended)
+        if ended.result.as_ref().err().and_then(ws::auth_refusal) == Some(ws::AuthRefusal::Revoked));
+    if revoked {
+        if let Some(reload) = pending_credential_change(live_credentials, loader, support).await {
+            rtc_sessions.invalidate_trust_and_close_all().await;
+            return Ok(ServeOutcome::CredentialsChanged(Box::new(reload?)));
+        }
+    }
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -922,11 +1153,13 @@ async fn serve_one_connection_with_loader(
     poll_interval: Duration,
     loader: &mut CredentialLoader,
     daemon_revoked: &mut RevocationSet,
+    support: Option<&crate::support::Collector>,
 ) -> Result<ServeOutcome> {
+    let _support_teardown = crate::support::Fence::connection(support);
     // Keep this boundary self-contained as well as guarding it in `run`: a
     // caller cannot open a websocket from a snapshot that was already stale
     // when the connection operation began.
-    match credential_change_now_with(live_credentials, loader).await {
+    match credential_change_now_with(live_credentials, loader, support).await {
         Ok(Some(next)) => {
             rtc_sessions.invalidate_trust_and_close_all().await;
             return Ok(ServeOutcome::CredentialsChanged(Box::new(next)));
@@ -948,14 +1181,15 @@ async fn serve_one_connection_with_loader(
         Reloaded(Result<Box<LiveCredentialSnapshot>>),
     }
     let connect_outcome = {
-        let reload_fut = wait_for_credential_change_with(live_credentials, poll_interval, loader);
+        let reload_fut =
+            wait_for_credential_change_with(live_credentials, poll_interval, loader, support);
         tokio::pin!(reload_fut);
         tokio::select! {
             connected = ws::connect(ws_url, token) => match connected {
                 Ok(stream) => ConnectOutcome::Connected(stream),
                 Err(error) => return Ok(ServeOutcome::SessionEnded(SessionEnd {
                     result: Err(error),
-                    stable: false,
+                    registered_for: None,
                 })),
             },
             reloaded = &mut reload_fut => ConnectOutcome::Reloaded(reloaded.map(Box::new)),
@@ -980,7 +1214,7 @@ async fn serve_one_connection_with_loader(
     // registering the host, installing sinks, or accepting any control/RTC
     // frame; a stale handshake is dropped without becoming an admitted daemon
     // session.
-    match credential_change_now_with(live_credentials, loader).await {
+    match credential_change_now_with(live_credentials, loader, support).await {
         Ok(Some(next)) => {
             drop(stream);
             rtc_sessions.invalidate_trust_and_close_all().await;
@@ -1068,6 +1302,7 @@ async fn serve_one_connection_with_loader(
         spec: crate::host_metrics::sampler().spec(),
         supports_account_chains: true,
         supports_device_connections: true,
+        supports_support_log: true,
     };
     let register_json = serde_json::to_string(&register)?;
     out_tx
@@ -1126,6 +1361,9 @@ async fn serve_one_connection_with_loader(
     // kernel/tungstenite layer. Scoped so `dispatch_fut`'s borrow of
     // `out_tx` releases before we drop it below.
     let dispatch_result = {
+        if let Some(support) = support {
+            support.trust(Arc::clone(&live_credentials.support_trust), None, None);
+        }
         let dispatch_fut = dispatch_loop(
             &mut in_rx,
             registry,
@@ -1135,6 +1373,7 @@ async fn serve_one_connection_with_loader(
             daemon_revoked,
             Arc::clone(&registered_at),
             registered_bindings,
+            support,
         );
         tokio::pin!(dispatch_fut);
         tokio::select! {
@@ -1158,7 +1397,8 @@ async fn serve_one_connection_with_loader(
                 tracing::info!("heartbeat task ended; ending session");
                 ActiveSessionEvent::SessionEnded(Ok(()))
             }
-            reloaded = wait_for_credential_change_with(live_credentials, poll_interval, loader) => {
+            reloaded = wait_for_credential_change_with(live_credentials, poll_interval, loader, support) => {
+                if let Some(support) = support { support.fence(); }
                 ActiveSessionEvent::CredentialReload(reloaded.map(Box::new))
             }
             _ = sighup_signal() => {
@@ -1170,6 +1410,9 @@ async fn serve_one_connection_with_loader(
         }
     };
 
+    if let Some(support) = support {
+        support.fence();
+    }
     // Tear down this session. A trust reload stops and joins inbound WebSocket
     // work before peer/sink cleanup so a hard loader failure cannot retain a
     // stale control transport. It then gives the write half one bounded close
@@ -1214,11 +1457,14 @@ async fn serve_one_connection_with_loader(
     drop(heartbeat_task);
     match dispatch_result {
         ActiveSessionEvent::SessionEnded(result) => {
-            let stable = registered_at
+            let registered_for = registered_at
                 .lock()
                 .expect("registered timestamp lock")
-                .is_some_and(|registered| registered.elapsed() >= Duration::from_secs(60));
-            Ok(ServeOutcome::SessionEnded(SessionEnd { result, stable }))
+                .map(|registered| registered.elapsed());
+            Ok(ServeOutcome::SessionEnded(SessionEnd {
+                result,
+                registered_for,
+            }))
         }
         ActiveSessionEvent::CredentialReload(result) => {
             Ok(ServeOutcome::CredentialsChanged(result?))
@@ -1526,6 +1772,7 @@ fn claimed_offer_fingerprint(envelope: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn refuse_rtc_offer(
     out_tx: &mpsc::Sender<WsOutbound>,
+    rtc_sessions: &RtcSessions,
     signal_id: &str,
     binding_nonce: Option<&String>,
     scope_type: Option<&String>,
@@ -1533,12 +1780,14 @@ fn refuse_rtc_offer(
     protocol: Option<&String>,
     protocol_version: Option<u16>,
     message: &str,
+    code: RtcCode,
 ) {
     // Without the nonce the relay cannot bind the status to the offer, so
     // there is nobody to tell.
     let Some(nonce) = binding_nonce else {
         return;
     };
+    rtc_sessions.note_refused(code);
     let frame = Outbound::RtcStatus {
         session_id: signal_id.to_string(),
         binding_nonce: Some(nonce.clone()),
@@ -1548,9 +1797,32 @@ fn refuse_rtc_offer(
         protocol_version,
         status: "failed".to_string(),
         message: Some(message.to_string()),
+        code: Some(code.as_str().to_owned()),
     };
     if let Ok(text) = serde_json::to_string(&frame) {
         let _ = out_tx.try_send(WsOutbound::json(text));
+    }
+}
+
+/// The code for a signed offer no pin and no chain admitted. Only a verdict
+/// on the offering device is `not_approved`. A host that cannot read its own
+/// identity refuses every signed offer for its own fault (`other`), and an
+/// envelope whose claimed sender cannot be read names no device to judge
+/// (`bad_offer`). The verifier says only that it refused, not why, so an
+/// envelope whose sender reads but that is otherwise malformed, too large, or
+/// of an algorithm or version this daemon does not accept is still
+/// `not_approved`.
+fn unadmitted_offer_code(record: &StoredCreds, claimed_sender: Option<&str>) -> RtcCode {
+    let host_key = creds::host_identity(record)
+        .ok()
+        .flatten()
+        .and_then(|identity| public_key_from_wire(&identity.public_key).ok());
+    if host_key.is_none() {
+        RtcCode::Other
+    } else if claimed_sender.is_none() {
+        RtcCode::BadOffer
+    } else {
+        RtcCode::NotApproved
     }
 }
 
@@ -1715,6 +1987,84 @@ fn short_key(key: &ed25519_dalek::VerifyingKey) -> String {
         .collect()
 }
 
+#[cfg(test)]
+pub(crate) fn support_test_connection_admission(revoked: &RevocationSet) -> bool {
+    use base64::Engine;
+    use spawnd::signed_signal_wire::{sign_rtc_signal_wire, RtcProtocol};
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let host = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let key = spawnd::signed_signal::public_key_to_wire(&signer.verifying_key());
+    let mut record = StoredCreds::default();
+    record.host_private_key_seed =
+        Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([5; 32]));
+    let pin = creds::browser_pin_from_approval(
+        &Uuid::from_bytes([2; 16]).to_string(),
+        "ed25519",
+        &key,
+        &creds::browser_key_fingerprint(&key).unwrap(),
+    )
+    .unwrap();
+    creds::merge_browser_pin(&mut record, pin).unwrap();
+    let offer = SignedSignalTranscript::new(
+        SignalKind::Offer,
+        2,
+        Uuid::from_bytes([3; 16]).to_string(),
+        ScopeType::Session,
+        Uuid::from_bytes([4; 16]).to_string(),
+        SenderRole::Browser,
+        host.verifying_key().to_bytes(),
+        "v=0\r\n",
+    )
+    .unwrap();
+    let wire = sign_rtc_signal_wire(&signer, RtcProtocol::Session, &offer).unwrap();
+    verify_signed_rtc_offer_admitted(&wire, &record, None, revoked, &[]).is_some()
+}
+
+/// Support uses the same direct-pin/chain rule as connection admission, with
+/// verified device attribution. Keep the connection path above unchanged.
+pub(crate) fn admitted_device(
+    signer: &ed25519_dalek::VerifyingKey,
+    pins: &[creds::BrowserPin],
+    account_id: Option<&[u8; 16]>,
+    revoked: &RevocationSet,
+    carried: &[CarriedEndorsement],
+    device: Option<Uuid>,
+) -> bool {
+    if let Some(pin) = pins
+        .iter()
+        .find(|pin| public_key_from_wire(pin.public_key()).ok().as_ref() == Some(signer))
+    {
+        return !revoked.contains(&signer.to_bytes())
+            && device.is_none_or(|id| id == pin.device_id());
+    }
+    let Some(account_id) = account_id else {
+        return false;
+    };
+    if carried.is_empty() || carried.len() > MAX_CARRIED_ENDORSEMENTS {
+        return false;
+    }
+    let anchors: Vec<_> = pins
+        .iter()
+        .filter_map(|pin| public_key_from_wire(pin.public_key()).ok())
+        .collect();
+    let mut edges = parse_carried_endorsements(carried);
+    if let Some(device) = device {
+        edges.retain(|edge| {
+            edge.transcript.endorsed_public_key != signer.to_bytes()
+                || edge.transcript.endorsed_device_id == *device.as_bytes()
+        });
+    }
+    find_valid_chain(
+        account_id,
+        &anchors,
+        revoked,
+        signer,
+        &edges,
+        DEFAULT_MAX_CHAIN_EDGES,
+    )
+    .is_ok()
+}
+
 /// Build the deny-list from the wire keys the server delivers. Malformed keys
 /// are skipped (they can never be a valid connecting key anyway).
 fn revocation_set_from_wire(keys: Option<&[String]>) -> RevocationSet {
@@ -1855,6 +2205,7 @@ async fn dispatch_loop(
     daemon_revoked: &mut RevocationSet,
     registered_at: Arc<StdMutex<Option<Instant>>>,
     registered_bindings: std::collections::HashSet<String>,
+    support: Option<&crate::support::Collector>,
 ) -> Result<()> {
     let mut rtc_tasks: HashMap<String, mpsc::UnboundedSender<RtcSignalJob>> = HashMap::new();
     // This host's account, as canonical UUID bytes. Used to scope carried
@@ -1887,13 +2238,17 @@ async fn dispatch_loop(
             }
             WsInbound::Json(frame) => match *frame {
                 Inbound::Registered {
+                    support: update,
+                    browser_device_ids,
+                    revoked_browser_keys,
                     host_id,
                     access_token,
                     account_id,
                     browser_pins,
-                    browser_device_ids,
-                    revoked_browser_keys,
                 } => {
+                    if let Some(support) = support {
+                        support.update(&update);
+                    }
                     if host_id != live_credentials.host_id {
                         return Err(anyhow!("server registered daemon as an unexpected host"));
                     }
@@ -1957,9 +2312,13 @@ async fn dispatch_loop(
                 Inbound::HostBrowserPins {
                     account_id,
                     browser_pins,
+                    support: update,
                     browser_device_ids,
                     revoked_browser_keys,
                 } => {
+                    if let Some(support) = support {
+                        support.update(&update);
+                    }
                     // Pushed when the set changes, so endorsing OR revoking a
                     // device takes effect immediately instead of waiting for the
                     // daemon to happen to reconnect -- which could be hours.
@@ -1990,6 +2349,19 @@ async fn dispatch_loop(
                             "revocation update: closing live RTC sessions for re-admission"
                         );
                         rtc_sessions.invalidate_trust_and_close_all().await;
+                    }
+                }
+                Inbound::HostSupportLogConsent { support: update } => {
+                    if let Some(support) = support {
+                        support.update(&update);
+                    }
+                }
+                Inbound::SupportLogCollect {
+                    request_id,
+                    since_seconds,
+                } => {
+                    if let Some(support) = support {
+                        support.collect(request_id, since_seconds);
                     }
                 }
                 Inbound::Error { code, frame_type } => {
@@ -2050,7 +2422,17 @@ async fn dispatch_loop(
                     request_id,
                     targets,
                 } => {
-                    handle_host_agents_check(request_id, targets, out_tx).await;
+                    // Off the loop, like an update: a check runs programs
+                    // for seconds, and this loop is how every other frame
+                    // on the socket — offers, pings, session frames — is
+                    // read. The reply is matched by its request id.
+                    AgentCheckFlights::global().request(
+                        request_id,
+                        targets,
+                        out_tx.clone(),
+                        tokio::time::Instant::now() + HOST_AGENTS_CHECK_DEADLINE,
+                        check_host_agents,
+                    );
                 }
                 Inbound::HostAgentsInstall { request_id, target } => {
                     handle_host_agents_install(request_id, target, out_tx).await;
@@ -2114,6 +2496,7 @@ async fn dispatch_loop(
                                     );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2121,11 +2504,13 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         "The offer did not describe the session it was routed to.",
+                                        RtcCode::BadOffer,
                                     );
                                     continue;
                                 }
                                 None => {
-                                    match claimed_offer_fingerprint(envelope) {
+                                    let claimed = claimed_offer_fingerprint(envelope);
+                                    match &claimed {
                                         Some(fingerprint) => tracing::warn!(
                                             claimed_browser_fingerprint = %fingerprint,
                                             "refusing an RTC offer from a browser this host has \
@@ -2137,8 +2522,13 @@ async fn dispatch_loop(
                                             "rejecting signed RTC offer that no local pin verified"
                                         ),
                                     }
+                                    let code = unadmitted_offer_code(
+                                        &live_credentials.record,
+                                        claimed.as_deref(),
+                                    );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2146,6 +2536,7 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         RTC_REFUSED_UNPINNED_BROWSER,
+                                        code,
                                     );
                                     continue;
                                 }
@@ -2163,6 +2554,7 @@ async fn dispatch_loop(
                                     );
                                     refuse_rtc_offer(
                                         out_tx,
+                                        rtc_sessions,
                                         &signal_id,
                                         binding_nonce.as_ref(),
                                         scope_type.as_ref(),
@@ -2170,6 +2562,7 @@ async fn dispatch_loop(
                                         protocol.as_ref(),
                                         protocol_version,
                                         "This host cannot sign an RTC answer right now.",
+                                        RtcCode::Other,
                                     );
                                     continue;
                                 }
@@ -2193,6 +2586,7 @@ async fn dispatch_loop(
                                 );
                                 refuse_rtc_offer(
                                     out_tx,
+                                    rtc_sessions,
                                     &signal_id,
                                     binding_nonce.as_ref(),
                                     scope_type.as_ref(),
@@ -2200,6 +2594,7 @@ async fn dispatch_loop(
                                     protocol.as_ref(),
                                     protocol_version,
                                     "This host requires signed RTC signalling.",
+                                    RtcCode::NotApproved,
                                 );
                                 continue;
                             }
@@ -2524,16 +2919,199 @@ async fn dispatch_loop(
     Ok(())
 }
 
-async fn handle_host_agents_check(
+/// A request waiting for a check: its id, the connection it came in on, and
+/// the order it named its agents in, which its reply keeps.
+struct AgentCheckWaiter {
     request_id: String,
-    targets: Vec<HostAgentTarget>,
-    out_tx: &mpsc::Sender<WsOutbound>,
-) {
-    let mut checks = FuturesUnordered::new();
-    let target_count = targets.len();
-    for (index, target) in targets.into_iter().enumerate() {
-        checks.push(async move { (index, check_host_agent(target).await) });
+    out_tx: mpsc::Sender<WsOutbound>,
+    order: Vec<String>,
+}
+
+type AgentCheckWaiters = Vec<AgentCheckWaiter>;
+
+/// Host agents checks in flight, by the targets they check. A request for
+/// targets already being checked is answered with that check's result
+/// instead of starting another: every client on a host page asks once a
+/// minute, and a request that comes in while a slow check runs must not
+/// stack a second set of probes on the first.
+#[derive(Clone)]
+struct AgentCheckFlights {
+    flights: Arc<StdMutex<HashMap<String, AgentCheckWaiters>>>,
+    /// Places for checks running at once (`MAX_CONCURRENT_AGENT_CHECKS`).
+    running: Arc<tokio::sync::Semaphore>,
+}
+
+impl AgentCheckFlights {
+    fn new(running_at_once: usize) -> Self {
+        Self {
+            flights: Arc::default(),
+            running: Arc::new(tokio::sync::Semaphore::new(running_at_once)),
+        }
     }
+
+    fn global() -> &'static Self {
+        static FLIGHTS: std::sync::OnceLock<AgentCheckFlights> = std::sync::OnceLock::new();
+        FLIGHTS.get_or_init(|| Self::new(MAX_CONCURRENT_AGENT_CHECKS))
+    }
+
+    /// Answer `request_id` on `out_tx` with a check of `targets` by
+    /// `deadline`: the one in flight for the same targets, or a new one,
+    /// which a task of its own runs through `check` once one of the places
+    /// for checks is free. One that gets no place by its deadline answers
+    /// nothing, which the server reports as the timeout it is. Returns the
+    /// task if this request started it.
+    fn request<F, Fut>(
+        &self,
+        request_id: String,
+        targets: Vec<HostAgentTarget>,
+        out_tx: mpsc::Sender<WsOutbound>,
+        deadline: tokio::time::Instant,
+        check: F,
+    ) -> Option<tokio::task::JoinHandle<()>>
+    where
+        F: FnOnce(Vec<HostAgentTarget>, tokio::time::Instant) -> Fut + Send + 'static,
+        Fut: Future<Output = Vec<HostAgentStatus>> + Send + 'static,
+    {
+        // The same agents in any order are the same check: the server's
+        // query for them names no order.
+        let mut named = targets
+            .iter()
+            .map(|target| format!("{target:?}"))
+            .collect::<Vec<_>>();
+        named.sort();
+        let key = named.join("\n");
+        let waiter = AgentCheckWaiter {
+            request_id,
+            out_tx,
+            order: targets
+                .iter()
+                .map(|target| target.agent_id.clone())
+                .collect(),
+        };
+        {
+            let mut flights = self.lock();
+            if let Some(waiters) = flights.get_mut(&key) {
+                waiters.push(waiter);
+                return None;
+            }
+            flights.insert(key.clone(), vec![waiter]);
+        }
+        let mut landing = FlightLanding {
+            flights: self.clone(),
+            key,
+            landed: false,
+        };
+        let running = Arc::clone(&self.running);
+        Some(tokio::spawn(async move {
+            let Ok(Ok(place)) = tokio::time::timeout_at(deadline, running.acquire_owned()).await
+            else {
+                let waiters = landing.land();
+                if probe_deadline_warning_due("host agents check: no place".into()) {
+                    tracing::warn!(
+                        requests = waiters.len(),
+                        running_at_once = MAX_CONCURRENT_AGENT_CHECKS,
+                        "a host agents check could not start before its deadline, with as many running already; it is not answered, and the server reports it timed out"
+                    );
+                }
+                return;
+            };
+            let agents = check(targets, deadline).await;
+            // The check is done: the place goes to the next one now, not
+            // after the replies, each of which may wait for its connection.
+            drop(place);
+            let waiters = landing.land();
+            let found = agents
+                .iter()
+                .map(|agent| (agent.agent_id.as_str(), agent))
+                .collect::<HashMap<_, _>>();
+            futures_util::future::join_all(waiters.into_iter().map(|waiter| {
+                let frame = Outbound::HostAgentsCheckResult {
+                    request_id: waiter.request_id,
+                    agents: waiter
+                        .order
+                        .iter()
+                        .filter_map(|agent_id| {
+                            found.get(agent_id.as_str()).map(|&agent| agent.clone())
+                        })
+                        .collect(),
+                };
+                let out_tx = waiter.out_tx;
+                async move {
+                    // Bounded: a connection whose writer is stuck must not
+                    // keep this task, or the other waiters, for ever.
+                    if let Ok(text) = serde_json::to_string(&frame) {
+                        let _ = out_tx
+                            .send_timeout(WsOutbound::json(text), AGENT_CHECK_REPLY_SEND_TIMEOUT)
+                            .await;
+                    }
+                }
+            }))
+            .await;
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, AgentCheckWaiters>> {
+        self.flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A flight's end: it takes the waiters when the check is done, and frees
+/// the targets if the check never finishes (a panic, a runtime shutting
+/// down), so the next request starts a check of its own.
+struct FlightLanding {
+    flights: AgentCheckFlights,
+    key: String,
+    landed: bool,
+}
+
+impl FlightLanding {
+    fn land(&mut self) -> AgentCheckWaiters {
+        self.landed = true;
+        self.flights.lock().remove(&self.key).unwrap_or_default()
+    }
+}
+
+impl Drop for FlightLanding {
+    fn drop(&mut self) {
+        if !self.landed {
+            self.flights.lock().remove(&self.key);
+        }
+    }
+}
+
+/// Check `targets` and answer by `deadline`, whatever the programs do.
+async fn check_host_agents(
+    targets: Vec<HostAgentTarget>,
+    deadline: tokio::time::Instant,
+) -> Vec<HostAgentStatus> {
+    // One environment for every agent, from the user's shell, for at most
+    // its share of the deadline.
+    let env = if targets
+        .iter()
+        .any(|target| !target.command.trim().is_empty())
+    {
+        let asked_until = deadline.min(tokio::time::Instant::now() + HOST_AGENTS_ENV_SHARE);
+        resolved_command_env_until(asked_until).await
+    } else {
+        BTreeMap::new()
+    };
+    check_host_agents_in(targets, &env, deadline).await
+}
+
+/// `check_host_agents` in `env`: up to `MAX_AGENTS_PROBED_AT_ONCE` agents
+/// at a time, answered in the order asked.
+async fn check_host_agents_in(
+    targets: Vec<HostAgentTarget>,
+    env: &BTreeMap<String, String>,
+    deadline: tokio::time::Instant,
+) -> Vec<HostAgentStatus> {
+    let target_count = targets.len();
+    let mut checks = futures_util::stream::iter(targets.into_iter().enumerate().map(
+        |(index, target)| async move { (index, check_host_agent(target, env, deadline).await) },
+    ))
+    .buffer_unordered(MAX_AGENTS_PROBED_AT_ONCE);
 
     let mut indexed_agents: Vec<Option<HostAgentStatus>> =
         std::iter::repeat_with(|| None).take(target_count).collect();
@@ -2542,12 +3120,65 @@ async fn handle_host_agents_check(
             *slot = Some(agent);
         }
     }
-    let agents = indexed_agents.into_iter().flatten().collect();
+    indexed_agents.into_iter().flatten().collect()
+}
 
-    let frame = Outbound::HostAgentsCheckResult { request_id, agents };
-    if let Ok(s) = serde_json::to_string(&frame) {
-        let _ = out_tx.send(WsOutbound::json(s)).await;
+/// Run one of an agent's probes, for at most `TOOL_VERSION_TIMEOUT` and not
+/// past the check's `deadline`; None once the deadline has passed. A probe
+/// that runs out of time is logged, at most once per agent and probe per
+/// `PROBE_DEADLINE_WARN_EVERY`.
+async fn run_agent_probe(
+    target: &HostAgentTarget,
+    program: &str,
+    args: &[&str],
+    env: &BTreeMap<String, String>,
+    deadline: tokio::time::Instant,
+) -> Option<CommandCapture> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
     }
+    let timeout = TOOL_VERSION_TIMEOUT.min(remaining);
+    let capture = run_program_capture(program, args, timeout, 4096, Some(env)).await;
+    if capture.timed_out {
+        let probe = std::iter::once(program)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if probe_deadline_warning_due(format!("{}\0{probe}", target.agent_id)) {
+            tracing::warn!(
+                agent_id = %target.agent_id,
+                agent = %target.agent_name,
+                probe = %probe,
+                timeout_ms = timeout.as_millis() as u64,
+                limit = if timeout < TOOL_VERSION_TIMEOUT {
+                    "the check's deadline"
+                } else {
+                    "the probe's own timeout"
+                },
+                "a host agents check probe ran out of time and was stopped; the agent's version is reported unknown"
+            );
+        }
+    }
+    Some(capture)
+}
+
+/// Whether a probe that ran out of time, named by `key`, is logged now: the
+/// first time, then once per `PROBE_DEADLINE_WARN_EVERY`.
+fn probe_deadline_warning_due(key: String) -> bool {
+    static WARNED: std::sync::OnceLock<StdMutex<HashMap<String, tokio::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let now = tokio::time::Instant::now();
+    let mut warned = WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    warned.retain(|_, at| now.duration_since(*at) < PROBE_DEADLINE_WARN_EVERY);
+    if warned.contains_key(&key) {
+        return false;
+    }
+    warned.insert(key, now);
+    true
 }
 
 async fn handle_host_agents_install(
@@ -2576,7 +3207,11 @@ async fn handle_host_agents_install(
     }
 }
 
-async fn check_host_agent(target: HostAgentTarget) -> HostAgentStatus {
+async fn check_host_agent(
+    target: HostAgentTarget,
+    env: &BTreeMap<String, String>,
+    deadline: tokio::time::Instant,
+) -> HostAgentStatus {
     let command = target.command.trim().to_string();
     if command.is_empty() {
         return HostAgentStatus {
@@ -2594,8 +3229,7 @@ async fn check_host_agent(target: HostAgentTarget) -> HostAgentStatus {
         };
     }
 
-    let env = resolved_command_env().await;
-    let path = binary_path(&command, &env).await;
+    let path = binary_path(&command, env).await;
     let Some(path) = path else {
         return HostAgentStatus {
             agent_id: target.agent_id,
@@ -2612,11 +3246,17 @@ async fn check_host_agent(target: HostAgentTarget) -> HostAgentStatus {
         };
     };
 
-    let (version, error) = match read_tool_version(&command, &env).await {
+    // Independent programs, so at once. A version neither finds in time is
+    // reported unknown (`None`) — what both clients show as installed with
+    // no version — never as missing: `installed` is the lookup above.
+    let (version, latest_version) = tokio::join!(
+        read_tool_version(&target, &command, env, deadline),
+        latest_tool_version(&target, env, deadline),
+    );
+    let (version, error) = match version {
         Ok(version) => (version, None),
         Err(e) => (None, Some(format!("version check failed: {e:#}"))),
     };
-    let latest_version = latest_tool_version(target.install.as_deref(), &env).await;
     let update_available = match (version.as_deref(), latest_version.as_deref()) {
         (Some(installed), Some(latest)) => version_suggests_update(installed, latest),
         _ => None,
@@ -2670,7 +3310,7 @@ fn env_insert_ci(env: &mut BTreeMap<String, String>, name: &str, value: String) 
     env.insert(key, value);
 }
 
-fn resolve_program_in_env(
+pub(crate) fn resolve_program_in_env(
     path: &Path,
     env: &BTreeMap<String, String>,
 ) -> Option<crate::platform::ResolvedProgram> {
@@ -2732,17 +3372,22 @@ fn resolve_program_in_env(
 }
 
 async fn read_tool_version(
+    target: &HostAgentTarget,
     command: &str,
     env: &BTreeMap<String, String>,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<String>> {
+    // One after another: each flag is the fallback for the one before, and
+    // a tool can take one of them to mean something else.
     for args in [
         &["--version"][..],
         &["version"][..],
         &["-V"][..],
         &["-v"][..],
     ] {
-        let capture =
-            run_program_capture(command, args, TOOL_VERSION_TIMEOUT, 4096, Some(env)).await;
+        let Some(capture) = run_agent_probe(target, command, args, env, deadline).await else {
+            break;
+        };
         if capture.success {
             if let Some(version) = first_meaningful_line(&capture.output) {
                 return Ok(Some(version));
@@ -2753,10 +3398,11 @@ async fn read_tool_version(
 }
 
 async fn latest_tool_version(
-    install: Option<&str>,
+    target: &HostAgentTarget,
     env: &BTreeMap<String, String>,
+    deadline: tokio::time::Instant,
 ) -> Option<String> {
-    let install = install?.trim();
+    let install = target.install.as_deref()?.trim();
     if install.is_empty() {
         return None;
     }
@@ -2765,28 +3411,22 @@ async fn latest_tool_version(
         .map(str::to_string)
         .or_else(|| npm_package_from_install_command(install))
     {
-        let capture = run_program_capture(
-            "npm",
-            &["view", &package, "version"],
-            TOOL_VERSION_TIMEOUT,
-            4096,
-            Some(env),
-        )
-        .await;
+        let capture =
+            run_agent_probe(target, "npm", &["view", &package, "version"], env, deadline).await?;
         if capture.success {
             return first_meaningful_line(&capture.output);
         }
     }
 
     if let Some(package) = python_package_from_install_command(install) {
-        let capture = run_program_capture(
+        let capture = run_agent_probe(
+            target,
             "python3",
             &["-m", "pip", "index", "versions", &package],
-            TOOL_VERSION_TIMEOUT,
-            4096,
-            Some(env),
+            env,
+            deadline,
         )
-        .await;
+        .await?;
         if capture.success {
             return parse_pip_latest_version(&package, &capture.output);
         }
@@ -2943,17 +3583,317 @@ fn compare_versions(left: &[u64], right: &[u64]) -> std::cmp::Ordering {
 }
 
 #[derive(Debug)]
-struct CommandCapture {
-    success: bool,
-    output: String,
+pub(crate) struct CommandCapture {
+    pub(crate) success: bool,
+    pub(crate) output: String,
+    /// The program ran and exited on its own: not missing, not refused by
+    /// the system, not stopped at the timeout.
+    pub(crate) exited: bool,
+    /// The program was still running at the timeout and was stopped.
+    pub(crate) timed_out: bool,
 }
 
-async fn run_program_capture(
+impl CommandCapture {
+    fn failed() -> Self {
+        Self {
+            success: false,
+            output: String::new(),
+            exited: false,
+            timed_out: false,
+        }
+    }
+}
+
+/// How a program ended and what it wrote, read until it exited — not until
+/// its output pipes closed (`EXITED_PROGRAM_DRAIN`).
+struct ProgramRun {
+    /// None: still running at its timeout, and stopped.
+    status: Option<std::io::Result<std::process::ExitStatus>>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Whether a program leads a process group of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgramGroup {
+    /// Started with `process_group(0)`: its id is its group's, and what it
+    /// starts is stopped with it.
+    Own,
+    /// In spawnd's own group (the shell PATH probe): never signalled as a
+    /// group; only the program itself is stopped.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Shared,
+}
+
+/// Most bytes kept from one of a program's pipes; the rest is read and
+/// dropped.
+const MAX_KEPT_OUTPUT: usize = 1 << 20;
+
+/// A program's output pipes, and what has been read from each.
+struct OutputPipes {
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+impl OutputPipes {
+    fn take(child: &mut tokio::process::Child) -> Self {
+        Self {
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            out: Vec::new(),
+            err: Vec::new(),
+        }
+    }
+
+    fn open(&self) -> bool {
+        self.stdout.is_some() || self.stderr.is_some()
+    }
+
+    /// Read the next chunk from whichever pipe has one; a pipe that ends is
+    /// dropped. Never finishes once both have ended.
+    async fn read_next(&mut self) {
+        tokio::select! {
+            () = read_chunk(&mut self.stdout, &mut self.out) => {}
+            () = read_chunk(&mut self.stderr, &mut self.err) => {}
+        }
+    }
+}
+
+async fn read_chunk<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Option<R>, into: &mut Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let Some(reader) = pipe.as_mut() else {
+        return std::future::pending().await;
+    };
+    let mut chunk = [0u8; 8192];
+    match reader.read(&mut chunk).await {
+        Ok(0) | Err(_) => *pipe = None,
+        Ok(read) => {
+            let room = MAX_KEPT_OUTPUT.saturating_sub(into.len());
+            into.extend_from_slice(&chunk[..read.min(room)]);
+        }
+    }
+}
+
+/// Run `child` until it exits, or for `timeout`, reading what it writes,
+/// and return as soon as it has exited and its own output is read
+/// (`EXITED_PROGRAM_DRAIN`): a server a CLI starts in the background with
+/// the stdout it inherited holds that pipe for as long as it lives, and a
+/// probe that waited for the pipe to close (`wait_with_output`) ran to its
+/// timeout every time and counted as failed.
+async fn run_until_exit(
+    child: tokio::process::Child,
+    timeout: Duration,
+    group: ProgramGroup,
+) -> ProgramRun {
+    run_until_exit_draining(child, timeout, group, EXITED_PROGRAM_DRAIN).await
+}
+
+async fn run_until_exit_draining(
+    mut child: tokio::process::Child,
+    timeout: Duration,
+    group: ProgramGroup,
+    drain: Duration,
+) -> ProgramRun {
+    let deadline = tokio::time::Instant::now() + timeout;
+    #[cfg(unix)]
+    let own_group = group == ProgramGroup::Own;
+    // No process groups here: a program is stopped alone, as it always was.
+    #[cfg(not(unix))]
+    let _ = group;
+    let mut pipes = OutputPipes::take(&mut child);
+    let exited = {
+        // A group leader's exit is observed without reaping it, so its id —
+        // its group's — stays its own until whatever it left behind has
+        // been dealt with (`finish_leftovers`).
+        #[cfg(unix)]
+        let exit = async {
+            match (own_group, child.id()) {
+                (true, Some(pid)) => exited_unreaped(pid).await,
+                _ => child.wait().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let exit = child.wait();
+        tokio::pin!(exit);
+        loop {
+            tokio::select! {
+                status = &mut exit => break Some(status),
+                () = pipes.read_next(), if pipes.open() => {}
+                () = tokio::time::sleep_until(deadline) => break None,
+            }
+        }
+    };
+    let Some(status) = exited else {
+        // Still running at its timeout: stopped, with everything in its
+        // group. It has not been reaped, so the group's id is still its own.
+        #[cfg(unix)]
+        if own_group {
+            kill_program_group(child.id());
+        }
+        let _ = child.start_kill();
+        return ProgramRun {
+            status: None,
+            stdout: pipes.out,
+            stderr: pipes.err,
+        };
+    };
+    // Its own output is in the pipes by now: read what is there, for a
+    // moment and not past its timeout. Whatever happens here, it exited, and
+    // the run says so with what it said.
+    let drained_by = (tokio::time::Instant::now() + drain).min(deadline);
+    while pipes.open() {
+        tokio::select! {
+            () = pipes.read_next() => {}
+            () = tokio::time::sleep_until(drained_by) => break,
+        }
+    }
+    let stdout = std::mem::take(&mut pipes.out);
+    let stderr = std::mem::take(&mut pipes.err);
+    #[cfg(unix)]
+    if own_group && status.is_ok() && pipes.open() {
+        // Something it started still holds its output. Left alone until
+        // the program's own timeout, as it always was (`finish_leftovers`).
+        finish_leftovers_later(child, pipes, deadline).await;
+        return ProgramRun {
+            status: Some(status),
+            stdout,
+            stderr,
+        };
+    }
+    drop(pipes);
+    // Exited, so reaping it does not wait; bounded all the same, for a
+    // status that was an error rather than an exit.
+    let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+    ProgramRun {
+        status: Some(status),
+        stdout,
+        stderr,
+    }
+}
+
+/// How often an exit is looked for when no `SIGCHLD` says to look sooner.
+#[cfg(unix)]
+const EXIT_POLL: Duration = Duration::from_millis(100);
+
+/// `pid`'s exit, observed without reaping it (`platform::exited_unreaped`):
+/// looked for at each `SIGCHLD`, and every `EXIT_POLL` in case one was
+/// missed.
+#[cfg(unix)]
+async fn exited_unreaped(pid: u32) -> std::io::Result<std::process::ExitStatus> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut exits = signal(SignalKind::child()).ok();
+    loop {
+        if let Some(status) = crate::platform::exited_unreaped(pid)? {
+            return Ok(status);
+        }
+        let poll = tokio::time::sleep(EXIT_POLL);
+        match exits.as_mut() {
+            Some(exits) => {
+                tokio::select! {
+                    _ = exits.recv() => {}
+                    () = poll => {}
+                }
+            }
+            None => poll.await,
+        }
+    }
+}
+
+/// At most this many programs wait at once, exited but unreaped, for what
+/// they left holding their output (`finish_leftovers`). Each holds a zombie
+/// and two pipes for no longer than its timeout: 5 s for an agent probe.
+/// Past this a probe waits for its own leftovers, as every probe did before.
+#[cfg(unix)]
+const MAX_PENDING_LEFTOVERS: usize = 16;
+
+#[cfg(unix)]
+static PENDING_LEFTOVERS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_PENDING_LEFTOVERS);
+
+/// `finish_leftovers` in a task of its own when one of the
+/// `MAX_PENDING_LEFTOVERS` places is free, here and now when none is.
+#[cfg(unix)]
+async fn finish_leftovers_later(
+    child: tokio::process::Child,
+    pipes: OutputPipes,
+    deadline: tokio::time::Instant,
+) {
+    match PENDING_LEFTOVERS.try_acquire() {
+        Ok(place) => {
+            tokio::spawn(async move {
+                let _place = place;
+                finish_leftovers(child, pipes, deadline).await;
+            });
+        }
+        Err(_) => finish_leftovers(child, pipes, deadline).await,
+    }
+}
+
+/// What an exited program left holding its output gets until the program's
+/// own timeout, `deadline`, as it did when the probe itself waited for the
+/// pipes: one that lets go by then — a cache or telemetry writer finishing
+/// — is left alone; one still holding on is stopped with the program's
+/// group. The program stays unreaped until then, so its id is still its
+/// group's when the group is signalled; it is reaped after.
+#[cfg(unix)]
+async fn finish_leftovers(
+    mut child: tokio::process::Child,
+    mut pipes: OutputPipes,
+    deadline: tokio::time::Instant,
+) {
+    let released = tokio::time::timeout_at(deadline, async {
+        while pipes.open() {
+            pipes.out.clear();
+            pipes.err.clear();
+            pipes.read_next().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !released {
+        kill_program_group(child.id());
+    }
+    drop(pipes);
+    let _ = child.wait().await;
+}
+
+/// SIGKILL the process group `leader` leads. Only ever called for a leader
+/// the caller has not reaped, whose id is therefore still its group's;
+/// never for spawnd's own group (0), init's (1), or any negative id.
+#[cfg(unix)]
+fn kill_program_group(leader: Option<u32>) {
+    let Some(group) = leader
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|id| *id > 1)
+    else {
+        return;
+    };
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(group),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+}
+
+pub(crate) async fn run_program_capture(
     program: &str,
     args: &[&str],
     timeout: Duration,
     output_limit: usize,
     env: Option<&BTreeMap<String, String>>,
+) -> CommandCapture {
+    run_program_capture_in(program, args, timeout, output_limit, env, None).await
+}
+
+/// `run_program_capture`, run in `cwd` where one is given.
+pub(crate) async fn run_program_capture_in(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    output_limit: usize,
+    env: Option<&BTreeMap<String, String>>,
+    cwd: Option<&Path>,
 ) -> CommandCapture {
     let process_env;
     let resolution_env = match env {
@@ -2964,19 +3904,13 @@ async fn run_program_capture(
         }
     };
     let Some(resolved) = resolve_program_in_env(Path::new(program), resolution_env) else {
-        return CommandCapture {
-            success: false,
-            output: String::new(),
-        };
+        return CommandCapture::failed();
     };
     #[cfg(windows)]
     if resolved.kind == crate::platform::ProgramKind::CmdShim
         && cmd_shim_command_line(args).is_none()
     {
-        return CommandCapture {
-            success: false,
-            output: String::new(),
-        };
+        return CommandCapture::failed();
     }
     #[cfg(unix)]
     let mut command = {
@@ -3020,29 +3954,41 @@ async fn run_program_capture(
     if let Some(env) = env {
         command.envs(env);
     }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    // A group of its own, so a timeout stops everything the program started
+    // (an npm launcher's native binary, a shell's children), not only it.
+    #[cfg(unix)]
+    command.process_group(0);
 
-    let child = match command.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            return CommandCapture {
-                success: false,
-                output: String::new(),
-            };
+    // `exec` of a file something still has open for writing — one just
+    // updated, or written by a test while another thread forks — fails with
+    // ETXTBSY for a moment (as `install::spawn_probe` knows): retried briefly.
+    let mut busy = 0;
+    let child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 40 => {
+                busy += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(_) => return CommandCapture::failed(),
         }
     };
 
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => CommandCapture {
-            success: output.status.success(),
-            output: combined_output(&output.stdout, &output.stderr, output_limit),
+    let run = run_until_exit(child, timeout, ProgramGroup::Own).await;
+    match run.status {
+        Some(Ok(status)) => CommandCapture {
+            success: status.success(),
+            output: combined_output(&run.stdout, &run.stderr, output_limit),
+            exited: true,
+            timed_out: false,
         },
-        Ok(Err(_)) => CommandCapture {
-            success: false,
-            output: String::new(),
-        },
-        Err(_) => CommandCapture {
-            success: false,
-            output: String::new(),
+        Some(Err(_)) => CommandCapture::failed(),
+        None => CommandCapture {
+            timed_out: true,
+            ..CommandCapture::failed()
         },
     }
 }
@@ -3167,6 +4113,17 @@ async fn handle_session_create(
     rtc_sessions: &RtcSessions,
     out_tx: &mpsc::Sender<WsOutbound>,
 ) {
+    let gate = registry.worker_gate(create.session_id);
+    let _change = gate.write().await;
+    launch_session(create, registry, rtc_sessions, out_tx).await;
+}
+
+async fn launch_session(
+    create: SessionCreate,
+    registry: &SessionRegistry,
+    rtc_sessions: &RtcSessions,
+    out_tx: &mpsc::Sender<WsOutbound>,
+) {
     let session_id = create.session_id;
     tracing::info!(%session_id, "session.create");
 
@@ -3248,7 +4205,18 @@ async fn handle_session_create(
         }
     };
 
-    register_attached(session_id, launched, registry, rtc_sessions, out_tx, true).await;
+    // Kept with the window: what a device asks this window's Codex with
+    // before typing it (`codex_launch`) is the environment its shell has.
+    register_attached(
+        session_id,
+        launched,
+        registry,
+        rtc_sessions,
+        out_tx,
+        true,
+        Some(Arc::new(env)),
+    )
+    .await;
 }
 
 /// Ask macOS for the folders this daemon reads — once, here, and never again.
@@ -3384,40 +4352,68 @@ fn login_shell_argv(shell: String) -> Vec<String> {
     }
 }
 
-async fn resolved_command_env() -> BTreeMap<String, String> {
+/// The environment agents run in, the user's shell asked for its PATH until
+/// `deadline` at the latest.
+async fn resolved_command_env_until(deadline: tokio::time::Instant) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = std::env::vars().collect();
-    normalize_session_env(&mut env).await;
+    normalize_session_env_until(&mut env, Some(deadline)).await;
     env
 }
 
 async fn normalize_session_env(env: &mut BTreeMap<String, String>) {
+    normalize_session_env_until(env, None).await;
+}
+
+async fn normalize_session_env_until(
+    env: &mut BTreeMap<String, String>,
+    deadline: Option<tokio::time::Instant>,
+) {
     env_remove_ci(env, "NO_COLOR");
     env_insert_ci(env, "TERM", "xterm-256color".into());
     env_insert_ci(env, "COLORTERM", "truecolor".into());
     if env_get_ci(env, "CLICOLOR").is_none() {
         env_insert_ci(env, "CLICOLOR", "1".into());
     }
-    enrich_path_from_user_shell(env).await;
+    enrich_path_from_user_shell(env, deadline).await;
 }
 
-async fn enrich_path_from_user_shell(env: &mut BTreeMap<String, String>) {
-    let mut preferred = shell_path_entries(env).await;
+async fn enrich_path_from_user_shell(
+    env: &mut BTreeMap<String, String>,
+    deadline: Option<tokio::time::Instant>,
+) {
+    let mut preferred = shell_path_entries(env, deadline).await;
     preferred.extend(common_user_bin_entries(env));
     prepend_path_entries(env, preferred);
 }
 
 #[cfg(windows)]
-async fn shell_path_entries(_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+async fn shell_path_entries(
+    _env: &BTreeMap<String, String>,
+    _deadline: Option<tokio::time::Instant>,
+) -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// The PATH the user's shell gives, asked of each candidate shell in both
+/// modes until one answers — and, with a `deadline`, not past it.
 #[cfg(not(windows))]
-async fn shell_path_entries(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+async fn shell_path_entries(
+    env: &BTreeMap<String, String>,
+    deadline: Option<tokio::time::Instant>,
+) -> Vec<PathBuf> {
     #[cfg(unix)]
     for shell in candidate_shells(env) {
         let mut entries = Vec::new();
         for mode in ["-ic", "-lc"] {
-            if let Some(path) = probe_shell_path(&shell, mode, env).await {
+            let now = tokio::time::Instant::now();
+            let mut asked_until = now + SHELL_PATH_PROBE_TIMEOUT;
+            if let Some(deadline) = deadline {
+                if deadline <= now {
+                    return entries;
+                }
+                asked_until = asked_until.min(deadline);
+            }
+            if let Some(path) = probe_shell_path(&shell, mode, env, asked_until).await {
                 entries.extend(std::env::split_paths(&path));
             }
         }
@@ -3426,7 +4422,7 @@ async fn shell_path_entries(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
         }
     }
     #[cfg(not(unix))]
-    let _ = env;
+    let _ = (env, deadline);
     Vec::new()
 }
 
@@ -3435,6 +4431,7 @@ async fn probe_shell_path(
     shell: &Path,
     mode: &str,
     env: &BTreeMap<String, String>,
+    deadline: tokio::time::Instant,
 ) -> Option<String> {
     let mut command = Command::new(shell);
     command
@@ -3446,14 +4443,27 @@ async fn probe_shell_path(
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
 
-    let output = tokio::time::timeout(SHELL_PATH_PROBE_TIMEOUT, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
+    // Read until the shell exits, not until its output closes: a job an rc
+    // file starts in the background holds that output for as long as it
+    // runs. The shell is in spawnd's own process group, so no group is
+    // signalled here; only a shell still running at the deadline is killed.
+    let child = command.spawn().ok()?;
+    let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let run = run_until_exit(child, timeout, ProgramGroup::Shared).await;
+    if run.status.is_none() {
+        if probe_deadline_warning_due(format!("{}\0{mode}", shell.display())) {
+            tracing::warn!(
+                shell = %shell.display(),
+                mode,
+                "the user's shell did not say its PATH in time and was stopped; what it would have added is not used"
+            );
+        }
         return None;
     }
-    String::from_utf8_lossy(&output.stdout)
+    if !run.status?.ok()?.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&run.stdout)
         .lines()
         .rev()
         .map(str::trim)
@@ -3766,6 +4776,1306 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio_tungstenite::tungstenite::http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue};
 
+    #[test]
+    fn revoked_login_backoff_tracks_registration_and_credential_generation() {
+        use ws::AuthRefusal::{Expired, Revoked};
+        let mut backoff = RevokedLoginBackoff::default();
+        for (generation, registered_for, refusal, expected_seconds) in [
+            (1, None, Some(Revoked), Some(60)),
+            (1, None, Some(Revoked), Some(300)),
+            (1, None, Some(Revoked), Some(1800)),
+            (1, None, Some(Revoked), Some(3600)),
+            (1, None, Some(Expired), None),
+            (1, None, Some(Revoked), Some(3600)),
+            (1, Some(Duration::ZERO), None, None),
+            (1, None, Some(Revoked), Some(60)),
+            (1, None, Some(Revoked), Some(300)),
+            (2, None, Some(Revoked), Some(60)),
+            (2, Some(Duration::from_secs(1)), Some(Revoked), Some(60)),
+        ] {
+            assert_eq!(
+                backoff.after_session(generation, registered_for, refusal),
+                expected_seconds.map(Duration::from_secs),
+            );
+        }
+    }
+
+    fn controlled_credential_loader(
+    ) -> (CredentialLoader, std_mpsc::Receiver<CredentialLoadRequest>) {
+        let (requests, reads) = std_mpsc::sync_channel(1);
+        let loader = CredentialLoader {
+            requests: Some(requests),
+            pending: None,
+            load_deadline: CREDENTIAL_LOAD_DEADLINE,
+            failed: false,
+        };
+        (loader, reads)
+    }
+
+    async fn check_revoked_retry(expected: RetryWake<u64>) {
+        use crate::state::{parse_rfc3339_seconds, read_path, StateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = StateStore::at_path(path.clone(), "", None);
+        let last_error = || read_path(&path).unwrap().unwrap().last_error.unwrap();
+        let hour = Duration::from_secs(3600);
+        let start = tokio::time::Instant::now();
+        let deadline = store.disconnected("auth", "token_revoked", 0, Some(hour));
+        let error = last_error();
+        let refused_at = parse_rfc3339_seconds(&error.at).unwrap();
+        let advertised = parse_rfc3339_seconds(error.next_attempt_at.as_ref().unwrap()).unwrap();
+        assert_eq!(advertised, refused_at + 3600);
+
+        // Charge time between recording the deadline and entering the select,
+        // as would happen with a slow heartbeat write.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let origin =
+            url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let host = Uuid::new_v4();
+        let record = |generation| {
+            credential_record(
+                generation,
+                generation.into(),
+                "token",
+                host,
+                origin.as_str(),
+                1,
+                &[],
+            )
+        };
+        let active = LiveCredentialSnapshot::initial(record(1), &origin).unwrap();
+        // Answer the real monitor's read in memory, at a chosen clock tick.
+        let (mut loader, reads) = controlled_credential_loader();
+        let reply = |request: CredentialLoadRequest, generation| {
+            assert!(request
+                .reply
+                .send(CredentialLoadReply::Loaded(record(generation)))
+                .is_ok());
+        };
+        let elapsed = match expected {
+            RetryWake::Timer => hour,
+            _ => Duration::from_secs(15),
+        };
+        let slow_write = CREDENTIAL_LOAD_DEADLINE + Duration::from_secs(1);
+        let reconnect = tokio::sync::Notify::new();
+        let rtc = RtcSessions::new();
+        let epoch = rtc.trust_epoch_for_test();
+        let mut wait = Box::pin(wait_for_retry(
+            deadline,
+            hour,
+            &active,
+            &mut loader,
+            None,
+            &rtc,
+            reconnect.notified(),
+            async {
+                assert_eq!(start.elapsed(), elapsed);
+                assert_eq!(
+                    rtc.trust_epoch_for_test(),
+                    epoch + u64::from(matches!(expected, RetryWake::Credentials(_)))
+                );
+                tokio::time::advance(slow_write).await;
+                store.clear_pending_retry();
+            },
+        ));
+
+        // Start the monitor close enough to the wake for its read to be timely.
+        tokio::time::advance(
+            elapsed - start.elapsed() - CREDENTIAL_RELOAD_INTERVAL - Duration::from_secs(1),
+        )
+        .await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(CREDENTIAL_RELOAD_INTERVAL).await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        let pending = reads.try_recv().unwrap();
+        assert_eq!(last_error().next_attempt_at, error.next_attempt_at);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        if expected == RetryWake::Timer {
+            assert_eq!(refused_at + start.elapsed().as_secs() as i64, advertised);
+        }
+        match expected {
+            RetryWake::Credentials(next) => reply(pending, next),
+            RetryWake::Timer | RetryWake::Reconnect => {
+                if expected == RetryWake::Reconnect {
+                    reconnect.notify_one();
+                }
+                // Let the timer/signal win, then queue the unchanged reply.
+                assert!(futures_util::poll!(&mut wait).is_pending());
+                reply(pending, active.generation);
+            }
+            RetryWake::Shutdown => unreachable!(),
+        }
+        let active = match (wait.await.unwrap(), expected) {
+            (RetryWake::Timer, RetryWake::Timer) | (RetryWake::Reconnect, RetryWake::Reconnect) => {
+                active
+            }
+            (RetryWake::Credentials(Ok(next)), RetryWake::Credentials(generation)) => {
+                assert_eq!(next.generation, generation);
+                next
+            }
+            _ => panic!("unexpected retry wake"),
+        };
+        assert_eq!(start.elapsed(), elapsed + slow_write);
+        assert!(last_error().next_attempt_at.is_none());
+
+        let ws_url = config::ws_url(&origin).unwrap();
+        let registry = SessionRegistry::new();
+        let mut revoked = RevocationSet::new();
+        let connect = async {
+            assert!(credential_change_now(&active, &mut loader, None)
+                .await
+                .unwrap()
+                .is_none());
+            serve_one_connection(
+                &active,
+                &ws_url,
+                &registry,
+                &rtc,
+                &mut loader,
+                &mut revoked,
+                None,
+            )
+            .await
+        };
+        tokio::pin!(connect);
+        // Both the supervisor and the socket admission check read afresh after the write.
+        assert!(futures_util::poll!(&mut connect).is_pending());
+        reply(reads.try_recv().unwrap(), active.generation);
+        assert!(futures_util::poll!(&mut connect).is_pending());
+        reply(reads.try_recv().unwrap(), active.generation);
+        // The handshake below is real loopback I/O. Whenever the runtime would
+        // park, the paused clock jumps to the next timer, finished I/O or not,
+        // so a handshake the kernel completes a moment late (macOS) loses to
+        // the attempt's own deadlines: the monitor read this test never
+        // answers fails it. Tokio does not auto-advance while a blocking task
+        // runs, so park one (as `support::tests::freeze_time` does): no
+        // deadline moves until the listener accepts. Dropping `_frozen` lets
+        // it go, on a panic too; after 30 s it lets go by itself and the
+        // clock moves again.
+        let (_frozen, parked) = std_mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _ = parked.recv_timeout(Duration::from_secs(30));
+        });
+        tokio::select! {
+            _ = &mut connect => panic!("supervisor exited before connecting"),
+            accepted = listener.accept() => { accepted.unwrap(); }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoked_retry_starts_at_its_advertised_time() {
+        check_revoked_retry(RetryWake::Timer).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_credentials_interrupt_the_hourly_retry() {
+        check_revoked_retry(RetryWake::Credentials(2)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_signal_interrupts_the_hourly_retry() {
+        check_revoked_retry(RetryWake::Reconnect).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum PendingRead {
+        Changed,
+        Invalid,
+        Failed,
+    }
+
+    async fn check_trust_before_retry_write(read: PendingRead, reconnect: bool) {
+        let origin = config::server_url(None).unwrap();
+        let host = Uuid::new_v4();
+        let record = |generation: u64| {
+            credential_record(
+                generation,
+                generation.into(),
+                "token",
+                host,
+                origin.as_str(),
+                1,
+                &[],
+            )
+        };
+        let active = LiveCredentialSnapshot::initial(record(1), &origin).unwrap();
+        let (mut loader, reads) = controlled_credential_loader();
+        let rtc = RtcSessions::new();
+        let epoch = rtc.trust_epoch_for_test();
+        let delay = CREDENTIAL_RELOAD_INTERVAL * 2;
+        let signal = tokio::sync::Notify::new();
+        let (release, blocked_write) = oneshot::channel();
+        let mut wait = Box::pin(wait_for_retry(
+            Some(tokio::time::Instant::now() + delay),
+            delay,
+            &active,
+            &mut loader,
+            None,
+            &rtc,
+            signal.notified(),
+            async {
+                assert_eq!(rtc.trust_epoch_for_test(), epoch + 1);
+                blocked_write.await.unwrap();
+            },
+        ));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(CREDENTIAL_RELOAD_INTERVAL).await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        let pending = reads.try_recv().unwrap();
+        if reconnect {
+            signal.notify_one();
+        } else {
+            tokio::time::advance(CREDENTIAL_RELOAD_INTERVAL).await;
+        }
+        // Commit to the timer or signal before the monitor can see the reply.
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert_eq!(rtc.trust_epoch_for_test(), epoch);
+        let reply = match read {
+            PendingRead::Changed => CredentialLoadReply::Loaded(record(2)),
+            PendingRead::Invalid => {
+                let mut invalid = record(2);
+                invalid.access_token = None;
+                CredentialLoadReply::Loaded(invalid)
+            }
+            PendingRead::Failed => CredentialLoadReply::Failed,
+        };
+        assert!(pending.reply.send(reply).is_ok());
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert_eq!(rtc.trust_epoch_for_test(), epoch + 1);
+        release.send(()).unwrap();
+        match (wait.await.unwrap(), read) {
+            (RetryWake::Credentials(Ok(next)), PendingRead::Changed) => {
+                assert_eq!(next.generation, 2)
+            }
+            (RetryWake::Credentials(Err(_)), PendingRead::Invalid | PendingRead::Failed) => {}
+            _ => panic!("unexpected credential result"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_credentials_invalidate_trust_before_retry_write() {
+        check_trust_before_retry_write(PendingRead::Changed, false).await;
+        check_trust_before_retry_write(PendingRead::Changed, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_credentials_invalidate_trust_before_retry_write() {
+        check_trust_before_retry_write(PendingRead::Invalid, false).await;
+        check_trust_before_retry_write(PendingRead::Invalid, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_credential_read_invalidates_trust_before_retry_write() {
+        check_trust_before_retry_write(PendingRead::Failed, false).await;
+        check_trust_before_retry_write(PendingRead::Failed, true).await;
+    }
+
+    async fn check_close_with_changed_credentials(code: u16) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::handshake::server::{Callback, Request};
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = Arc::new(crate::state::StateStore::at_path(path.clone(), "", None));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let origin =
+            url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let ws_url = config::ws_url(&origin).unwrap();
+        let host = Uuid::new_v4();
+        let record = credential_record(1, 1, "first", host, origin.as_str(), 1, &[]);
+        let next = credential_record(2, 2, "second", host, origin.as_str(), 1, &[]);
+        let active = LiveCredentialSnapshot::initial(record.clone(), &origin).unwrap();
+        let registered = Arc::new(AtomicBool::new(false));
+        let monitor_registered = Arc::clone(&registered);
+        let (pending, read_started) = oneshot::channel();
+        let mut pending = Some(pending);
+        let (release, closed) = std_mpsc::channel();
+        let loader = CredentialLoader::start(HANDSHAKE_LIVENESS, move || {
+            if !monitor_registered.load(Ordering::Acquire) {
+                return Ok(record.clone());
+            }
+            if let Some(pending) = pending.take() {
+                pending.send(()).unwrap();
+                closed.recv()?;
+            }
+            Ok(next.clone())
+        })
+        .unwrap();
+        let rtc = RtcSessions::new();
+        let epoch = rtc.trust_epoch_for_test();
+        let registry = SessionRegistry::new();
+        assert!(registry.claim_discovery());
+        const BLOCKED: &str = "test_no_installation";
+        let supervisor = Box::pin(crate::update::FIXED_CAPABILITY.scope(
+            || crate::update::Capability {
+                self_update: false,
+                blocked: Some(BLOCKED),
+            },
+            supervise_connections(
+                origin,
+                ws_url,
+                active,
+                loader,
+                registry,
+                rtc.clone(),
+                store,
+                None,
+            ),
+        ));
+        let (retried, retry_seen) = oneshot::channel();
+        let peer = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(tcp, SelectDaemonSubprotocol)
+                .await
+                .unwrap();
+            let frame = socket.next().await.unwrap().unwrap();
+            let register: serde_json::Value =
+                serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(register["type"], "register");
+            assert_eq!(register["self_update"], false);
+            assert_eq!(register["self_update_blocked"], BLOCKED);
+            registered.store(true, Ordering::Release);
+            read_started.await.unwrap();
+            socket
+                .close(Some(CloseFrame {
+                    code: code.into(),
+                    reason: "".into(),
+                }))
+                .await
+                .unwrap();
+            // The read stays pending until socket teardown, so the close wins
+            // even if both sides run on a single executor thread.
+            let _ = socket.get_mut().read_to_end(&mut Vec::new()).await;
+            release.send(()).unwrap();
+            if code != 4002 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                #[allow(clippy::result_large_err)]
+                let check_token = |request: &Request, response| {
+                    assert_eq!(request.headers()["Authorization"], "Bearer second");
+                    SelectDaemonSubprotocol.on_request(request, response)
+                };
+                let socket = tokio_tungstenite::accept_hdr_async(tcp, check_token)
+                    .await
+                    .unwrap();
+                assert!(retried.send(socket).is_ok());
+            }
+        };
+        let check = async {
+            if code == 4002 {
+                assert_eq!(
+                    supervisor.await.unwrap_err().to_string(),
+                    "server rejected this daemon as a client bug (close 4002)"
+                );
+            } else {
+                tokio::select! {
+                    result = supervisor => panic!("ordinary close ended the supervisor: {result:?}"),
+                    retry = retry_seen => drop(retry.unwrap()),
+                }
+            }
+        };
+        tokio::time::timeout(HANDSHAKE_LIVENESS, async { tokio::join!(peer, check) })
+            .await
+            .unwrap();
+        let mut files = std::fs::read_dir(dir.path()).unwrap();
+        assert_eq!(files.next().unwrap().unwrap().path(), path);
+        assert!(files.next().is_none());
+        let state = crate::state::read_path(&path).unwrap().unwrap();
+        assert!(!state.connected);
+        let error = state.last_error.unwrap();
+        assert_eq!(error.kind, "http");
+        assert_eq!(error.detail, "websocket_handshake");
+        assert!(error.next_attempt_at.is_none());
+        assert_eq!(rtc.trust_epoch_for_test(), epoch + u64::from(code != 4002));
+    }
+
+    #[tokio::test]
+    async fn close_4002_records_disconnect_and_exits_with_a_changed_read_pending() {
+        check_close_with_changed_credentials(4002).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_close_records_disconnect_and_reconnects_with_a_changed_read_pending() {
+        check_close_with_changed_credentials(1000).await;
+    }
+
+    /// A program that hangs past a capture's timeout is stopped with
+    /// everything it started: its process group goes whole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_capture_that_times_out_takes_what_it_started_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let program = dir.path().join("hangs");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nPATH=/bin:/usr/bin\nsleep 30 &\necho $! > '{}'\nwait\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Generous, for a loaded runner: the grandchild's id is read as soon
+        // as it is written, while the capture waits out its timeout.
+        let timeout = Duration::from_secs(2);
+        let written = async {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                {
+                    return Some(pid);
+                }
+                if std::time::Instant::now() > deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (capture, grandchild) = tokio::join!(
+            run_program_capture_in(
+                program.to_str().unwrap(),
+                &[],
+                timeout,
+                4096,
+                None,
+                Some(dir.path()),
+            ),
+            written,
+        );
+        assert!(!capture.exited);
+        let grandchild = grandchild.expect("the program never started its grandchild");
+        // Gone, or a zombie its new parent has yet to reap.
+        let running = |pid: i32| {
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+                && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .map_or(true, |stat| !stat.contains(") Z "))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while running(grandchild) {
+            if std::time::Instant::now() > deadline {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(grandchild),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+                panic!("the capture's grandchild {grandchild} outlived its timeout");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A program that says something and exits, on every platform: the
+    /// capture's ordinary path, run where `run_until_exit` has no process
+    /// groups too.
+    #[tokio::test]
+    async fn a_capture_returns_what_an_exited_program_said() {
+        #[cfg(unix)]
+        let (program, args) = ("/bin/sh", &["-c", "echo fixture-ok"][..]);
+        #[cfg(windows)]
+        let (program, args) = ("cmd", &["/d", "/c", "echo fixture-ok"][..]);
+        let capture = run_program_capture(program, args, Duration::from_secs(20), 4096, None).await;
+        assert!(
+            capture.exited && capture.success && !capture.timed_out,
+            "{capture:?}"
+        );
+        assert_eq!(capture.output, "fixture-ok");
+    }
+
+    /// A process id, read from a file the fixture wrote it to.
+    #[cfg(unix)]
+    fn written_pid(path: &Path) -> i32 {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap()
+    }
+
+    /// Whether `pid` is a process that has not ended: alive, or (on Linux,
+    /// where it can be told) not yet a zombie.
+    #[cfg(unix)]
+    fn still_running(pid: i32) -> bool {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+            && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map_or(true, |stat| !stat.contains(") Z "))
+    }
+
+    /// Whether `pid` exists at all, a zombie included.
+    #[cfg(unix)]
+    fn exists(pid: i32) -> bool {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    }
+
+    #[cfg(unix)]
+    async fn until_gone(pid: i32, what: &str, within: Duration) {
+        let deadline = std::time::Instant::now() + within;
+        while still_running(pid) {
+            if std::time::Instant::now() > deadline {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+                panic!("{what} ({pid}) was never stopped");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join(name);
+        std::fs::write(&program, format!("#!/bin/sh\nPATH=/bin:/usr/bin\n{body}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// A program that prints and exits, leaving something it started
+    /// holding its output — a background server a CLI starts with the
+    /// stdout it inherited — is a program that answered: the capture
+    /// returns when it exits, with what it said. What it left is not
+    /// touched before the program's own timeout, and the program stays
+    /// unreaped until then, its id still its group's; at the timeout what
+    /// still holds the output goes with the group and the program is
+    /// reaped. Nothing outside the group is touched: not a process with a
+    /// group of its own, and not one in this test's (spawnd's) group.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leftover_is_stopped_at_the_programs_timeout_and_only_its_group() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let leader_file = dir.path().join("leader.pid");
+        let leftover_file = dir.path().join("leftover.pid");
+        let program = script(
+            dir.path(),
+            "cli",
+            &format!(
+                "echo $$ > '{}'\necho 'fixture-cli 2.0.0'\nsleep 30 &\necho $! > '{}'\nexit 0",
+                leader_file.display(),
+                leftover_file.display()
+            ),
+        );
+        let mut own_group = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut our_group = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+
+        let timeout = Duration::from_secs(6);
+        let started = std::time::Instant::now();
+        let capture = run_program_capture(
+            program.to_str().unwrap(),
+            &["--version"],
+            timeout,
+            4096,
+            None,
+        )
+        .await;
+        assert!(
+            capture.exited && capture.success && !capture.timed_out,
+            "a program that exited 0 was not taken at its word: {capture:?}"
+        );
+        assert_eq!(capture.output, "fixture-cli 2.0.0");
+        let leader = written_pid(&leader_file);
+        let leftover = written_pid(&leftover_file);
+        assert!(
+            started.elapsed() < timeout,
+            "the capture waited for what the program left behind"
+        );
+        // Time enough for any cleanup that would act early to have acted,
+        // well inside the program's timeout.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            still_running(leftover),
+            "what the program left was stopped before the program's timeout"
+        );
+        assert!(
+            exists(leader),
+            "the program was reaped before its group was dealt with"
+        );
+
+        until_gone(
+            leftover,
+            "what held the program's output",
+            timeout + Duration::from_secs(10),
+        )
+        .await;
+        let reaped_by = std::time::Instant::now() + Duration::from_secs(10);
+        while exists(leader) {
+            assert!(
+                std::time::Instant::now() < reaped_by,
+                "the program was never reaped"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for bystander in [&mut own_group, &mut our_group] {
+            assert!(
+                bystander.try_wait().unwrap().is_none(),
+                "a process outside the program's group was stopped"
+            );
+            let _ = bystander.kill();
+            let _ = bystander.wait();
+        }
+    }
+
+    /// Something a program starts that finishes by itself within the
+    /// program's timeout — a cache or telemetry writer holding the output it
+    /// inherited — finishes: nothing stops it early.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_that_finishes_within_the_timeout_is_left_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("go");
+        let marker = dir.path().join("finished");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let program = script(
+            dir.path(),
+            "cli",
+            &format!(
+                "echo 'fixture-cli 1.0'\n(read line < '{}'; echo done > '{}') &\nexit 0",
+                fifo.display(),
+                marker.display()
+            ),
+        );
+        let capture = run_program_capture(
+            program.to_str().unwrap(),
+            &["--version"],
+            Duration::from_secs(30),
+            4096,
+            None,
+        )
+        .await;
+        assert!(capture.exited && capture.success, "{capture:?}");
+        // Time enough for any cleanup that would act early to have acted,
+        // well inside the program's timeout; only then may the helper finish.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            // Without waiting: with the helper gone there is no reader, and
+            // this fails at once instead of waiting for one for ever.
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&fifo)
+                .expect("the helper was stopped before it could finish");
+            writer.write_all(b"go\n").unwrap();
+        }
+        let finished_by = std::time::Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            assert!(
+                std::time::Instant::now() < finished_by,
+                "the helper was stopped before it could finish"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The program exited and its timeout came while its output was still
+    /// being read: it still exited, and the run says so with what it said.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_during_the_drain_still_reports_the_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let leftover_file = dir.path().join("leftover.pid");
+        let program = script(
+            dir.path(),
+            "cli",
+            &format!(
+                "echo 'fixture-cli 3.0'\nsleep 30 &\necho $! > '{}'\nexit 0",
+                leftover_file.display()
+            ),
+        );
+        let mut command = tokio::process::Command::new(&program);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        let child = command.spawn().unwrap();
+        // A drain far longer than the timeout: the timeout ends it.
+        let run = run_until_exit_draining(
+            child,
+            Duration::from_secs(3),
+            ProgramGroup::Own,
+            Duration::from_secs(60),
+        )
+        .await;
+        let status = run
+            .status
+            .expect("an exited program was reported still running")
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "fixture-cli 3.0\n");
+        until_gone(
+            written_pid(&leftover_file),
+            "what held the program's output",
+            Duration::from_secs(10),
+        )
+        .await;
+    }
+
+    /// The shell asked for its PATH (by every session launch, and by the
+    /// agents check) answers when it exits, though a job its rc file started
+    /// in the background holds its output — which the probe, in spawnd's
+    /// own process group, never signals.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_shell_path_probe_answers_though_a_background_job_holds_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let job_file = dir.path().join("job.pid");
+        let shell = script(
+            dir.path(),
+            "shell",
+            &format!(
+                "sleep 30 &\necho $! > '{}'\nprintf '%s\\n' /fixture/bin",
+                job_file.display()
+            ),
+        );
+        let env = BTreeMap::from([("PATH".to_string(), "/bin:/usr/bin".to_string())]);
+        let path = probe_shell_path(
+            &shell,
+            "-ic",
+            &env,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        let job = written_pid(&job_file);
+        let job_alive = still_running(job);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(job),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        assert_eq!(path.as_deref(), Some("/fixture/bin"));
+        assert!(job_alive, "the shell's background job was signalled");
+    }
+
+    #[cfg(unix)]
+    fn agent_fixture(dir: &Path, name: &str, script: &str) -> HostAgentTarget {
+        use std::os::unix::fs::PermissionsExt;
+
+        let program = dir.join(name);
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\nPATH=/bin:/usr/bin\n{script}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        HostAgentTarget {
+            agent_id: format!("{name}-{}", Uuid::new_v4()),
+            agent_name: name.to_string(),
+            agent_kind: "cli".to_string(),
+            command: program.to_string_lossy().into_owned(),
+            install: None,
+        }
+    }
+
+    fn check_result(frame: WsOutbound) -> serde_json::Value {
+        let value: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+        assert_eq!(value["type"], "host.agents.check_result");
+        value
+    }
+
+    /// A check whose agent never answers still answers its request, by the
+    /// check's deadline: the probe is stopped there and the agent is
+    /// reported installed with its version unknown — never missing — so
+    /// the server has a reply to give instead of a 504.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_whose_agent_never_answers_replies_by_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = agent_fixture(dir.path(), "silent-agent", "exec sleep 60");
+        let env = BTreeMap::from([("PATH".to_string(), "/bin:/usr/bin".to_string())]);
+        let flights = AgentCheckFlights::new(MAX_CONCURRENT_AGENT_CHECKS);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        flights
+            .request(
+                "silent".into(),
+                vec![target],
+                out_tx,
+                tokio::time::Instant::now() + Duration::from_millis(500),
+                move |targets, deadline| async move {
+                    check_host_agents_in(targets, &env, deadline).await
+                },
+            )
+            .expect("the first request starts the check");
+
+        let reply = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .expect("a check whose agent never answers replied by its deadline")
+            .unwrap();
+        let reply = check_result(reply);
+        assert_eq!(reply["request_id"], "silent");
+        let agent = &reply["agents"][0];
+        assert_eq!(agent["installed"], true);
+        assert!(agent["version"].is_null(), "{agent}");
+        assert!(agent["error"].is_null(), "{agent}");
+    }
+
+    fn test_agent(id: &str) -> HostAgentTarget {
+        HostAgentTarget {
+            agent_id: id.into(),
+            agent_name: id.into(),
+            agent_kind: "cli".into(),
+            command: format!("{id}-agent"),
+            install: None,
+        }
+    }
+
+    /// A check that says it started on `started` and finishes when
+    /// `release` is sent, finding each agent at "1.0".
+    fn gated_check(
+        started: mpsc::UnboundedSender<String>,
+        release: oneshot::Receiver<()>,
+    ) -> impl FnOnce(
+        Vec<HostAgentTarget>,
+        tokio::time::Instant,
+    ) -> Pin<Box<dyn Future<Output = Vec<HostAgentStatus>> + Send>>
+           + Send
+           + 'static {
+        move |targets, _deadline| {
+            Box::pin(async move {
+                let _ = started.send(targets[0].agent_id.clone());
+                let _ = release.await;
+                targets
+                    .into_iter()
+                    .map(|target| HostAgentStatus {
+                        agent_id: target.agent_id,
+                        agent_name: target.agent_name,
+                        agent_kind: target.agent_kind,
+                        command: target.command,
+                        install: target.install,
+                        installed: true,
+                        path: None,
+                        version: Some("1.0".into()),
+                        latest_version: None,
+                        update_available: None,
+                        error: None,
+                    })
+                    .collect()
+            })
+        }
+    }
+
+    /// Requests for targets already being checked join that check, whatever
+    /// order they name them in: one set of probes, every request answered by
+    /// its own id on its own connection, in the order it asked. A check that
+    /// never lands frees its targets.
+    #[tokio::test]
+    async fn overlapping_requests_for_the_same_agents_share_one_check() {
+        let flights = AgentCheckFlights::new(MAX_CONCURRENT_AGENT_CHECKS);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let (one, two) = (test_agent("one"), test_agent("two"));
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let (release, released) = oneshot::channel::<()>();
+        let (first_tx, mut first_rx) = mpsc::channel(4);
+        let (second_tx, mut second_rx) = mpsc::channel(4);
+        let flight = flights
+            .request(
+                "first".into(),
+                vec![one.clone(), two.clone()],
+                first_tx,
+                deadline,
+                gated_check(started_tx.clone(), released),
+            )
+            .expect("the first request starts the check");
+        let (_unused_release, unused) = oneshot::channel::<()>();
+        assert!(
+            flights
+                .request(
+                    "second".into(),
+                    vec![two.clone(), one.clone()],
+                    second_tx,
+                    deadline,
+                    gated_check(started_tx.clone(), unused),
+                )
+                .is_none(),
+            "a request for agents being checked, named in another order, started a check of its own"
+        );
+        release.send(()).unwrap();
+        flight.await.unwrap();
+        for (rx, id, order) in [
+            (&mut first_rx, "first", ["one", "two"]),
+            (&mut second_rx, "second", ["two", "one"]),
+        ] {
+            let reply = check_result(rx.try_recv().expect("every waiting request is answered"));
+            assert_eq!(reply["request_id"], id);
+            let answered = reply["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|agent| agent["agent_id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                answered, order,
+                "a reply out of the order its request asked"
+            );
+            assert_eq!(reply["agents"][0]["version"], "1.0");
+        }
+        assert_eq!(started.try_recv().unwrap(), "one");
+        assert!(started.try_recv().is_err(), "one set of probes, not two");
+
+        // Landed: the next request is a check of its own. One that never
+        // lands (aborted here) frees its targets all the same.
+        let (third_tx, _third_rx) = mpsc::channel(4);
+        let (_hold, held) = oneshot::channel::<()>();
+        let aborted = flights
+            .request(
+                "third".into(),
+                vec![one.clone(), two.clone()],
+                third_tx,
+                deadline,
+                gated_check(started_tx.clone(), held),
+            )
+            .expect("a check that landed is not joined");
+        aborted.abort();
+        let _ = aborted.await;
+        let (fourth_tx, _fourth_rx) = mpsc::channel(4);
+        let (_hold, held) = oneshot::channel::<()>();
+        let fourth = flights
+            .request(
+                "fourth".into(),
+                vec![one, two],
+                fourth_tx,
+                deadline,
+                gated_check(started_tx, held),
+            )
+            .expect("a check that never landed freed its targets");
+        fourth.abort();
+    }
+
+    /// A finished check gives its place to the next at once, not after its
+    /// replies: one waiting for room on a connection that is not reading
+    /// can take `AGENT_CHECK_REPLY_SEND_TIMEOUT`.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_check_frees_its_place_before_it_replies() {
+        let flights = AgentCheckFlights::new(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        // A connection with no room: the first check's reply waits on it.
+        let (stuck_tx, _stuck_rx) = mpsc::channel(1);
+        stuck_tx.try_send(WsOutbound::json("{}".into())).unwrap();
+        let (release, released) = oneshot::channel::<()>();
+        release.send(()).unwrap();
+        let first = flights
+            .request(
+                "stuck".into(),
+                vec![test_agent("first")],
+                stuck_tx,
+                deadline,
+                gated_check(started_tx.clone(), released),
+            )
+            .unwrap();
+        assert_eq!(started.recv().await.unwrap(), "first");
+        let began = tokio::time::Instant::now();
+        let (next_tx, _next_rx) = mpsc::channel(4);
+        let (_hold, held) = oneshot::channel::<()>();
+        let next = flights
+            .request(
+                "next".into(),
+                vec![test_agent("second")],
+                next_tx,
+                deadline,
+                gated_check(started_tx, held),
+            )
+            .unwrap();
+        assert_eq!(started.recv().await.unwrap(), "second");
+        assert!(
+            began.elapsed() < AGENT_CHECK_REPLY_SEND_TIMEOUT,
+            "the next check waited for the first one's reply"
+        );
+        first.await.unwrap();
+        next.abort();
+    }
+
+    /// Checks of different agents run at most `running_at_once` at a time;
+    /// one more waits for a place, and starts when one frees within its
+    /// deadline. One that gets no place by its deadline answers nothing —
+    /// the server reports the timeout — and frees its targets.
+    #[tokio::test(start_paused = true)]
+    async fn checks_beyond_the_cap_wait_for_a_place_within_their_deadline() {
+        let flights = AgentCheckFlights::new(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let mut releases = HashMap::new();
+        let mut replies = HashMap::new();
+        for id in ["a", "b", "c"] {
+            let (release, released) = oneshot::channel::<()>();
+            let (out_tx, out_rx) = mpsc::channel(4);
+            flights
+                .request(
+                    id.into(),
+                    vec![test_agent(id)],
+                    out_tx,
+                    deadline,
+                    gated_check(started_tx.clone(), released),
+                )
+                .expect("different agents are different checks");
+            releases.insert(id, release);
+            replies.insert(id, out_rx);
+        }
+        // Everything runnable has run: two checks hold the places.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut running = vec![started.try_recv().unwrap(), started.try_recv().unwrap()];
+        running.sort();
+        assert_eq!(running, ["a", "b"]);
+        assert!(
+            started.try_recv().is_err(),
+            "a third check ran past the cap"
+        );
+
+        releases.remove("a").unwrap().send(()).unwrap();
+        let reply = check_result(replies.get_mut("a").unwrap().recv().await.unwrap());
+        assert_eq!(reply["request_id"], "a");
+        assert_eq!(
+            started.recv().await.unwrap(),
+            "c",
+            "the waiting check took the freed place"
+        );
+        for id in ["b", "c"] {
+            releases.remove(id).unwrap().send(()).unwrap();
+            let reply = check_result(replies.get_mut(id).unwrap().recv().await.unwrap());
+            assert_eq!(reply["request_id"], id);
+        }
+
+        // One place, held past the deadline of a check waiting for it.
+        let flights = AgentCheckFlights::new(1);
+        let (_hold, held) = oneshot::channel::<()>();
+        let (holder_tx, _holder_rx) = mpsc::channel(4);
+        let holder = flights
+            .request(
+                "holder".into(),
+                vec![test_agent("holder")],
+                holder_tx,
+                tokio::time::Instant::now() + Duration::from_secs(60),
+                gated_check(started_tx.clone(), held),
+            )
+            .unwrap();
+        let (late_tx, mut late_rx) = mpsc::channel(4);
+        let late = flights
+            .request(
+                "late".into(),
+                vec![test_agent("late")],
+                late_tx,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                gated_check(started_tx.clone(), oneshot::channel().1),
+            )
+            .unwrap();
+        late.await.unwrap();
+        assert!(
+            late_rx.recv().await.is_none(),
+            "a check that never got a place answered anyway"
+        );
+        let (again_tx, _again_rx) = mpsc::channel(4);
+        assert!(
+            flights
+                .request(
+                    "again".into(),
+                    vec![test_agent("late")],
+                    again_tx,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    gated_check(started_tx, oneshot::channel().1),
+                )
+                .is_some(),
+            "a check that never started freed its targets"
+        );
+        holder.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_runs_out_of_time_is_logged_once_per_interval() {
+        let key = format!("rate-limit-{}", Uuid::new_v4());
+        assert!(probe_deadline_warning_due(key.clone()));
+        assert!(!probe_deadline_warning_due(key.clone()));
+        tokio::time::advance(PROBE_DEADLINE_WARN_EVERY - Duration::from_millis(1)).await;
+        assert!(!probe_deadline_warning_due(key.clone()));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(probe_deadline_warning_due(key));
+    }
+
+    /// The agents check that made a host answer offers half a minute late:
+    /// run on the dispatch loop, it held every frame on the socket for as
+    /// long as its programs took. An agent here waits on a FIFO the test
+    /// opens only at the end, so the check is in progress for the whole
+    /// exchange; an offer and a ping sent meanwhile must be answered.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_agents_check_does_not_hold_up_offers_or_pings() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("release");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let target = agent_fixture(
+            dir.path(),
+            "waiting-agent",
+            &format!(
+                "read line < '{}'\necho 'waiting-agent 3.1.4'",
+                fifo.display()
+            ),
+        );
+        let host_id = Uuid::from_u128(43);
+        let record = credential_record(
+            1,
+            1,
+            "test-token",
+            host_id,
+            "https://spawn.example/control",
+            7,
+            &[],
+        );
+        let live = live_snapshot(record);
+        let registry = SessionRegistry::new();
+        let rtc_sessions = RtcSessions::new();
+        let mut revoked = RevocationSet::new();
+        let (in_tx, mut in_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+
+        let dispatch = dispatch_loop(
+            &mut in_rx,
+            &registry,
+            &rtc_sessions,
+            &out_tx,
+            &live,
+            &mut revoked,
+            Arc::new(StdMutex::new(None)),
+            std::collections::HashSet::new(),
+            None,
+        );
+        let exercise = async move {
+            in_tx
+                .send(WsInbound::Json(Box::new(Inbound::HostAgentsCheck {
+                    request_id: "slow-check".into(),
+                    targets: vec![target],
+                })))
+                .await
+                .unwrap();
+            in_tx
+                .send(WsInbound::Json(Box::new(Inbound::RtcOffer {
+                    session_id: "offer-during-check".into(),
+                    binding_nonce: Some("n".repeat(32)),
+                    binding_generation: Some(1),
+                    scope_type: Some("host".into()),
+                    scope_id: Some(host_id),
+                    protocol: Some("spawn.host.ctl".into()),
+                    protocol_version: Some(2),
+                    sdp: None,
+                    signed_envelope: Some("{}".into()),
+                    carried_endorsements: Vec::new(),
+                    ice_servers: Vec::new(),
+                    ice_transport_policy: None,
+                    ice_restart: false,
+                })))
+                .await
+                .unwrap();
+            in_tx
+                .send(WsInbound::Json(Box::new(Inbound::HostPing {
+                    request_id: "ping-during-check".into(),
+                })))
+                .await
+                .unwrap();
+            for expected in ["rtc.status", "host.pong"] {
+                let frame = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("{expected} waited on a host agents check still in progress")
+                    })
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+                assert_eq!(value["type"], expected, "{value}");
+            }
+
+            // Now let the agent answer: the check finishes and replies.
+            let release = fifo.clone();
+            tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                let mut writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(release)
+                    .unwrap();
+                writer.write_all(b"go\n").unwrap();
+            });
+            let reply = tokio::time::timeout(Duration::from_secs(20), out_rx.recv())
+                .await
+                .expect("the check replied once its agent answered")
+                .unwrap();
+            let reply = check_result(reply);
+            assert_eq!(reply["request_id"], "slow-check");
+            assert_eq!(reply["agents"][0]["version"], "waiting-agent 3.1.4");
+            drop(in_tx);
+        };
+
+        let (_, dispatch_result) = tokio::time::timeout(Duration::from_secs(40), async {
+            tokio::join!(exercise, dispatch)
+        })
+        .await
+        .expect("dispatch agents check test timeout");
+        dispatch_result.unwrap();
+    }
+
+    /// A deleted, archived or moved window leaves no note of its Codex
+    /// thread on this host: not the one it had, and not one a last look
+    /// wrote while its worker was stopping.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_window_leaves_no_codex_note_behind() {
+        use crate::host_conv::{ConversationMemory, ConversationState, Inspection, Source};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let notes = tempfile::tempdir().unwrap();
+        let memory = ConversationMemory::new(notes.path().join("conversations"));
+        let window = Uuid::new_v4();
+        let codex = Inspection {
+            agent: Some("codex"),
+            conversation_id: Some("01a1851d-2f36-76d1-98ee-b27aeae4a30d".into()),
+            state: ConversationState::Unknown,
+            cli_version: None,
+            live_elsewhere: false,
+            fresh: false,
+            source: Source::OpenFile,
+            fresh_thread: None,
+            shared_server: false,
+        };
+        memory.note(window, &codex);
+        assert!(memory.recall(window).is_some());
+
+        let running = Arc::new(AtomicBool::new(true));
+        let stopping = tokio::spawn(forget_stopped_window(memory.clone(), window, {
+            let running = Arc::clone(&running);
+            move || running.load(Ordering::SeqCst)
+        }));
+        // Forgotten at once, while its worker is still stopping.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while memory.recall(window).is_some() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(memory.recall(window), None);
+        // A look that read the window's Codex before it stopped writes late.
+        memory.note(window, &codex);
+        running.store(false, Ordering::SeqCst);
+        stopping.await.unwrap();
+        assert_eq!(memory.recall(window), None);
+
+        // A window that does not run here is forgotten all the same.
+        memory.note(window, &codex);
+        forget_stopped_window(memory.clone(), window, || false).await;
+        assert_eq!(memory.recall(window), None);
+    }
+
     #[derive(Clone, Copy)]
     struct SelectDaemonSubprotocol;
 
@@ -3977,6 +6287,7 @@ mod tests {
             &mut revoked,
             Arc::new(StdMutex::new(None)),
             std::collections::HashSet::new(),
+            None,
         );
         let exercise = async move {
             in_tx
@@ -4077,6 +6388,24 @@ mod tests {
         let offer_wire = sign_rtc_signal_wire(&browser_key, RtcProtocol::Session, &offer).unwrap();
 
         // The daemon verifies the offer against its host identity + pins.
+        let carried = vec![
+            CarriedEndorsement {
+                account_id: Uuid::nil().to_string(),
+                endorser_public_key: String::new(),
+                endorsed_public_key: String::new(),
+                endorsed_device_id: Uuid::nil().to_string(),
+                signature: String::new(),
+            };
+            MAX_CARRIED_ENDORSEMENTS + 1
+        ];
+        assert!(verify_signed_rtc_offer_admitted(
+            &offer_wire,
+            &record,
+            None,
+            &RevocationSet::new(),
+            &carried
+        )
+        .is_some());
         let verified = verify_signed_rtc_offer(&offer_wire, &record).expect("offer verifies");
         assert_eq!(verified.transcript().session_id(), session_id);
         assert_eq!(verified.transcript().sdp(), "v=0\r\no=browser\r\n");
@@ -4110,6 +6439,289 @@ mod tests {
         let stranger_wire =
             sign_rtc_signal_wire(&stranger, RtcProtocol::Session, &stranger_offer).unwrap();
         assert!(verify_signed_rtc_offer(&stranger_wire, &record).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hanging_support_upload_does_not_hold_up_dispatch_pings() {
+        crate::support::tests::bounded(async {
+            let _clock = crate::support::tests::freeze_time();
+            let tmp = crate::support_log::capture::private_tempdir();
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (trust, consent) = crate::support::tests::fixture();
+            let record = credential_record(
+                1,
+                4,
+                "test-token",
+                Uuid::from_bytes([3; 16]),
+                &origin,
+                5,
+                &[],
+            );
+            crate::support_store::apply(tmp.path(), Some(consent), &trust, 1000).unwrap();
+            let live = LiveCredentialSnapshot::initial(record, &url::Url::parse(&origin).unwrap())
+                .unwrap();
+            let support =
+                crate::support::tests::test_collector(tmp.path().to_owned(), trust, origin).await;
+            crate::support::tests::settled(&support).await;
+            let registry = SessionRegistry::new();
+            let rtc = RtcSessions::new();
+            let mut revoked = RevocationSet::new();
+            let (in_tx, mut in_rx) = mpsc::channel(4);
+            let (out_tx, mut out_rx) = mpsc::channel(4);
+            let dispatch = dispatch_loop(
+                &mut in_rx,
+                &registry,
+                &rtc,
+                &out_tx,
+                &live,
+                &mut revoked,
+                Arc::new(StdMutex::new(None)),
+                HashSet::new(),
+                Some(&support),
+            );
+            let exercise = async {
+                in_tx
+                    .send(WsInbound::Json(Box::new(Inbound::SupportLogCollect {
+                        request_id: Uuid::new_v4(),
+                        since_seconds: 60,
+                    })))
+                    .await
+                    .unwrap();
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let (headers, _) = crate::support::tests::receive_request(&mut connection).await;
+                assert!(headers
+                    .to_lowercase()
+                    .contains("content-type: application/x-ndjson"));
+                // The listener deliberately never sends an HTTP response.
+                in_tx
+                    .send(WsInbound::Json(Box::new(Inbound::HostPing {
+                        request_id: "during-upload".into(),
+                    })))
+                    .await
+                    .unwrap();
+                let pong = crate::support::tests::bounded(out_rx.recv()).await.unwrap();
+                let value: serde_json::Value = serde_json::from_str(pong.as_str()).unwrap();
+                assert_eq!(value["type"], "host.pong");
+                assert_eq!(value["request_id"], "during-upload");
+                drop(in_tx);
+                drop(connection);
+            };
+            let (result, ()) = tokio::join!(dispatch, exercise);
+            result.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn support_collection_completes_across_unchanged_credential_monitor_ticks() {
+        crate::support::tests::bounded(async {
+            use tokio::io::AsyncWriteExt;
+            let tmp = crate::support_log::capture::private_tempdir();
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (trust, consent) = crate::support::tests::fixture();
+            crate::support_store::apply(tmp.path(), Some(consent), &trust, 1000).unwrap();
+            let record = credential_record(1, 4, "test-token", Uuid::from_bytes([3; 16]), &origin, 5, &[]);
+            let live = LiveCredentialSnapshot::initial(record.clone(), &url::Url::parse(&origin).unwrap()).unwrap();
+            let support = crate::support::tests::test_collector(tmp.path().to_owned(), trust, origin).await;
+            crate::support::tests::settled(&support).await;
+            let ticks = Arc::new(tokio::sync::Notify::new());
+            let observed = Arc::clone(&ticks);
+            let mut polls = 0;
+            let mut loader = CredentialLoader::start(CREDENTIAL_LOAD_DEADLINE, move || {
+                polls += 1;
+                if polls == 3 { observed.notify_one(); }
+                Ok(record.clone())
+            }).unwrap();
+            let monitor = wait_for_credential_change_with(&live, CREDENTIAL_RELOAD_INTERVAL, &mut loader, Some(&support));
+            let exercise = async {
+                let done = crate::support::tests::collection(&support, 60);
+                let (mut socket, _) = listener.accept().await.unwrap();
+                crate::support::tests::receive_request(&mut socket).await;
+                ticks.notified().await;
+                socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+                done.await.unwrap();
+                let receipts = crate::support_store::recent(&tmp.path().join("support")).unwrap();
+                assert_eq!(receipts.last().unwrap().outcome, crate::support_store::Outcome::Sent);
+                assert_eq!(receipts.iter().filter(|r| r.outcome == crate::support_store::Outcome::Started).count(), 1);
+            };
+            tokio::select! { result = monitor => panic!("unchanged monitor returned: {}", result.is_ok()), _ = exercise => {} }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn support_stuck_io_does_not_block_dispatch() {
+        crate::support::tests::bounded(async {
+            let tmp = crate::support_log::capture::private_tempdir();
+            let (trust, _) = crate::support::tests::fixture();
+            let support =
+                crate::support::tests::test_collector(tmp.path().to_owned(), trust, String::new())
+                    .await;
+            crate::support::tests::settled(&support).await;
+            let release = crate::support::tests::stall_io(&support).await;
+            let record = credential_record(
+                1,
+                1,
+                "test-token",
+                Uuid::from_u128(1),
+                "https://example.invalid",
+                5,
+                &[],
+            );
+            let live = LiveCredentialSnapshot::initial(
+                record,
+                &url::Url::parse("https://example.invalid").unwrap(),
+            )
+            .unwrap();
+            let (input, mut rx) = mpsc::channel(4);
+            let (output, mut responses) = mpsc::channel(4);
+            let registry = SessionRegistry::new();
+            let rtc = RtcSessions::new();
+            let mut revoked = RevocationSet::new();
+            let dispatch = dispatch_loop(
+                &mut rx,
+                &registry,
+                &rtc,
+                &output,
+                &live,
+                &mut revoked,
+                Arc::new(StdMutex::new(None)),
+                HashSet::new(),
+                Some(&support),
+            );
+            let exercise = async {
+                input
+                    .send(WsInbound::Json(Box::new(Inbound::HostPing {
+                        request_id: "test".into(),
+                    })))
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_str(
+                    crate::support::tests::bounded(responses.recv())
+                        .await
+                        .unwrap()
+                        .as_str(),
+                )
+                .unwrap();
+                assert_eq!(value["type"], "host.pong");
+                drop(input);
+            };
+            let (result, ()) = tokio::join!(dispatch, exercise);
+            result.unwrap();
+            drop(release);
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn malformed_support_registration_installs_session_sinks_and_keeps_frame_order() {
+        let Some(root) = std::env::var_os("SPAWN_TEST_REGISTRATION_ROOT") else {
+            let tmp = crate::support_log::capture::private_tempdir();
+            let output = crate::support::tests::bounded(
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "run::tests::malformed_support_registration_installs_session_sinks_and_keeps_frame_order", "--nocapture"])
+                    .env("SPAWN_TEST_REGISTRATION_ROOT", tmp.path())
+                    .env("SPAWN_CONFIG_DIR", tmp.path().join("config"))
+                    .env("SPAWN_INSTALL_ROOT", tmp.path().join("install"))
+                    .env("XDG_CONFIG_HOME", tmp.path().join("settings"))
+                    .env("XDG_STATE_HOME", tmp.path().join("state"))
+                    .env("SPAWND_NO_PERMISSION_PRIME", "1")
+                    .kill_on_drop(true).output()
+            ).await.unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let config = crate::config::config_dir().unwrap();
+        for path in [
+            config.clone(),
+            crate::platform::default_config_base().unwrap(),
+            crate::install::layout_for_instance(&config)
+                .unwrap()
+                .root()
+                .to_owned(),
+            crate::service::instance_state_path(&config).unwrap(),
+            crate::support_log::support_dir(&config).unwrap(),
+        ] {
+            assert!(
+                path.starts_with(&root) && path != root,
+                "registration path escapes test root"
+            );
+        }
+        assert_eq!(std::env::var("SPAWND_NO_PERMISSION_PRIME").unwrap(), "1");
+        crate::support::tests::bounded(async {
+            let (_, consent) = crate::support::tests::fixture();
+            let edge = CarriedEndorsement { account_id: consent.account_id.clone(), endorser_public_key: consent.signer_public_key.clone(), endorsed_public_key: consent.signer_public_key.clone(), endorsed_device_id: consent.signer_device_id.clone(), signature: consent.signature.clone() };
+            let mut over = consent.clone();
+            over.carried_endorsements = vec![edge; MAX_CARRIED_ENDORSEMENTS + 1];
+            let mut unknown = serde_json::to_value(&consent).unwrap();
+            unknown["unknown"] = serde_json::json!(true);
+            for extension in [serde_json::json!({}), serde_json::to_value(over).unwrap(), unknown, serde_json::json!(42)] {
+                let tmp = tempfile::tempdir_in(&root).unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+                let (trust, _) = crate::support::tests::fixture();
+                let support = crate::support::tests::test_collector(tmp.path().to_owned(), trust, String::new()).await;
+                crate::support::tests::settled(&support).await;
+                let host = Uuid::from_bytes([3; 16]);
+                let record = credential_record(1, 1, "test-token", host, "https://example.invalid", 5, &[]);
+                let live = LiveCredentialSnapshot::initial(record, &url::Url::parse("https://example.invalid").unwrap()).unwrap();
+                let registry = SessionRegistry::new();
+                let control = pty::ForwarderControl::new();
+                let session = Uuid::from_bytes([4; 16]);
+                let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+                let (outbox_tx, _outbox_rx) = mpsc::channel(1);
+                registry.insert(pty::SessionHandle::new_worker(pty::WorkerHandleParts {
+                    session_id: session, cwd: tmp.path().to_string_lossy().into_owned(), cmd_tx,
+                    lifecycle: pty::SessionLifecycle::new(tmp.path().join("unused"), Uuid::new_v4()),
+                    alive: Arc::new(std::sync::atomic::AtomicBool::new(true)), cols: 80, rows: 24, outbox_tx, control: control.clone(),
+                }));
+                control.note_foreground(session, "test").await;
+                let rtc = RtcSessions::new();
+                let mut revoked = RevocationSet::new();
+                let (input, mut rx) = mpsc::channel(8);
+                let (output, mut responses) = mpsc::channel(8);
+                let registered = Arc::new(StdMutex::new(None));
+                let dispatch = dispatch_loop(&mut rx, &registry, &rtc, &output, &live, &mut revoked, Arc::clone(&registered), HashSet::new(), Some(&support));
+                let exercise = async {
+                    for frame in [
+                        serde_json::json!({"type":"host.ping", "request_id":"before"}),
+                        serde_json::json!({"type":"registered", "host_id":host, "support_log_consent":extension}),
+                        serde_json::json!({"type":"host.support_log_consent", "consent":{}}),
+                        serde_json::json!({"type":"support_log.collect", "request_id":null, "since_seconds":{}}),
+                        serde_json::json!({"type":"host.ping", "request_id":"after"}),
+                    ] {
+                        match crate::proto::parse_inbound(&frame.to_string()) {
+                            Ok(frame) => input.send(WsInbound::Json(Box::new(frame))).await.unwrap(),
+                            Err(_) => assert_eq!(frame["type"], "support_log.collect"),
+                        }
+                    }
+                    let before: serde_json::Value = serde_json::from_str(crate::support::tests::bounded(responses.recv()).await.unwrap().as_str()).unwrap();
+                    assert_eq!(before["request_id"], "before");
+                    let mut saw_foreground = false;
+                    let mut saw_after = false;
+                    for _ in 0..2 {
+                        let response: serde_json::Value = serde_json::from_str(crate::support::tests::bounded(responses.recv()).await.unwrap().as_str()).unwrap();
+                        if response["type"] == "session.foreground" { saw_foreground = true; }
+                        else { assert_eq!(response["request_id"], "after"); saw_after = true; }
+                    }
+                    assert!(saw_foreground && saw_after);
+                    assert!(registered.try_lock().expect("test registration lock busy").is_some());
+                    drop(input);
+                };
+                let (result, ()) = tokio::join!(dispatch, exercise);
+                result.unwrap();
+            }
+        }).await;
     }
 
     #[test]
@@ -4328,7 +6940,7 @@ mod tests {
         })
         .expect("credential loader");
         let changed =
-            wait_for_credential_change_with(&active, Duration::from_millis(10), &mut loader)
+            wait_for_credential_change_with(&active, Duration::from_millis(10), &mut loader, None)
                 .await
                 .expect("bounded reload");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -4341,11 +6953,15 @@ mod tests {
             ))
         })
         .expect("failed credential loader");
-        let error =
-            wait_for_credential_change_with(&active, Duration::from_millis(10), &mut failed_loader)
-                .await
-                .err()
-                .expect("backend failure must fail closed");
+        let error = wait_for_credential_change_with(
+            &active,
+            Duration::from_millis(10),
+            &mut failed_loader,
+            None,
+        )
+        .await
+        .err()
+        .expect("backend failure must fail closed");
         let message = format!("{error:#}");
         assert!(message.contains("credential loader failed"));
         assert!(!message.contains("never-log-this-token"));
@@ -4786,6 +7402,7 @@ mod tests {
                 Duration::from_millis(5),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(connection);
             tokio::time::timeout(Duration::from_secs(1), async {
@@ -4992,7 +7609,7 @@ mod tests {
         })
         .expect("credential loader");
         let changed =
-            wait_for_credential_change_with(&active, Duration::from_millis(2), &mut ordinary)
+            wait_for_credential_change_with(&active, Duration::from_millis(2), &mut ordinary, None)
                 .await
                 .expect("ordinary polling change");
         assert_eq!(changed.generation, 2);
@@ -5076,7 +7693,7 @@ mod tests {
         let mut loader =
             CredentialLoader::start(Duration::from_millis(200), move || Ok(committed.clone()))
                 .expect("credential loader");
-        let admitted = credential_change_now_with(&active, &mut loader)
+        let admitted = credential_change_now_with(&active, &mut loader, None)
             .await
             .unwrap()
             .expect("pre-connect gate must observe committed generation");
@@ -5176,6 +7793,7 @@ mod tests {
                 Duration::from_millis(10),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(first);
             let first_auth = tokio::select! {
@@ -5206,6 +7824,7 @@ mod tests {
                 Duration::from_millis(10),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             ),
         )
         .await
@@ -5376,6 +7995,7 @@ mod tests {
             Duration::from_secs(5),
             &mut loader,
             &mut daemon_revoked,
+            None,
         );
         tokio::pin!(connection);
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -5633,6 +8253,8 @@ mod tests {
             assert_eq!(unexpected.len(), 1);
             assert_eq!(unexpected[0]["type"], "rtc.status");
             assert_eq!(unexpected[0]["status"], "failed");
+            assert_eq!(unexpected[0]["message"], RTC_REFUSED_UNPINNED_BROWSER);
+            assert_eq!(unexpected[0]["code"], "not_approved");
             assert_eq!(unexpected[0]["session_id"], server_session_id);
             observed_tx.send(()).expect("refusal observation");
             close_rx.await.expect("close request");
@@ -5670,6 +8292,7 @@ mod tests {
                 Duration::from_secs(5),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(connection);
             tokio::time::timeout(HANDSHAKE_LIVENESS, async {
@@ -5800,6 +8423,7 @@ mod tests {
                 Duration::from_millis(5),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(connection);
             tokio::time::timeout(Duration::from_secs(1), async {
@@ -5970,6 +8594,7 @@ mod tests {
                 Duration::from_millis(5),
                 &mut loader,
                 &mut daemon_revoked,
+                None,
             );
             tokio::pin!(connection);
             tokio::time::timeout(HANDSHAKE_LIVENESS, async {
@@ -6085,6 +8710,7 @@ mod tests {
                 Duration::from_secs(5),
                 &mut loader,
                 &mut revoked,
+                None,
             ),
         )
         .await
@@ -6183,6 +8809,68 @@ mod tests {
             assert!(!marker.exists(), "server-supplied installer executed");
             assert!(!probe_marker.exists(), "server-selected tool was probed");
         }
+    }
+
+    #[tokio::test]
+    async fn a_device_cannot_read_absence_during_a_window_change() {
+        let registry = SessionRegistry::new();
+        let rtc = RtcSessions::new();
+        let temp = tempfile::tempdir().unwrap();
+        registry.finish_discovery(temp.path().to_owned());
+        rtc.bind_registered_host_id(Uuid::new_v4()).await;
+        let pc = crate::rtc::connect_terminal_pair(&rtc, &registry, temp.path()).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let create = skilled_create(temp.path().to_str().unwrap());
+        let id = create.session_id;
+        let gate = registry.worker_gate(id);
+        let hold = gate.read().await;
+        // These operations are parked at their first await, before any
+        // endpoint or registry entry exists. A queued writer excludes probes.
+        {
+            let launch = handle_session_create(create.clone(), &registry, &rtc, &tx);
+            tokio::pin!(launch);
+            assert!(futures_util::poll!(&mut launch).is_pending());
+            assert!(crate::rtc::refusal_frames(&pc, id, "pty").await.is_empty());
+        }
+        {
+            let adoption = ensure_session_attached(id, &registry, &rtc, &tx);
+            tokio::pin!(adoption);
+            assert!(futures_util::poll!(&mut adoption).is_pending());
+            assert!(crate::rtc::refusal_frames(&pc, id, "pty").await.is_empty());
+        }
+        {
+            let restart = handle_session_restart(create, &registry, &rtc, &tx);
+            tokio::pin!(restart);
+            assert!(futures_util::poll!(&mut restart).is_pending());
+            assert!(crate::rtc::refusal_frames(&pc, id, "pty").await.is_empty());
+        }
+        assert_eq!(crate::rtc::refusal_frames(&pc, id, "pty").await.len(), 1);
+        drop(hold);
+        let stalled = rtc.stall_refusal_send(id).await;
+        let refusal = crate::rtc::refusal_frames(&pc, id, "pty");
+        tokio::pin!(refusal);
+        tokio::select! {
+            _ = stalled.wait_entered() => {}
+            _ = &mut refusal => panic!("refusal closed before send"),
+        }
+        // Dispatch can acquire the lifecycle writer for both windows while the
+        // send is stalled. Park each handler at its next lock, before any action.
+        for window in [id, Uuid::new_v4()] {
+            let mut command = skilled_create(temp.path().to_str().unwrap());
+            command.session_id = window;
+            let _before_replacement = registry.lock_generation_transition(window).await;
+            let dispatch = handle_session_restart(command, &registry, &rtc, &tx);
+            tokio::pin!(dispatch);
+            assert!(futures_util::poll!(&mut dispatch).is_pending());
+            assert_eq!(registry.generation_transition_holders(window), 2);
+        }
+        assert!(
+            refusal.await.is_empty(),
+            "stalled send ends in an ordinary close"
+        );
+        rtc.close_all().await;
+        pc.close().await.unwrap();
+        assert!(rx.try_recv().is_err());
     }
 
     fn skilled_create(cwd: &str) -> SessionCreate {
@@ -6563,6 +9251,126 @@ mod tests {
         assert!(cmd_shim_command_line(&["update", "&whoami"]).is_none());
         assert!(cmd_shim_command_line(&["--version", "user supplied"]).is_none());
     }
+
+    /// A signed offer no pin or chain admitted is `not_approved` only when
+    /// the refusal is a verdict on the device: a host that cannot read its own
+    /// identity is at fault itself, and an envelope whose sender cannot be read
+    /// names no device.
+    #[test]
+    fn an_unadmitted_offer_is_not_approved_only_as_a_verdict_on_the_device() {
+        let with_identity = credential_record(
+            1,
+            1,
+            "unadmitted-offer-token",
+            Uuid::new_v4(),
+            "https://spawn.example",
+            9,
+            &[],
+        );
+        assert!(creds::host_identity(&with_identity)
+            .ok()
+            .flatten()
+            .is_some());
+        assert_eq!(
+            unadmitted_offer_code(&with_identity, Some("SHA256:claimed")),
+            RtcCode::NotApproved
+        );
+        assert_eq!(
+            unadmitted_offer_code(&with_identity, None),
+            RtcCode::BadOffer
+        );
+        let without_identity = StoredCreds::default();
+        assert!(creds::host_identity(&without_identity)
+            .ok()
+            .flatten()
+            .is_none());
+        assert_eq!(
+            unadmitted_offer_code(&without_identity, Some("SHA256:claimed")),
+            RtcCode::Other
+        );
+        assert_eq!(
+            unadmitted_offer_code(&without_identity, None),
+            RtcCode::Other
+        );
+    }
+
+    /// Each refusal at the door says why in a code from the fixed list,
+    /// beside the message it always had, and is counted under it; without a
+    /// nonce nobody can be told, and nothing is sent or counted.
+    #[tokio::test]
+    async fn a_refused_offer_says_why_in_a_code() {
+        let rtc_sessions = RtcSessions::new();
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let nonce = "a".repeat(32);
+        let scope_type = "host".to_owned();
+        let protocol = "spawn.host.ctl".to_owned();
+        let scope_id = Uuid::new_v4();
+        let sites = [
+            (
+                "The offer did not describe the session it was routed to.",
+                RtcCode::BadOffer,
+                "bad_offer",
+            ),
+            (
+                RTC_REFUSED_UNPINNED_BROWSER,
+                RtcCode::NotApproved,
+                "not_approved",
+            ),
+            (
+                "This host cannot sign an RTC answer right now.",
+                RtcCode::Other,
+                "other",
+            ),
+            (
+                "This host requires signed RTC signalling.",
+                RtcCode::NotApproved,
+                "not_approved",
+            ),
+        ];
+        for (message, code, word) in sites {
+            refuse_rtc_offer(
+                &out_tx,
+                &rtc_sessions,
+                "refused-offer",
+                Some(&nonce),
+                Some(&scope_type),
+                Some(scope_id),
+                Some(&protocol),
+                Some(1),
+                message,
+                code,
+            );
+            let frame = out_rx.try_recv().expect("the refusal is sent");
+            let value: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+            assert_eq!(value["type"], "rtc.status");
+            assert_eq!(value["session_id"], "refused-offer");
+            assert_eq!(value["binding_nonce"], nonce);
+            assert_eq!(value["status"], "failed");
+            assert_eq!(value["message"], message);
+            assert_eq!(value["code"], word);
+        }
+        refuse_rtc_offer(
+            &out_tx,
+            &rtc_sessions,
+            "no-nonce",
+            None,
+            Some(&scope_type),
+            Some(scope_id),
+            Some(&protocol),
+            Some(1),
+            RTC_REFUSED_UNPINNED_BROWSER,
+            RtcCode::NotApproved,
+        );
+        assert!(out_rx.try_recv().is_err());
+        assert_eq!(
+            rtc_sessions.outcomes().await.refused,
+            BTreeMap::from([
+                ("bad_offer".to_owned(), 1),
+                ("not_approved".to_owned(), 2),
+                ("other".to_owned(), 1),
+            ])
+        );
+    }
 }
 
 async fn handle_session_restart(
@@ -6572,6 +9380,8 @@ async fn handle_session_restart(
     out_tx: &mpsc::Sender<WsOutbound>,
 ) {
     let session_id = create.session_id;
+    let gate = registry.worker_gate(session_id);
+    let _change = gate.write().await;
     let daemon_pid = std::process::id();
     tracing::info!(daemon_pid, %session_id, "session.restart");
 
@@ -6652,12 +9462,49 @@ async fn handle_session_restart(
         return;
     }
     tracing::info!(daemon_pid, %session_id, phase = "launching_replacement", "session restart progress");
-    handle_session_create(create, registry, rtc_sessions, out_tx).await;
+    launch_session(create, registry, rtc_sessions, out_tx).await;
     // The replacement is registered (or its failure is on the wire): a device
     // re-offering on this word is not refused for a session that is gone.
     if let Some(announcements) = announcements {
         announcements.send();
     }
+}
+
+/// Where this daemon notes each Codex window's thread (`host_conv`), on a
+/// platform where it inspects windows at all.
+fn conversation_notes() -> Option<crate::host_conv::ConversationMemory> {
+    if !crate::host_conv::SUPPORTED {
+        return None;
+    }
+    config::conversation_notes_dir()
+        .ok()
+        .map(crate::host_conv::ConversationMemory::new)
+}
+
+/// How long a stopped window's worker is waited for before its note is
+/// forgotten a second time regardless.
+const STOPPED_WINDOW_WAIT: Duration = Duration::from_secs(10);
+
+/// A window stopped here for good — deleted, archived, or moved to another
+/// host; `session.kill` is only ever sent for those — forgets the Codex
+/// thread noted for it: at once, which is all a window that does not run
+/// here needs, and again once `running` says its worker has gone, so that a
+/// look that read the window's Codex just before it stopped cannot leave
+/// its note behind.
+async fn forget_stopped_window(
+    notes: crate::host_conv::ConversationMemory,
+    session_id: Uuid,
+    running: impl Fn() -> bool,
+) {
+    let forget = |notes: crate::host_conv::ConversationMemory| async move {
+        let _ = tokio::task::spawn_blocking(move || notes.forget(session_id)).await;
+    };
+    forget(notes.clone()).await;
+    let deadline = tokio::time::Instant::now() + STOPPED_WINDOW_WAIT;
+    while running() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    forget(notes).await;
 }
 
 async fn handle_session_kill(
@@ -6672,7 +9519,15 @@ async fn handle_session_kill(
     if !registry.contains(session_id) {
         let _ = ensure_session_attached(session_id, registry, rtc_sessions, out_tx).await;
     }
-    let Some(snapshot) = registry.lifecycle_snapshot(session_id) else {
+    let stopping = registry.lifecycle_snapshot(session_id);
+    if let Some(notes) = conversation_notes() {
+        let registry = registry.clone();
+        let worker = stopping.as_ref().map(SessionLifecycleSnapshot::binding);
+        tokio::spawn(forget_stopped_window(notes, session_id, move || {
+            worker.is_some_and(|worker| registry.is_current(worker))
+        }));
+    }
+    let Some(snapshot) = stopping else {
         send_error(
             out_tx,
             Some(session_id),
@@ -6770,7 +9625,7 @@ async fn send_spawn_failed_exit(session_id: Uuid, out_tx: &mpsc::Sender<WsOutbou
     }
 }
 
-async fn spawn_exit_forwarder(
+pub(crate) async fn spawn_exit_forwarder(
     session_id: Uuid,
     generation: u64,
     exit_rx: tokio::sync::oneshot::Receiver<pty::ExitReason>,
@@ -6829,6 +9684,7 @@ async fn adopt_worker_session(
         rtc_sessions,
         out_tx,
         notify_started,
+        None,
     )
     .await;
     Ok(true)
@@ -6843,6 +9699,7 @@ async fn register_attached(
     rtc_sessions: &RtcSessions,
     out_tx: &mpsc::Sender<WsOutbound>,
     notify_started: bool,
+    launch_env: Option<crate::sessions::LaunchEnv>,
 ) {
     let pid = launched.pid;
     let exit_rx = launched.exit_rx;
@@ -6858,7 +9715,7 @@ async fn register_attached(
                 .await,
         );
     }
-    let generation = registry.insert(launched.handle);
+    let generation = registry.insert_launched(launched.handle, launch_env);
     drop(transition);
     crate::state::active_heartbeat(registry.ids().len());
 
@@ -6906,6 +9763,8 @@ async fn ensure_session_attached(
     }
     // Serialize lazy adoption: snapshot bursts and stdin dispatch racing here
     // would double-connect and displace each other's worker connections.
+    let gate = registry.worker_gate(session_id);
+    let _change = gate.write().await;
     let _guard = registry.lock_attach().await;
     if registry.contains(session_id) {
         return AttachOutcome::Attached;
@@ -6933,7 +9792,11 @@ async fn rediscover_existing_sessions(
     rtc_sessions: &RtcSessions,
     out_tx: &mpsc::Sender<WsOutbound>,
 ) {
-    for session_id in worker_backend::discover_ids() {
+    let Ok(dir) = worker_backend::worker_dir() else {
+        return;
+    };
+    use spawnd::sessiond::endpoint;
+    for session_id in endpoint::discover_ids(&dir, &endpoint::config_root_tag()) {
         if registry.contains(session_id) {
             continue;
         }
@@ -6945,4 +9808,5 @@ async fn rediscover_existing_sessions(
             }
         }
     }
+    registry.finish_discovery(dir);
 }

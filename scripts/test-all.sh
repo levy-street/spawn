@@ -50,9 +50,9 @@ python3 scripts/ci/test-release-hooks.py
 python3 scripts/ci/test-macos-accounts.py
 python3 scripts/test-udp-chaos-proxy.py
 python3 scripts/test-native-acceptance.py
-python3 mobile/e2e/test-compact-android-build.py
-python3 mobile/e2e/test-android-disk-preflight.py
-python3 mobile/e2e/test-native-runner.py
+python3 scripts/native-acceptance/test-compact-android-build.py
+python3 scripts/native-acceptance/test-android-disk-preflight.py
+python3 scripts/native-acceptance/test-native-runner.py
 node --test mobile/e2e/instrument-worker.test.mjs
 python3 scripts/test-release-acceptance.py
 uv run --project server python scripts/test-mobile-store-recovery.py
@@ -75,6 +75,10 @@ scripts/check-host-control-gated.sh
 printf '%s\n' "== host desktop launch guard =="
 scripts/check-host-desktop-launch.sh --self-test
 scripts/check-host-desktop-launch.sh
+
+printf '%s\n' "== daemon support log guard =="
+scripts/check-support-log.sh --self-test
+scripts/check-support-log.sh
 
 printf '%s\n' "== CLAUDE.md structure guard =="
 scripts/check-claude-md.sh --self-test

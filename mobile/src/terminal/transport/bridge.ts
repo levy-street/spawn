@@ -13,6 +13,8 @@ export const TERMINAL_BRIDGE_VERSION = 1 as const;
 export const BRIDGE_EVENT_BATCH_MS = 8;
 export const BRIDGE_EVENT_BATCH_BYTES = 32 * 1024;
 export const BRIDGE_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
+/** What a send to a worker whose document has not loaded yet is told. */
+export const WORKER_NOT_READY_MESSAGE = "Terminal worker document is not ready.";
 
 export interface SignalTranscriptRequest {
   signalKind: "offer" | "answer";
@@ -77,6 +79,8 @@ export type NativeToWorkerMessage =
       iceTransportPolicy: "all" | "relay";
       forceRelay: boolean;
       forceRebuild?: boolean;
+      /** Send `rtc.close` for the peer being replaced before the new offer. */
+      closePrevious?: boolean;
     })
   | (NativeMessage & { type: "signal-frame"; frame: unknown })
   | (NativeMessage & {
@@ -175,6 +179,37 @@ export type WorkerToNativeMessage =
   | (WorkerMessage & { type: "clipboard-read"; requestId: string })
   | (WorkerMessage & { type: "clipboard-write"; requestId: string; text: string })
   | (WorkerMessage & { type: "diagnostic"; diagnostic: WorkerDiagnostic })
+  | (WorkerMessage & {
+      /** The host worker found that no new channel opens on its peer
+       *  (`worker-channel-watch.js`); native replaces it. */
+      type: "rebuild";
+      /** The session of the `connect` native sent this worker last, whether
+       *  or not the worker replaced its peer for it: native acts only while
+       *  that is still its newest. */
+      rtcSessionId: string;
+      rebuilds: number;
+    } & (
+        | {
+            /** Channels went unanswered while the root still answered. */
+            reason: "channels_unanswered";
+            waitedMs: number;
+            probeMs: number;
+            /** Whether the root answered the ping, and after how long (or how long it was silent). */
+            rootAnswered: boolean;
+            rootMs: number;
+          }
+        | {
+            /** The WebView could not create a channel on the ready peer (#184). */
+            reason: "channel_not_created";
+          }
+      ))
+  | (WorkerMessage & {
+      /** The daemon spoke first on a channel of the worker's peer: the
+       *  connection works (`worker-channel-watch.js`). Once per peer. */
+      type: "connection-works";
+      /** As in `rebuild`: the session of the `connect` native sent last. */
+      rtcSessionId: string;
+    })
   | (WorkerMessage & { type: "connection-info"; info: ConnectionInfo })
   | (WorkerMessage & {
       type: "upload-progress";
@@ -320,6 +355,8 @@ const WORKER_MESSAGE_TYPES = new Set([
   "clipboard-read",
   "clipboard-write",
   "diagnostic",
+  "rebuild",
+  "connection-works",
   "connection-info",
   "upload-progress",
   "host-response",
@@ -415,7 +452,7 @@ export class WorkerBridge {
 
   send(message: NativeToWorkerMessage): void {
     if (!this.#sender) throw new BridgeProtocolError("Terminal worker is not attached.");
-    if (!this.#ready) throw new BridgeProtocolError("Terminal worker document is not ready.");
+    if (!this.#ready) throw new BridgeProtocolError(WORKER_NOT_READY_MESSAGE);
     this.#sender(serializeNativeMessage(message));
   }
 

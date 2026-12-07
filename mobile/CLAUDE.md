@@ -61,22 +61,38 @@ scripts/, docs/   build helpers and app-specific notes
   version — a server that requires a different one refuses the socket with a
   `protocol.required` frame, which is what routes into the update path. Read
   "The wire protocols" in `docs/RELEASE.md` before changing one.
+  `ReconnectingSocket` (`data/realtime/socket.ts`) waits longer after each
+  failed attempt and starts the wait over only on a frame its caller names as
+  proof the socket is useful (`provesUseful`), never because it opened (#176):
+  for the host and session signalling sockets a resume the server confirmed or
+  the daemon's word that its peer connected, for alerts the server's keepalive
+  (sent only after 25 seconds open) or any event. A 4010 close reopens at
+  once, but not twice in a row without a useful socket in between. Opening on
+  the owner's request (`connect`, `hardReconnect`) is still immediate. The
+  host transport's own reconnect budget (`terminal/transport/`) is separate.
 - Tests colocate in the nearest `__tests__/` directory (jest).
-- `e2e/NATIVE_ACCEPTANCE.md` describes the GitHub-hosted iOS simulator and Android
-  emulator acceptance job. Its controller and RTC observation hook enter only a
+- `docs/NATIVE_ACCEPTANCE.md` (at the repository root) describes the GitHub-hosted
+  iOS simulator and Android emulator acceptance job. Besides the local Expo Go
+  screenshot tour (`run-verify.sh`, `flows/`), `e2e/` keeps only what enters or
+  builds that job's app: the controller, the RTC observation hook,
+  `prepare-native-acceptance.mjs`, `instrument-worker.mjs` with its test
+  `instrument-worker.test.mjs`, and `build-native-acceptance.sh`. The controller and RTC observation hook enter only a
   disposable build copy, using the actual app providers and native WebViews.
   Opening measurements separate renderer, channel, replay paint and confirmed
   input readiness for never-viewed and reopened sessions on a ready parent.
   `e2e/instrument-worker.mjs` inserts fixture probes at real document boundaries
   and parses every script before compilation; its Node regression uses the
   generated worker, including the HTML strings inside bundled xterm code.
-  The Android job removes generated build directories after preserving the APK
-  and metadata; `e2e/test-compact-android-build.py` checks cleanup boundaries.
-  Its hosted disk preflight reclaims only named unused tools on the disposable
-  Ubuntu runner when less than 40 GiB is free and measures build/emulator headroom
-  without recursively scanning tool trees. Local machines are refused;
-  `e2e/test-android-disk-preflight.py` tests these boundaries.
-  `e2e/test-native-runner.py` checks bounded installation, diagnostics and failure
+  The runner that drives the installed app, the Android disk and build-cleanup
+  tools, the evidence sanitizer and their tests are CI-only and live in
+  `scripts/native-acceptance/`, outside this tree, so changing them publishes
+  no phone update. The Android job removes generated build directories after
+  preserving the APK and metadata; `test-compact-android-build.py` there checks
+  cleanup boundaries. Its hosted disk preflight reclaims only named unused tools
+  on the disposable Ubuntu runner when less than 40 GiB is free and measures
+  build/emulator headroom without recursively scanning tool trees. Local
+  machines are refused; `test-android-disk-preflight.py` tests these boundaries.
+  `test-native-runner.py` checks bounded installation, diagnostics and failure
   reporting. These checks run through the root test matrix.
   The restored-login regression uses the real AuthGate and verifies that the
   controller does not retire an already-restored account during process relaunch.
@@ -137,7 +153,53 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   view attachments. Host-tool surfaces own separate consumer channels;
   `worker/worker-host-consumers.js` isolates their queues and protocol failures
   from the root and sibling consumers. `worker/worker-pair.js` proxies terminal
-  channels through the native bridge. Rebuild `worker.html` and `worker-html.ts` with
+  channels through the native bridge. `worker/worker-channel-watch.js` is the
+  browser's `channel-watch.ts` rule for the host worker's peer; when it finds
+  one on which no channel opens, native `host-transport.ts` replaces the peer.
+  Those replacements make one row, kept by the watch for the life of the worker
+  document, so it outlasts every peer and signalling socket: the first goes at
+  once, the second waits 30 seconds after it and each further one twice the
+  wait before, up to ten minutes, and the row ends only once a peer has worked
+  (a channel heard opening, nothing wrong since) for five minutes. Each request
+  tells native how many the row holds; native adds no pacing of its own.
+  Running out of quick reconnects no longer fails a host connection that has
+  been ready: after three minutes of them it tries once every five minutes
+  while the app is in the foreground and the server lists the host as online.
+  Retry (the host card's, or an empty terminal's) tries at once; so, in place
+  of the waiting attempt and only in the foreground for a host listed online,
+  do the host being listed online again, a network change and a reconfirmed
+  approval. A network change while waiting for a quick reconnect likewise makes
+  it now, under the same conditions and at most once every 30 seconds per
+  connection. A quick attempt still signalling is ended by a network change
+  and retried on the usual backoff with a fresh signalling socket, since its
+  socket may be on the network that went; a slow one is left to finish. While
+  waiting or signalling the worker holds no peer for the attempt, and the
+  change never reaches it (`networkChanged`); once the worker holds the
+  attempt's peer (connecting or ready), a network change is still an ICE
+  restart. A first connection that
+  was never answered still fails after 25 seconds, a host tool's own channel
+  that cannot be restored still fails, and what always failed at once still
+  does: the signalling socket failing or the
+  server signing this device out, a configuration, answer or hello that fails
+  verification, a device the host has not approved, a host or server that must
+  be updated, and any error the worker reports as not retryable. At the third
+  replacement in a row, and when the three minutes
+  are spent, the host card (with Retry) and a terminal that has drawn nothing
+  yet say "SPAWN D can't open terminals on this host right now. It keeps
+  trying." (`CANNOT_OPEN_MESSAGE`, the browser's words). Ready does not end
+  it: the worker's `connection-works`, sent once per peer when the daemon
+  first speaks on one of its channels, does (`on("working")`). The
+  `rtc.status` codes the phone acts on are `RTC_STATUS_CODES` in
+  `transport/types.ts`: `capacity` (with `failed` or `unavailable`) is no
+  room, never a refusal and never a replacement; the phone retries on its
+  reconnect backoff with the patience it has after `unavailable` (three
+  minutes for a connection that has been ready, then an attempt every five
+  minutes) and says "This host has no room for another connection right now.
+  SPAWN D keeps trying." A first connection answered that way gets its 25
+  seconds, then an attempt every five minutes, instead of failing.
+  `host_offline` is `unavailable`; any other code, or none, means what it
+  always did.
+  Rebuild `worker.html` and `worker-html.ts` with
   `node src/terminal/worker/build-worker.mjs` after worker source edits.
   Terminal preparation opens session channels while its renderer loads; a bounded
   native queue holds attachment-scoped events until the renderer can consume them.
@@ -150,6 +212,13 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   Root initialization waits for the owning WebView document to load, including
   early approval/pin-change retries. A retired document rejects its readiness
   waiters; a stale owner's load event cannot activate a replacement worker.
+  The root's signalling socket opens before that document loads, and an
+  account switch on a busy phone can keep it loading for most of a minute
+  (#201): until the worker has started, no signalling frame (the server's
+  25-second keepalive among them) is sent to it. A root whose document has
+  not loaded a minute after it was prepared fails with "Terminal worker
+  document is not ready."; a minute the runtime held while the app was
+  suspended starts again on return instead.
   Native acceptance selects an iPhone runtime matching the active Xcode simulator
   SDK; an explicit `--device UUID` opts into another installed runtime.
   Identity retirement repeats five account-switch round trips with live WebViews,
@@ -166,13 +235,29 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   background cycle returns to the app within one native command, keeping fixture
   HTTP/polling outside the measured interval. The short case requests immediate
   return and still requires real callbacks proving a nonzero gap below three
-  seconds with the original parent; slow OS transitions fail that gate.
+  seconds, with the parent the judged cycle started with still in place. A
+  cycle measured at three seconds or longer is repeated, not judged; the suite
+  measures the app's own lifecycle callbacks, so it cannot tell OS latency from
+  app latency. It checks that shells survived and the app recovered, then
+  repeats the cycle (eight cycles at most, none started after the case's
+  first six minutes) and judges the first short one. It fails if every cycle
+  is too slow. On a run that repeated a cycle, the case does not cover a fault
+  that only the app's first background after opening its sessions would show.
   The bounded lifecycle journal retains actual callbacks through suspension; missing,
   reordered or replaced observations fail
   acceptance rather than depending on diagnostic HTTP delivery.
   The interrupted-upload case holds its source after the first transmitted chunk
   until measured background retirement; releasing that source must not resume the
   old upload. A slow OS transition cannot accidentally complete the test upload.
+
+## Account settings
+
+Diagnostic logs appear before account deletion when the support log route answers.
+Opening Account, returning to it, or receiving a `support-log` data event there
+refreshes the setting and collection history. A device with a registered identity can sign a change.
+The app attaches available approvals and reads the setting before signing and after saving.
+Each machine decides whether the signing device is approved. If it declines a log
+request because it did not take the setting, the collection list says so.
 
 ## Before calling a change done
 
@@ -183,7 +268,8 @@ bash e2e/build-native-acceptance.sh ios /tmp/spawn-native-ios  # local fixture r
 
 The native command requires Xcode (or use `android` with the Android SDK), an
 authenticated loopback acceptance fixture, and the environment described in
-`e2e/NATIVE_ACCEPTANCE.md`. `.github/workflows/native-acceptance.yml` runs both
+`docs/NATIVE_ACCEPTANCE.md` at the repository root.
+`.github/workflows/native-acceptance.yml` runs both
 platforms against an exact candidate commit with real UDP relay faults. Jest,
 Metro exports, Expo Go, and generated native projects do not satisfy that gate.
 Fixture preparation copies the daemon pair and exposes build configuration;
@@ -192,7 +278,15 @@ installation. Startup and liveness failures fail evidence without restarting
 fixture processes. The fixture daemon has 180 seconds to register (the macOS
 runner hashes the unoptimized pair into its release store first); the
 lifecycle log records how long it took.
-After fixture readiness, app boot has a separate 180-second deadline. Local
+After fixture readiness, app boot has a separate 180-second deadline. The
+controller retries its first bootstrap request while the request gets no HTTP
+answer (a hosted emulator's network can come up after the app starts); a
+refusal is an answer and fails boot at once. The last attempt is scheduled to
+start within 60 seconds of the first, and each attempt can wait out its
+15-second request timeout, so retrying can take about 75 seconds. That fits
+inside the 180-second deadline of the first launch only; after the relaunch in
+the `process_restart` case the suite waits 60 seconds for the new boot, less
+than retrying can take. Local
 startup diagnostics and validated-device failure captures remain available
 when the acceptance control channel cannot report an error.
 

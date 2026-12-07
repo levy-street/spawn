@@ -49,6 +49,17 @@ async def _send_or_disconnect(websocket: WebSocket, text: str) -> None:
 log = logging.getLogger(__name__)
 
 
+SUPPORT_UNSENT = object()
+# Why `try_register_rtc_session` registered no binding: a binding cap reached,
+# or anything else.
+RTC_BINDING_REFUSED_CAPACITY = "capacity"
+RTC_BINDING_REFUSED = "refused"
+
+
+def daemon_wire(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=SIGNED_ENVELOPE_FIELD not in payload)
+
+
 @dataclass(eq=False)
 class DaemonConn:
     host_id: str
@@ -72,14 +83,24 @@ class DaemonConn:
     keeps_peers_across_reconnect: bool = False
     session_ice_policy: bool = False
     supports_device_connections: bool = False
+    supports_support_log: bool = False
+    support_registration_complete: bool = False
+    support_registered_bytes: int | None = None
+    support_size_warned: bool = False
+    support_statement_sent: object = SUPPORT_UNSENT
     durable_owner_valid_until: float = 0.0
 
     async def send_text(self, payload: dict) -> None:
         async with self.send_lock:
-            await _send_or_disconnect(
-                self.websocket,
-                json.dumps(payload, ensure_ascii=SIGNED_ENVELOPE_FIELD not in payload),
-            )
+            wire = daemon_wire(payload)
+            await _send_or_disconnect(self.websocket, wire)
+            if self.supports_support_log and payload.get("type") == "registered":
+                try:
+                    # Ordinary registration always uses ensure_ascii, so each
+                    # character is one wire byte. Reuse the exact text sent.
+                    self.support_registered_bytes = len(wire)
+                except Exception:
+                    pass
 
 
 @dataclass(eq=False)
@@ -110,6 +131,20 @@ class HostBrowserConn:
     rtc_protocol_version: int = 1
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # What `/ws/host` says about a socket that ends soon after it was
+    # accepted (ws/host.py): plain values written as frames pass, read once
+    # when the socket ends, and never consulted for its handling.
+    accepted_at: float = field(default_factory=time.monotonic)
+    rtc_config_sent: bool = False
+    frames_received: dict[str, int] = field(default_factory=dict)
+    last_status: str | None = None
+    last_status_relayed: bool = False
+    client_close_code: int | None = None
+    # The last reason a browser gave for giving up a peer before its offer
+    # (`rtc.abandon`, #182), from the fixed list in ws/host.py, and the stage
+    # that peer had reached, from the other list there (None when not given).
+    abandon_reason: str | None = None
+    abandon_stage: str | None = None
 
     async def send_text(self, payload: dict) -> None:
         async with self.send_lock:
@@ -543,6 +578,16 @@ class Broker:
     def get_daemon_for_host(self, host_id: str) -> DaemonConn | None:
         return self._daemons_by_host.get(host_id)
 
+    def daemons(self) -> list[DaemonConn]:
+        """Every routable daemon connection at this moment, one per host."""
+        return list(self._daemons_by_host.values())
+
+    def support_daemons(self) -> list[DaemonConn]:
+        return [
+            conn for conn in self._daemons_by_host.values()
+            if conn.support_registration_complete
+        ]
+
     def get_daemon_for_session(self, session_id: str) -> DaemonConn | None:
         return self._daemon_by_session.get(session_id)
 
@@ -618,6 +663,39 @@ class Broker:
         ttl_seconds: int | None = None,
         now: float | None = None,
     ) -> bool:
+        refusal = await self.try_register_rtc_session(
+            session_id,
+            conn,
+            daemon=daemon,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            protocol=protocol,
+            protocol_version=protocol_version,
+            binding_nonce=binding_nonce,
+            signed_signal=signed_signal,
+            ttl_seconds=ttl_seconds,
+            now=now,
+        )
+        return refusal is None
+
+    async def try_register_rtc_session(
+        self,
+        session_id: str,
+        conn: BrowserConn | HostBrowserConn | RedisBrowserConn,
+        *,
+        daemon: DaemonConn,
+        scope_type: str,
+        scope_id: str,
+        protocol: str,
+        protocol_version: int,
+        binding_nonce: str | None = None,
+        signed_signal: bool = False,
+        ttl_seconds: int | None = None,
+        now: float | None = None,
+    ) -> str | None:
+        """`register_rtc_session`, saying why a binding was not registered:
+        `None` when it was, `RTC_BINDING_REFUSED_CAPACITY` when a binding cap is
+        reached, and `RTC_BINDING_REFUSED` for anything else."""
         async with self._lock:
             now = time.monotonic() if now is None else now
             self._prune_expired_rtc_sessions_locked(now)
@@ -630,24 +708,24 @@ class Broker:
 
             nonce = binding_nonce or new_rtc_binding_nonce()
             if not valid_rtc_binding_nonce(nonce):
-                return False
+                return RTC_BINDING_REFUSED
             route_nonce = getattr(conn, "binding_nonce", nonce)
             if route_nonce != nonce:
-                return False
+                return RTC_BINDING_REFUSED
             identity = (session_id, daemon.id, generation, nonce)
             # A retired identity is an immutable generation. Reinstalling it
             # would make delayed frames indistinguishable from current ones,
             # even if the entry existed only until the caller's follow-up
             # lookup. Reject it before mutating the live-session map.
             if identity in self._retired_rtc_bindings:
-                return False
+                return RTC_BINDING_REFUSED
             if (
                 len(self._rtc_sessions) + len(self._retired_rtc_bindings)
                 >= MAX_RTC_BINDING_IDENTITIES
             ):
-                return False
+                return RTC_BINDING_REFUSED_CAPACITY
             if session_id in self._rtc_sessions:
-                return False
+                return RTC_BINDING_REFUSED
             if scope_type == "host":
                 from .host_signal import (
                     MAX_HOST_RTC_SESSIONS_PER_BROWSER,
@@ -661,17 +739,17 @@ class Broker:
                     if binding.scope_type == "host" and binding.scope_id == scope_id
                 ]
                 if len(host_bindings) >= MAX_HOST_RTC_SESSIONS_PER_HOST:
-                    return False
+                    return RTC_BINDING_REFUSED_CAPACITY
                 if (
                     sum(binding.daemon is daemon for binding in host_bindings)
                     >= MAX_HOST_RTC_SESSIONS_PER_DAEMON
                 ):
-                    return False
+                    return RTC_BINDING_REFUSED_CAPACITY
                 if (
                     sum(binding.browser.route_id == conn.route_id for binding in host_bindings)
                     >= MAX_HOST_RTC_SESSIONS_PER_BROWSER
                 ):
-                    return False
+                    return RTC_BINDING_REFUSED_CAPACITY
             elif scope_type == "session":
                 from .host_signal import (
                     MAX_SESSION_RTC_SESSIONS_PER_BROWSER,
@@ -691,7 +769,7 @@ class Broker:
                     )
                     >= MAX_SESSION_RTC_SESSIONS_PER_BROWSER
                 ):
-                    return False
+                    return RTC_BINDING_REFUSED_CAPACITY
             self._rtc_sessions[session_id] = RtcSessionBinding(
                 session_id=session_id,
                 browser=conn,
@@ -706,7 +784,7 @@ class Broker:
                 expires_at=float("inf") if ttl_seconds is None else now + ttl_seconds,
                 signed_signal=signed_signal,
             )
-            return True
+            return None
 
     async def session_rtc_capacity_available(
         self,

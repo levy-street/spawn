@@ -95,6 +95,8 @@ describe("resolveSignedRtcTrust gate", () => {
   test("never-approved keyed host without an identity => unpinned (raw TOFU)", async () => {
     const decision = await resolve();
     expect(decision.mode).toBe("unpinned");
+    if (decision.mode !== "unpinned") throw new Error("unreachable");
+    expect(decision.cause).toBe("identity_missing");
   });
 
   test("signed TOFU never creates or binds a local pin", async () => {
@@ -111,6 +113,8 @@ describe("resolveSignedRtcTrust gate", () => {
   test("null claimed key on a never-pinned host => unpinned (legacy preserved)", async () => {
     const decision = await resolve({ claimedHostPublicKey: null });
     expect(decision.mode).toBe("unpinned");
+    if (decision.mode !== "unpinned") throw new Error("unreachable");
+    expect(decision.cause).toBe("host_key_missing");
   });
 
   test("DOWNGRADE: null claimed key on an already-pinned hostId => refuse (withheld)", async () => {
@@ -157,6 +161,50 @@ describe("resolveSignedRtcTrust gate", () => {
     expect(decision.mode).toBe("refuse");
     if (decision.mode !== "refuse") throw new Error("unreachable");
     expect(decision.reason).toBe("browser_identity_unavailable");
+    expect(decision.cause).toBe("identity_missing");
+  });
+
+  test("an unreadable identity is told apart from a missing one", async () => {
+    // Diagnostic only (#182): the decision itself is unchanged.
+    const unreadable = { indexedDBFactory: null } as const;
+    const unpinned = await resolve({ deviceIdentityStorage: unreadable });
+    expect(unpinned).toEqual({ mode: "unpinned", cause: "identity_unreadable" });
+    await seedPin();
+    const pinned = await resolve({ deviceIdentityStorage: unreadable });
+    expect(pinned).toEqual({
+      mode: "refuse",
+      reason: "browser_identity_unavailable",
+      cause: "identity_unreadable",
+    });
+  });
+
+  test("a store that fails once is read afresh next time: nothing remembers the failure", async () => {
+    // #182, candidate C: each decision opens both databases anew and closes
+    // them, so neither a failed open nor a closed connection outlives it.
+    await seedPin();
+    await bindHostId();
+    await seedDeviceIdentity();
+    const failOnce = (factory: IDBFactory) => {
+      let failures = 1;
+      return {
+        open: (...args: Parameters<IDBFactory["open"]>) => {
+          if (failures-- > 0) throw new DOMException("backing store lost", "UnknownError");
+          return factory.open(...args);
+        },
+      } as unknown as IDBFactory;
+    };
+    const pins = { indexedDBFactory: failOnce(hostFactory), now: () => 1_000 };
+    const identities = { indexedDBFactory: failOnce(deviceFactory) };
+    const first = await resolve({ hostPinStorage: pins });
+    expect(first.mode).toBe("refuse");
+    if (first.mode !== "refuse") throw new Error("unreachable");
+    expect(first.reason).toBe("pin_storage_error");
+    expect((await resolve({ hostPinStorage: pins })).mode).toBe("signed");
+    const second = await resolve({ deviceIdentityStorage: identities });
+    expect(second.mode).toBe("refuse");
+    if (second.mode !== "refuse") throw new Error("unreachable");
+    expect(second.cause).toBe("identity_unreadable");
+    expect((await resolve({ deviceIdentityStorage: identities })).mode).toBe("signed");
   });
 
   test("non-secure context (no WebCrypto) => unpinned, never refuse", async () => {

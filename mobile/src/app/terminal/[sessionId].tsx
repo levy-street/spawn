@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Text } from "@/components/ui/text";
 import { useToast } from "@/components/ui/toast";
+import { ApiError } from "@/data/api/client";
 import {
   useKillTerminalSession,
   useRenameTerminalSession,
@@ -23,6 +24,11 @@ import { bottomNavHeight } from "@/theme/sizing";
 
 function routeSessionId(value: string | string[] | undefined): string {
   return Array.isArray(value) ? (value[0] ?? "") : (value ?? "");
+}
+
+/** A refusal of this sign-in, which takes the terminal away as it always has. */
+function refusedSignIn(error: Error): boolean {
+  return error instanceof ApiError && (error.status === 401 || error.status === 403);
 }
 
 function killReason(error: unknown): string {
@@ -87,7 +93,17 @@ export default function TerminalScreen(): React.JSX.Element {
     />
   );
 
-  if (sessionId.length === 0 || data.error) {
+  // Only what leaves this screen nothing to show replaces the terminal (#200):
+  // the server's own answer that the session does not exist, a lookup that
+  // has never loaded the session and its host, or a refusal of this sign-in.
+  // Any other failed refetch (a network error, a 5xx, the seconds a release
+  // restarts the server) keeps the terminal the person has, and its lookup
+  // retries as its query does.
+  const lost =
+    data.gone ??
+    (data.error && (!data.session || !data.host || refusedSignIn(data.error)) ? data.error : null);
+
+  if (sessionId.length === 0 || lost) {
     return (
       <>
         {screenOptions}
@@ -115,7 +131,7 @@ export default function TerminalScreen(): React.JSX.Element {
               <Text color="mutedForeground" style={styles.centered} variant="body">
                 {sessionId.length === 0
                   ? "This terminal link does not include a session."
-                  : (data.error?.message ?? "The session could not be loaded.")}
+                  : (lost?.message ?? "The session could not be loaded.")}
               </Text>
               {sessionId.length > 0 ? (
                 <Button onPress={() => void data.refetch()} variant="outline">

@@ -219,6 +219,10 @@ def summary(report: dict[str, Any]) -> dict[str, Any]:
         result["platform"] = report["platform"]
         result["source_clean"] = report["source_clean"]
         result["cleanup_passed"] = report["cleanup_passed"]
+        # A pass that needed the suite's one boot relaunch stays visible.
+        relaunched = report.get("boot_relaunched_after")
+        if isinstance(relaunched, str):
+            result["boot_relaunched_after"] = relaunched[:500]
     else:
         result["cleanup_complete"] = report["cleanup_complete"]
     result["cases"] = []
@@ -230,6 +234,15 @@ def summary(report: dict[str, Any]) -> dict[str, Any]:
             }
         result["cases"].append(row)
     return result
+
+
+def relaunch_warning(name: str, reason: str) -> str:
+    """A GitHub annotation for a pass whose app needed one boot relaunch."""
+    escaped = reason.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return (
+        f"::warning::{name} native acceptance passed after relaunching the app once"
+        f" at boot; the first launch reported: {escaped}"
+    )
 
 
 def validate_aggregate(report: Any, candidate: str, baseline: str) -> dict[str, Any]:
@@ -302,6 +315,8 @@ def verify(directory: Path, candidate: str, baseline: str) -> dict[str, Any]:
         reports[name]["source_report_sha256"] = hashlib.sha256(
             path.read_bytes()
         ).hexdigest()
+        if "boot_relaunched_after" in reports[name]:
+            print(relaunch_warning(name, reports[name]["boot_relaunched_after"]))
     missing = {"ios", "android", "canary"} - reports.keys()
     if missing:
         raise ValueError(

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DaemonChannel } from "@/lib/daemon-channel";
 import type { DaemonConnection } from "@/lib/daemon-connection";
+import { holdInFlight } from "@/lib/in-flight";
 import {
   DirectSessionUploadError,
   decodeSessionCtlChunk,
@@ -43,7 +44,12 @@ import type { DisplayControlState } from "@/lib/ws";
 export interface UseSessionSocketOptions {
   connection?: DaemonConnection | null;
   sessionId: string;
-  sessionStatus?: { status: string; exit_code: number | null } | null;
+  sessionStatus?: {
+    status: string;
+    exit_code: number | null;
+    host_id: string;
+    started_at: string;
+  } | null;
   enabled?: boolean;
   initialSize?: { cols: number; rows: number } | null;
   /** dcOffsetAfter is the cumulative DataChannel byte count including this
@@ -132,12 +138,36 @@ type RtcState = {
 };
 
 const RTC_CONNECT_TIMEOUT_MS = 10_000;
+// After a failed attempt the next waits its turn: from half a second, doubling
+// up to ten seconds. While the host's last answer for this run is that it does
+// not run the session, the wait doubles up to five minutes instead: every
+// attempt opens two channels, and a window left on a session its host lost
+// spent them for as long as the server listed it as running (#184). Not
+// never: the host can run the session again, and nothing else says so here.
+const RTC_RETRY_FIRST_MS = 500;
+const RTC_RETRY_CAP_MS = 10_000;
+const RTC_RETRY_NOT_RUNNING_CAP_MS = 5 * 60_000;
 // Covers a full connect plus one retry cycle before an early upload gives up.
 const UPLOAD_READY_WAIT_MS = 20_000;
 // Only healthy-channel backpressure can queue input; disconnect and control
 // loss discard it. Leave headroom beneath the bounded channel proxy.
 const MAX_PENDING_INPUT_BYTES = 1024 * 1024;
 const MAX_PENDING_INPUT_AGE_MS = 30_000;
+
+function isNotRunningFrame(data: unknown): boolean {
+  if (typeof data !== "string" || data.length > 16 * 1024) return false;
+  try {
+    const frame = JSON.parse(data);
+    return (
+      frame?.version === 1 &&
+      frame.kind === "event" &&
+      frame.event === "attach_refused" &&
+      frame.reason === "session_not_running"
+    );
+  } catch {
+    return false;
+  }
+}
 
 function newRtcSessionId(): string {
   return crypto.randomUUID();
@@ -157,6 +187,17 @@ export function useSessionSocket({
   onSnapshot,
   onSnapshotError,
 }: UseSessionSocketOptions) {
+  const run = useMemo(
+    () => ({ sessionId, host: sessionStatus?.host_id, start: sessionStatus?.started_at }),
+    [sessionId, sessionStatus?.host_id, sessionStatus?.started_at],
+  );
+  const currentRun = useRef(run);
+  currentRun.current = run;
+  const [refusedRun, setRefusedRun] = useState<typeof run | null>(null);
+  const sessionNotRunning = refusedRun === run;
+  // Set by the attach effect: a new run of the session ends the long wait.
+  const runChangedRef = useRef<(current: typeof run) => void>(() => {});
+
   const [state, setState] = useState<SocketState>("idle");
   // True after the one supported signaling protocol is negotiated.
   const [v3, setV3] = useState(false);
@@ -290,16 +331,27 @@ export function useSessionSocket({
     setQueuedInputCount(0);
     setV3(Boolean(connection));
     setDcOpen(false);
+    setRefusedRun(null);
     if (!enabled || !sessionId || !connection) {
       setState("idle");
       return;
     }
     let cancelled = false;
+    let refusedGeneration: number | undefined;
     let rtcRetryAttempts = 0;
     let rtcRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let rtcConnectTimer: ReturnType<typeof setTimeout> | null = null;
+    // The run the host last said it does not run, as the notice has it.
+    let notRunningRun: typeof run | null = null;
+    // The connection as it was when this terminal last made an attempt on it;
+    // null until it makes one on the connection as it now is.
+    let attemptedOn: { generation: string | null } | null = null;
     const isCurrentSessionGeneration = () => sessionGenerationRef.current === sessionGeneration;
     const isActiveSessionGeneration = () => !cancelled && isCurrentSessionGeneration();
+    const setNotRunning = (refused: typeof run | null) => {
+      notRunningRun = refused;
+      setRefusedRun(refused);
+    };
     const currentHandlers = () =>
       isActiveSessionGeneration() && handlersRef.current.sessionId === sessionId
         ? handlersRef.current
@@ -316,6 +368,7 @@ export function useSessionSocket({
         (expectedRtcGeneration !== undefined && rtc.rtcGeneration !== expectedRtcGeneration)
       )
         return;
+      if (rtc.rtcGeneration !== refusedGeneration) setNotRunning(null);
       clearRtcConnectTimer();
       rtcRef.current = {
         sessionId: null,
@@ -352,7 +405,9 @@ export function useSessionSocket({
         connection.getSnapshot().state !== "ready"
       )
         return;
-      const delay = Math.min(10_000, 500 * 2 ** rtcRetryAttempts++);
+      const cap =
+        notRunningRun === currentRun.current ? RTC_RETRY_NOT_RUNNING_CAP_MS : RTC_RETRY_CAP_MS;
+      const delay = Math.min(cap, RTC_RETRY_FIRST_MS * 2 ** rtcRetryAttempts++);
       setState("connecting");
       rtcRetryTimer = setTimeout(() => {
         rtcRetryTimer = null;
@@ -360,12 +415,11 @@ export function useSessionSocket({
       }, delay);
     };
     const startRtc = () => {
-      if (
-        !isActiveSessionGeneration() ||
-        rtcRef.current.ptyDc ||
-        connection.getSnapshot().state !== "ready"
-      )
+      const snapshot = connection.getSnapshot();
+      if (!isActiveSessionGeneration() || rtcRef.current.ptyDc || snapshot.state !== "ready")
         return;
+      attemptedOn = { generation: snapshot.generation };
+      const attemptedRun = currentRun.current;
       const rtcGeneration = ++rtcGenerationRef.current;
       const rtcSessionId = newRtcSessionId();
       const suffix = `${sessionId}/${viewId.current}/${rtcSessionId}`;
@@ -380,6 +434,7 @@ export function useSessionSocket({
           throw error;
         }
       } catch {
+        setNotRunning(null);
         scheduleRtcRetry();
         return;
       }
@@ -794,6 +849,14 @@ export function useSessionSocket({
       ptyDc.bufferedAmountLowThreshold = 64 * 1024;
       ptyDc.onbufferedamountlow = flushPendingInput;
 
+      // The daemon also closes the channels. Only that ordinary close drives retry.
+      const observeReply = (data: unknown) => {
+        if (!serverReady && isNotRunningFrame(data)) {
+          refusedGeneration = rtcGeneration;
+          setNotRunning(attemptedRun);
+        }
+      };
+
       const markReady = () => {
         const current = rtcRef.current;
         if (
@@ -808,6 +871,7 @@ export function useSessionSocket({
         }
         rtcRef.current = { ...current, open: true };
         clearRtcConnectTimer();
+        setNotRunning(null);
         rtcRetryAttempts = 0;
         // Only now is the upload context fully valid (channels open, server
         // ready, bootstrap done): release uploads that were waiting for it.
@@ -1047,6 +1111,7 @@ export function useSessionSocket({
       ptyDc.onmessage = (event) => {
         if (!isCurrentRtcGeneration()) return;
         const data = event.data;
+        observeReply(data);
         if (!(data instanceof ArrayBuffer) && !(data instanceof Blob)) return;
         void ptyMessages
           .enqueue(
@@ -1084,6 +1149,7 @@ export function useSessionSocket({
         ctlDc.onmessage = (event) => {
           if (!isCurrentRtcGeneration()) return;
           const data = event.data;
+          observeReply(data);
           if (
             typeof data !== "string" &&
             !(data instanceof ArrayBuffer) &&
@@ -1173,6 +1239,9 @@ export function useSessionSocket({
       setSignalingTrust(snapshot.trust);
       setConnInfo(snapshot.info ?? EMPTY_CONN_INFO);
       if (snapshot.state !== "ready") {
+        // Whatever comes back ready is a connection this terminal has not tried.
+        attemptedOn = null;
+        setNotRunning(null);
         pendingInputRef.current.clear();
         updateQueuedInputState();
         setDcOpen(false);
@@ -1182,10 +1251,29 @@ export function useSessionSocket({
       if (rtcRef.current.open) {
         setDcOpen(true);
         setState("open");
-      } else {
-        setState("connecting");
-        startRtc();
+        return;
       }
+      setState("connecting");
+      // The connection publishes often while it is ready (its round trip is in
+      // the snapshot). Only one this terminal has made no attempt on yet starts
+      // one now, with the wait from the beginning; after a failed attempt on
+      // this one, the next waits for the retry timer.
+      if (attemptedOn !== null && attemptedOn.generation === snapshot.generation) return;
+      if (rtcRetryTimer) clearTimeout(rtcRetryTimer);
+      rtcRetryTimer = null;
+      rtcRetryAttempts = 0;
+      startRtc();
+    };
+    runChangedRef.current = (current) => {
+      // A new run of the session: what the host said was about the last one.
+      if (!isActiveSessionGeneration() || notRunningRun === null || notRunningRun === current)
+        return;
+      notRunningRun = null;
+      rtcRetryAttempts = 0;
+      if (!rtcRetryTimer) return;
+      clearTimeout(rtcRetryTimer);
+      rtcRetryTimer = null;
+      startRtc();
     };
     const unsubscribe = connection.subscribe(sync);
     sync();
@@ -1207,6 +1295,7 @@ export function useSessionSocket({
     updateQueuedInputState,
     armPendingInputExpiry,
   ]);
+  useEffect(() => runChangedRef.current(run), [run]);
 
   const sendBinary = useCallback(
     (bytes: Uint8Array | string) => {
@@ -1284,14 +1373,21 @@ export function useSessionSocket({
 
   const uploadFile = useCallback(
     async (blob: Blob, options: DirectSessionUploadOptions) => {
-      if (!uploadReadyRef.current) await waitForUploadReadiness(options.signal);
-      // A caller holding this hook's return from an earlier session must not
-      // dispatch into the current session's channel — re-checked after the wait
-      // because readiness may have been restored by a successor generation.
-      if (activeSessionIdRef.current !== sessionId) {
-        throw new Error("Session upload generation changed.");
+      // A reload of the page would lose the upload: it counts as in flight
+      // (`lib/in-flight.ts`) from the call until it settles.
+      const release = holdInFlight();
+      try {
+        if (!uploadReadyRef.current) await waitForUploadReadiness(options.signal);
+        // A caller holding this hook's return from an earlier session must not
+        // dispatch into the current session's channel — re-checked after the wait
+        // because readiness may have been restored by a successor generation.
+        if (activeSessionIdRef.current !== sessionId) {
+          throw new Error("Session upload generation changed.");
+        }
+        return await uploadRef.current(blob, options);
+      } finally {
+        release();
       }
-      return uploadRef.current(blob, options);
     },
     [sessionId, waitForUploadReadiness],
   );
@@ -1302,6 +1398,7 @@ export function useSessionSocket({
       v3,
       dcOpen,
       queuedInputCount,
+      sessionNotRunning,
       connInfo,
       signedRtcRefusal,
       signalingTrust,
@@ -1314,6 +1411,7 @@ export function useSessionSocket({
       v3,
       dcOpen,
       queuedInputCount,
+      sessionNotRunning,
       connInfo,
       signedRtcRefusal,
       signalingTrust,

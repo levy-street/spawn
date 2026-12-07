@@ -1,8 +1,9 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { type AgentRestartResult, restartSessionAgent } from "@/components/launcher/agent-restart";
 import { pendingLaunches } from "@/components/launcher/pending-launch";
+import { ApiError } from "@/data/api/client";
 import { listAgents } from "@/data/api/endpoints/agents";
 import { getHost } from "@/data/api/endpoints/hosts";
 import {
@@ -22,6 +23,44 @@ import type { AgentDef } from "@/data/types/domain";
 /** Definitions change when someone edits them in Settings, not per keystroke. */
 const AGENTS_STALE_MS = 60_000;
 
+/** The server's answers for a session or a host it does not have, or that is
+ *  not this account's: `HTTPException(404, detail=...)` in
+ *  `server/spawn_server/routes/sessions.py` and `routes/hosts.py`, which
+ *  `api()` keeps as `ApiError.detail`. The browser's terminal reads the
+ *  session's the same way (#199). */
+const SESSION_NOT_FOUND = "session not found";
+const HOST_NOT_FOUND = "host not found";
+
+function answeredGone(error: unknown, detail: string): error is ApiError {
+  return error instanceof ApiError && error.status === 404 && error.detail === detail;
+}
+
+/**
+ * The server's own answer that what a lookup names does not exist, read from
+ * its first failed attempt rather than after its retry, and kept until a
+ * newer lookup succeeds. The query keeps its old data after an error, and a
+ * later failure of any other kind (its retry meeting a restarting server, a
+ * refetch on return to the app while offline) replaces the 404 it answered
+ * with something that says nothing about it: that must not bring back what
+ * the server said is gone (#200).
+ */
+function useAnsweredGone(
+  id: string,
+  query: { error: Error | null; failureReason: Error | null; dataUpdatedAt: number },
+  detail: string,
+): Error | null {
+  const kept = useRef<{ id: string; error: Error; at: number } | null>(null);
+  const answered = answeredGone(query.error, detail)
+    ? query.error
+    : answeredGone(query.failureReason, detail)
+      ? query.failureReason
+      : null;
+  if (answered) kept.current = { id, error: answered, at: query.dataUpdatedAt };
+  else if (kept.current && (kept.current.id !== id || query.dataUpdatedAt > kept.current.at))
+    kept.current = null;
+  return kept.current?.error ?? null;
+}
+
 export interface TerminalData {
   session: SessionOut | undefined;
   host: HostOut | undefined;
@@ -30,6 +69,10 @@ export interface TerminalData {
   agents: readonly AgentDef[];
   isLoading: boolean;
   error: Error | null;
+  /** The server's own answer that the session, or its host, does not exist,
+   *  kept until a newer lookup of it succeeds (`useAnsweredGone`). Null for
+   *  any other failure, which says nothing about either (#200). */
+  gone: Error | null;
   refetch: () => Promise<void>;
 }
 
@@ -76,6 +119,10 @@ export function useTerminalData(sessionId: string): TerminalData {
     queryFn: listAgents,
     staleTime: AGENTS_STALE_MS,
   });
+  const sessionGone = useAnsweredGone(sessionId, sessionQuery, SESSION_NOT_FOUND);
+  // Deleting a host deletes its sessions, but says so only for the host: the
+  // session row is not refetched, the host row is.
+  const hostGone = useAnsweredGone(hostId, hostQuery, HOST_NOT_FOUND);
 
   return {
     session: sessionQuery.data,
@@ -88,6 +135,7 @@ export function useTerminalData(sessionId: string): TerminalData {
         : hostQuery.error instanceof Error
           ? hostQuery.error
           : null,
+    gone: sessionGone ?? hostGone,
     refetch: async () => {
       const sessionResult = await sessionQuery.refetch();
       if (sessionResult.data?.host_id) await hostQuery.refetch();

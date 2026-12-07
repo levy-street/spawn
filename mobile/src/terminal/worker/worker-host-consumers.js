@@ -37,6 +37,7 @@
     if (!entry) return;
     consumers.delete(id);
     clearTimeout(entry.timer);
+    api.channelWatch?.forget(entry.dc.label);
     entry.dc.onclose = entry.dc.onerror = entry.dc.onmessage = entry.dc.onopen = null;
     entry.dc.removeEventListener("bufferedamountlow", entry.onBuffered);
     entry.dc.close();
@@ -101,7 +102,23 @@
       });
       return;
     }
-    const dc = api.state.pc.createDataChannel(`spawn.host.ctl/${id}`, { ordered: true });
+    let dc;
+    try {
+      dc = api.state.pc.createDataChannel(`spawn.host.ctl/${id}`, { ordered: true });
+    } catch {
+      post(id, {
+        type: "error",
+        code: "host_consumer_open",
+        message: "Host tool channel could not open.",
+        retryable: false,
+      });
+      // Ready, yet the WebView would not create the channel (#184): the
+      // watch replaces the peer, within its limits, once the tool has its
+      // answer. Only this call says that; anything else that throws in here
+      // is the tool's own failure, not the peer's.
+      api.channelWatch?.creationFailed();
+      return;
+    }
     const entry = {
       dc,
       queue: [],
@@ -168,10 +185,15 @@
       entry.opened = true;
       protocol.hostChannelOpened();
     };
+    // Whether a channel can still open on this peer: worker-channel-watch.js.
+    api.channelWatch?.opened(dc.label);
     dc.onmessage = ({ data }) => {
-      if (consumers.get(id) === entry) protocol.receiveHostCtl(data);
+      if (consumers.get(id) !== entry) return;
+      api.channelWatch?.answered(dc.label, true);
+      protocol.receiveHostCtl(data);
     };
     dc.onclose = dc.onerror = () => {
+      api.channelWatch?.answered(dc.label);
       // Opened and closed by the daemon before its hello: refused, which is
       // what the daemon does past its tool limit. Native decides what that
       // means; one can be a race with a channel that is still closing.

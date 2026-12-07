@@ -9,6 +9,7 @@ import {
   useBrowserDeviceRegistration,
 } from "@/lib/browser-device-registration";
 import { subscribeToBrowserHostPinChanges } from "@/lib/browser-host-pins";
+import { fetchCarriedEndorsements } from "@/lib/carried-endorsements";
 import { type DaemonConnection, SharedDaemonConnection } from "@/lib/daemon-connection";
 import { HostControlClient } from "@/lib/hostControl";
 import { resolveSignedRtcTrust } from "@/lib/signed-rtc-trust";
@@ -96,19 +97,25 @@ export function DaemonConnectionsProvider({ children }: { children: ReactNode })
                   claimedHostPublicKey: records.current.get(id)?.host_public_key ?? null,
                   isActive: () => isActive() && records.current.has(id),
                 }),
-              loadCarriedEndorsements: async () => {
-                const edges = await queryClient.fetchQuery({
-                  queryKey: ["account-endorsements", accountId],
-                  queryFn: trust.accountEndorsements,
-                  // A retry must see approval granted by another device since
-                  // the refused offer. This only fetches when negotiating.
-                  staleTime: 0,
-                });
-                return edges.map((edge) => ({ account_id: accountId, ...edge }));
-              },
+              // A retry must see approval granted by another device since the
+              // refused offer. This only fetches when negotiating.
+              loadCarriedEndorsements: () =>
+                fetchCarriedEndorsements(queryClient, accountId, trust.accountEndorsements),
             }),
           isActive,
           () => setRetired((count) => count + 1),
+          // The host list this provider polls while the tab is visible: when
+          // it last said this host is online. A stuck link is taken over only
+          // on the server's recent word that its host is there to connect to.
+          () => {
+            const state = queryClient.getQueryState<Host[]>([
+              "hosts",
+              "daemon-connections",
+              accountId,
+            ]);
+            const online = state?.data?.some((host) => host.id === id && host.status === "online");
+            return online ? (state?.dataUpdatedAt ?? 0) : 0;
+          },
         ),
       );
     }

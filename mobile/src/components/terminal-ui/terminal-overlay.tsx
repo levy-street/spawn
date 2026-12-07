@@ -138,6 +138,10 @@ export function TerminalOverlay({
   const transportRef = useRef<SessionTransport | null>(null);
   const scrollUnsubscribeRef = useRef<(() => void) | null>(null);
   const pendingLaunchUnsubscribeRef = useRef<(() => void) | null>(null);
+  // The window's foreground as its host last reported it, read when Codex
+  // refuses `--no-daemon` (`observePendingLaunchDelivery`).
+  const foregroundRef = useRef(session.foreground_command);
+  foregroundRef.current = session.foreground_command;
   const previousConnectionState = useRef<TransportState>("idle");
   const sessionUi = useSessionUiStore((state) => state.sessions[session.id]);
   const setStoredFollow = useSessionUiStore((state) => state.setFollow);
@@ -146,6 +150,16 @@ export function TerminalOverlay({
   const fontSize = sessionUi?.fontSize ?? DEFAULT_SESSION_UI.fontSize;
   const lastKnownTitle = sessionUi?.lastKnownTitle ?? null;
   const [surfaceGeneration, setSurfaceGeneration] = useState(0);
+  const run = useMemo(
+    () => ({
+      session: session.id,
+      host: host.id,
+      rowHost: session.host_id,
+      start: session.started_at,
+    }),
+    [session.id, host.id, session.host_id, session.started_at],
+  );
+  const [refusedRun, setRefusedRun] = useState<typeof run | null>(null);
   const [connectionState, setConnectionState] = useState<TransportState>("idle");
   const [connectionError, setConnectionError] = useState<TransportError | null>(null);
   const [diagnostic, setDiagnostic] = useState<WorkerDiagnostic | null>(null);
@@ -303,6 +317,8 @@ export function TerminalOverlay({
       });
       pendingLaunchUnsubscribeRef.current = attachPendingLaunchDelivery(transport, {
         initialSessionStatus: session.status,
+        hostIdentityPublicKey: host.host_public_key,
+        foreground: () => foregroundRef.current,
         onResult: (result) => {
           if (result.status === "sent") {
             updateFollow({ type: "input-sent" });
@@ -313,7 +329,7 @@ export function TerminalOverlay({
         },
       });
     },
-    [armLaunchFocus, session.status, transfers.setNotice, updateFollow],
+    [armLaunchFocus, host.host_public_key, session.status, transfers.setNotice, updateFollow],
   );
 
   const handleConnectionState = (next: TransportState): void => {
@@ -554,6 +570,7 @@ export function TerminalOverlay({
           // handles and Copy/Look Up menu; a recogniser out here swallowed it.
           <View style={styles.surface}>
             <TerminalSurface
+              onAttachResult={(notRunning) => setRefusedRun(notRunning ? run : null)}
               claimDisplay={incarnation.claimOwed}
               fontSize={fontSize}
               hostId={incarnation.hostId}
@@ -577,6 +594,7 @@ export function TerminalOverlay({
               onTitleChange={(next) => setLastKnownTitle(session.id, next)}
               onTransport={handleTransport}
               ref={surfaceRef}
+              run={`${session.host_id} ${session.started_at}`}
               sessionId={session.id}
             />
           </View>
@@ -590,9 +608,16 @@ export function TerminalOverlay({
         )}
         <UploadProgressBar ratio={transfers.progressRatio} />
         <ConnectionStateOverlay
+          notRunningNotice={
+            refusedRun === run && session.status === "running" && host.id === session.host_id
+              ? `This session is no longer running on ${host.name ?? session.host_name ?? "this host"}.`
+              : null
+          }
           awaitingApproval={awaitingApproval}
           error={connectionError}
           hasEverBeenReady={hasEverBeenReady}
+          hostId={host.id}
+          hostName={host.name}
           sharedConnectionReady={transportRef.current?.daemonState === "ready"}
           sharedConnectionUnavailable={
             transportRef.current?.daemonState !== undefined &&

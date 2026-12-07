@@ -108,6 +108,77 @@ pub fn open_or_create_private_dir_at(parent: &Dir, name: &Path) -> io::Result<Di
     Ok(dir)
 }
 
+/// Open the support leaf relative to a verified, no-follow parent. Ancestors
+/// above that parent remain the OS/user-selected log root: they may contain
+/// symlinks. Neither an existing parent nor a symlink target is chmodded.
+pub fn open_support_dir(path: &Path, create: bool) -> io::Result<Dir> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "support directory has no leaf")
+    })?;
+    if create {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(parent)?;
+    let meta = parent.metadata()?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "support parent must be owned by this user and not writable by others",
+        ));
+    }
+    let parent = Dir::from_std_file(parent);
+    if create {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        match parent.create_dir_with(name, &builder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let dir = parent.open_dir_nofollow(name)?;
+    let file = dir.into_std_file();
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "support directory must be owned by this user",
+        ));
+    }
+    // cap-std may use O_PATH on Linux. Open dot through the pinned capability
+    // for fchmod, not through the ambient path that could now name a symlink.
+    let dir = Dir::from_std_file(file);
+    if create {
+        let opened = dir.open_with(
+            ".",
+            cap_std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW),
+        )?;
+        opened.set_permissions(cap_std::fs::Permissions::from_mode(0o700))?;
+    } else if meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "support directory is accessible by others",
+        ));
+    }
+    Ok(dir)
+}
+
 pub fn create_private_file_new(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -345,6 +416,53 @@ pub fn open_url(url: &str) -> io::Result<()> {
     }
 }
 
+/// Child `pid`'s exit, if it has exited, observed without reaping it. Until
+/// its parent waits for it, its id — and so the id of a process group it
+/// leads — is not handed to any other process.
+pub fn exited_unreaped(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
+    use nix::libc;
+
+    // SAFETY: an all-zero `siginfo_t` is a valid value of it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: `info` is a live, writable `siginfo_t` for the whole call, and
+    // `waitid` writes nothing else.
+    if unsafe { libc::waitid(libc::P_PID, pid, &mut info, options) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `info` is what `waitid` wrote for a child's exit, or the zeroes
+    // it was given when that child has not exited.
+    #[cfg(target_os = "linux")]
+    let (from, code, status) = unsafe { (info.si_pid(), info.si_code, info.si_status()) };
+    #[cfg(not(target_os = "linux"))]
+    let (from, code, status) = (info.si_pid, info.si_code, info.si_status);
+    if from == 0 {
+        return Ok(None);
+    }
+    Ok(exit_from_child_code(code, status))
+}
+
+/// The exit `waitid` reported as `si_code` and `si_status`, as the status
+/// `wait` would give: the exit code in the second byte, or the signal, with
+/// the core flag when it dumped one. Any other code — stopped, continued,
+/// trapped, which macOS has reported even when only exits were asked for —
+/// is a child that has not exited.
+fn exit_from_child_code(
+    code: nix::libc::c_int,
+    status: nix::libc::c_int,
+) -> Option<std::process::ExitStatus> {
+    use nix::libc;
+    use std::os::unix::process::ExitStatusExt;
+
+    let raw = match code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        libc::CLD_KILLED => status,
+        libc::CLD_DUMPED => status | 0x80,
+        _ => return None,
+    };
+    Some(std::process::ExitStatus::from_raw(raw))
+}
+
 pub fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -457,4 +575,31 @@ pub fn raise_open_file_limit(target: u64) -> io::Result<super::OpenFileLimit> {
         maximum: limit.maximum,
         refused,
     })
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::exit_from_child_code;
+    use nix::libc;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn only_an_exit_or_a_death_by_signal_is_an_exit() {
+        let exited = exit_from_child_code(libc::CLD_EXITED, 3).unwrap();
+        assert_eq!(exited.code(), Some(3));
+        let clean = exit_from_child_code(libc::CLD_EXITED, 0).unwrap();
+        assert!(clean.success());
+        let killed = exit_from_child_code(libc::CLD_KILLED, libc::SIGKILL).unwrap();
+        assert_eq!(killed.signal(), Some(libc::SIGKILL));
+        assert!(!killed.core_dumped());
+        let dumped = exit_from_child_code(libc::CLD_DUMPED, libc::SIGSEGV).unwrap();
+        assert_eq!(dumped.signal(), Some(libc::SIGSEGV));
+        assert!(dumped.core_dumped());
+        for not_yet in [libc::CLD_STOPPED, libc::CLD_CONTINUED, libc::CLD_TRAPPED, 0] {
+            assert!(
+                exit_from_child_code(not_yet, libc::SIGSTOP).is_none(),
+                "si_code {not_yet} read as an exit"
+            );
+        }
+    }
 }

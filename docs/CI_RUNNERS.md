@@ -16,7 +16,7 @@ own existing quota and signing credentials.
 | --- | --- |
 | Full Linux suite, isolated canary and acceptance coordination | Ubuntu 24.04 |
 | Linux release-profile binaries | Ubuntu 22.04 x86-64 and native ARM64 |
-| Darwin daemon and signed desktop builds | macOS 14 |
+| Darwin daemon and signed desktop builds | macOS 15 (the macOS 14 image was retired 2026-11-02) |
 | iOS simulator acceptance | macOS 15 |
 | Android emulator acceptance | Ubuntu 24.04 with KVM |
 | Windows daemon, desktop tests and unsigned packaging | windows-latest |
@@ -45,6 +45,19 @@ networkless disposable VM for actual systemd-user behavior. Android headroom
 checks may reclaim only approved unused tools on a verified hosted Ubuntu
 24.04 machine. Native fixture credentials and the disposable app are excluded
 from uploaded evidence. No production services are used by these fixtures.
+
+The Android acceptance build restores Gradle's downloaded dependency files and
+metadata and its wrapper distribution before compiling. The key is
+`mobile/package-lock.json`, because the generated `android/` project does not
+exist at checkout; a changed lockfile starts from the most recently saved set.
+Gradle's lock and `gc.properties` files, transforms, compiled scripts and build
+cache are not cached, so every APK is still built from the exact candidate. A
+successful build that did not restore its exact key saves the set before the
+emulator space is reclaimed. Runs on master, release acceptance among them,
+save caches every branch can restore; a pull request's cache serves only that
+pull request. If Gradle's output shows a package host refusing with HTTP 429,
+the build starts again in a new directory after about one and then three
+minutes, three attempts at most; any other failure fails at once.
 
 Release signing environments remain restricted to master. The rolling
 prebuilt release and deployment workflows publish or deploy and must not be

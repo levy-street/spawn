@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 
+import pytest
 import pytest_asyncio
 
 # Configure environment BEFORE app modules are imported.
@@ -38,6 +39,11 @@ from spawn_server.ws.broker import get_broker  # noqa: E402
 
 # Force the cached settings to re-read env on each session.
 get_settings.cache_clear()  # type: ignore[attr-defined]
+
+
+@pytest.fixture
+def inprocess_pubsub(monkeypatch):
+    monkeypatch.setattr(get_settings(), "use_inprocess_pubsub", True)
 
 
 @pytest_asyncio.fixture

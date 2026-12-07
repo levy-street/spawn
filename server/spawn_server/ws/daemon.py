@@ -39,7 +39,7 @@ from .alerts import (
     is_shell_command,
     session_died_payload,
 )
-from .broker import DaemonConn, RtcSessionBinding, get_broker
+from .broker import RTC_BINDING_REFUSED_CAPACITY, DaemonConn, RtcSessionBinding, get_broker
 from .close_codes import (
     WS_CLOSE_CONSISTENCY,
     WS_CLOSE_CONTENT_FORBIDDEN,
@@ -49,11 +49,13 @@ from .close_codes import (
     WS_CLOSE_SUPERSEDED,
 )
 from .host_signal import (
+    DAEMON_RTC_STATUS_CODES,
     HOST_CONTROL_PROTOCOL,
     HOST_DAEMON_PRESENCE_TTL_SECONDS,
     HOST_RTC_SESSION_TTL_SECONDS,
     HOST_RTC_STATUS_ALLOWLIST,
     RTC_BINDING_ORPHAN_GRACE_SECONDS,
+    RTC_STATUS_CODE_CAPACITY,
     RTC_TERMINAL_STATUSES,
     HostOwnerRevocation,
     HostPresenceOwner,
@@ -320,22 +322,27 @@ async def _prepare_host_activation(
         # daemon clears a stale mismatch rather than inheriting it.
         "worker_mismatch": registration.get("worker_mismatch") is True,
     }
+    if "supports_support_log" in registration:
+        values["support_log_capable"] = registration["supports_support_log"]
     if current.daemon_connection_id is not None and current.daemon_connection_id != connection_id:
         values["last_disconnect_at"] = _utcnow()
         values["last_disconnect_reason"] = "superseded"
-    if current.update_state == "updating":
-        if daemon_tree is not None and daemon_tree == current.update_tree:
-            values.update(
-                update_state=None,
-                update_tree=None,
-                update_error=None,
-                update_requested_at=None,
-            )
-        else:
-            values.update(
-                update_state="failed",
-                update_error="restarted on the previous binary",
-            )
+    if daemon_tree is not None and daemon_tree == current.update_tree:
+        # The daemon runs the tree it was offered, so the update is settled
+        # whatever the row says (#191): a daemon still downloading reconnects
+        # on its old tree when the release restarts the server, which marks
+        # the update failed below, and then registers on the new tree.
+        values.update(
+            update_state=None,
+            update_tree=None,
+            update_error=None,
+            update_requested_at=None,
+        )
+    elif current.update_state == "updating":
+        values.update(
+            update_state="failed",
+            update_error="restarted on the previous binary",
+        )
     for field in ("os", "arch", "version"):
         value = registration.get(field)
         if isinstance(value, str) and value:
@@ -484,25 +491,57 @@ async def _handle_pin_adoption_result(
         return None
 
     known = False
+    recorded_reason: str | None = None
     async with _bounded_host_ownership_session() as session:
         pin = await session.get(HostBrowserPin, (conn.host_id, browser_device_id))
         if pin is not None:
             known = True
             if failed:
                 pin.delivered_at = None
-                pin.undelivered_reason = str(reason)
+                if not _nack_keeps_rejection(pin.undelivered_reason, str(reason)):
+                    pin.undelivered_reason = str(reason)
             else:
                 pin.delivered_at = _utcnow()
                 pin.undelivered_reason = None
+            recorded_reason = pin.undelivered_reason
             await session.commit()
     # An unknown device id carries no authority and produces no observable
     # account event. This also makes a late nack after revocation harmless.
+    # The event names the reason the row now carries, so a toast never says
+    # something other than what the host's page shows.
     if known and failed:
         await publish_trust_event(
             conn.user_id,
-            pin_undelivered_payload(conn.host_id, browser_device_id, str(reason)),
+            pin_undelivered_payload(conn.host_id, browser_device_id, str(recorded_reason)),
         )
     return True
+
+
+def _nack_keeps_rejection(stored: str | None, incoming: str) -> bool:
+    """Whether a nack must leave a stored ``invalid_chain`` in place (#138).
+
+    The rule: a nack's reason replaces the stored one, except that ``other``
+    never replaces ``invalid_chain``.
+
+    ``invalid_chain`` is the daemon's verdict that it checked this approval
+    and could not verify it; both frontends count such a pin as nothing.
+    ``other`` is what the daemon sends for EVERY pin it was proposed when its
+    whole reconcile could not run (``daemon/src/run.rs``), so it says nothing
+    about this pin — and both frontends count ``other`` as the account's
+    approval, merely unconfirmed. Since every push re-proposes every live pin,
+    letting a failed run relabel a rejection would make a device approved only
+    through a rejected pin read as approved again while the daemon still
+    refuses it.
+
+    A stored rejection is cleared only by an answer that looked at the
+    approval again: an ack (``host.pin_adopted``: the daemon holds the pin) or
+    ``pin_limit`` (sent only after the signature verified). ``other`` can also
+    mean the key is already pinned under another id, which is decided after
+    verification; keeping the rejection then errs toward asking for approval,
+    never toward reading as approved.
+    """
+
+    return stored == "invalid_chain" and incoming == "other"
 
 
 async def _configure_activation_timeouts(session: AsyncSession) -> None:
@@ -1713,7 +1752,7 @@ async def _process_host_rtc_signal(
                 return True
             await _bounded_send_text(conn, signal)
             return True
-        registered = await broker.register_rtc_session(
+        refusal = await broker.try_register_rtc_session(
             session_id,
             remote_browser,
             daemon=conn,
@@ -1725,21 +1764,21 @@ async def _process_host_rtc_signal(
             signed_signal=signed_signal,
             ttl_seconds=HOST_RTC_SESSION_TTL_SECONDS,
         )
-        if not registered:
+        if refusal is not None:
+            refused: dict[str, object] = {
+                "type": "rtc.status",
+                "session_id": session_id,
+                "scope_type": "host",
+                "scope_id": conn.host_id,
+                "protocol": HOST_CONTROL_PROTOCOL,
+                "protocol_version": protocol_version,
+                "binding_nonce": binding_nonce,
+                "status": "failed",
+            }
+            if refusal == RTC_BINDING_REFUSED_CAPACITY:
+                refused["code"] = RTC_STATUS_CODE_CAPACITY
             try:
-                await _bounded_send_text(
-                    remote_browser,
-                    {
-                        "type": "rtc.status",
-                        "session_id": session_id,
-                        "scope_type": "host",
-                        "scope_id": conn.host_id,
-                        "protocol": HOST_CONTROL_PROTOCOL,
-                        "protocol_version": protocol_version,
-                        "binding_nonce": binding_nonce,
-                        "status": "failed",
-                    },
-                )
+                await _bounded_send_text(remote_browser, refused)
             except Exception:
                 await _close_daemon_consistency_failure(conn)
                 return False
@@ -2162,7 +2201,12 @@ def _schedule_daemon_orphan_expiry(binding: RtcSessionBinding) -> None:
             side="daemon",
         )
         if expired is not None:
-            await _send_server_binding_status(expired, "unavailable")
+            # From the daemon that holds the binding now. A binding carried
+            # over by a re-registration (`rebound`) is that daemon's, and the
+            # browser's pump takes statuses only from the binding's current
+            # owner: one sent as the owner the binding was made under is
+            # dropped there, and the device keeps a peer nobody will answer.
+            await _send_server_binding_status(expired, "unavailable", owner=expired.daemon)
 
     task = asyncio.create_task(expire())
     _daemon_orphan_expiry_tasks.add(task)
@@ -2278,6 +2322,13 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                     conn.supports_device_connections = (
                         obj.get("supports_device_connections") is True
                     )
+                    app = websocket.scope.get("app")
+                    pump = getattr(app.state, "support_log_pump", None) if app else None
+                    if pump is None:
+                        obj.pop("supports_support_log", None)
+                    else:
+                        conn.supports_support_log = obj.get("supports_support_log") is True
+                        obj["supports_support_log"] = conn.supports_support_log
                     live_bindings = _validated_live_bindings(obj.get("live_bindings"))
                     # Reserve a durable generation without touching the active
                     # database or Redis owner. Only the later CAS promotion is
@@ -2416,6 +2467,9 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                         if conn.keeps_peers_across_reconnect:
                             await _reconcile_live_bindings(conn, live_bindings)
                         await _auto_update_after_registration(conn)
+                        if conn.supports_support_log:
+                            conn.support_registration_complete = True
+                            pump.wake.set()
                     if not registration_accepted:
                         async with _bounded_host_ownership_session() as session:
                             await _mark_host_offline_if_owner(session, host.id, conn.id, generation)
@@ -2980,6 +3034,11 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                         message = obj.get("message")
                         if isinstance(message, str):
                             payload["message"] = message[:256]
+                        # Why, as one word from the fixed list; anything else
+                        # is left behind.
+                        code = obj.get("code")
+                        if isinstance(code, str) and code in DAEMON_RTC_STATUS_CODES:
+                            payload["code"] = code
                         payload.update(
                             {
                                 "scope_type": binding.scope_type,
@@ -3078,7 +3137,8 @@ async def daemon_ws(websocket: WebSocket, token: str | None = Query(default=None
                 grace_seconds=RTC_BINDING_ORPHAN_GRACE_SECONDS,
             )
             for binding in orphaned:
-                await _send_server_binding_status(binding, "signalling_lost")
+                # As its current owner: see `_schedule_daemon_orphan_expiry`.
+                await _send_server_binding_status(binding, "signalling_lost", owner=conn)
                 _schedule_daemon_orphan_expiry(binding)
         else:
             await _revoke_host_rtc_sessions(conn)

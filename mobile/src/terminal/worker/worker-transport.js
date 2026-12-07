@@ -162,9 +162,16 @@
 
   async function startPeer(message) {
     if (state.mode !== "host") throw new Error("Terminal views attach to the daemon connection.");
+    // The session native asked for last, kept or not: a connected peer stays
+    // through a `connect` that does not force a rebuild, under its own older
+    // session, and native compares what this worker asks of it with this one
+    // (worker-channel-watch.js).
+    state.connectRtcSessionId = message.rtcSessionId;
     if (state.pc?.connectionState === "connected" && message.forceRebuild !== true) return;
     if (state.pc && state.rtcSessionId === message.rtcSessionId) return;
-    teardown(false);
+    // A peer replaced because no channel opened on it tells the server and
+    // daemon its binding is closed; any other replacement's binding is gone.
+    teardown(message.closePrevious === true);
     state.stopped = false;
     state.rtcSessionId = message.rtcSessionId;
     state.bindingNonce = message.bindingNonce;
@@ -193,6 +200,8 @@
     };
     pc.onconnectionstatechange = () => {
       if (pc !== state.pc) return;
+      // What the channel watch was waiting on belonged to the readiness that ended.
+      if (pc.connectionState !== "connected") api.channelWatch?.reset();
       if (["failed", "disconnected"].includes(pc.connectionState)) {
         api.post({ type: "state", state: "connecting" });
       }
@@ -312,6 +321,7 @@
   }
 
   function teardown(sendClose) {
+    api.channelWatch?.reset();
     api.resetHostGeneration?.();
     api.closeHostConsumers?.();
     api.closePairChannels?.();

@@ -156,6 +156,26 @@ so if the manifest still holds a build speaking the old name, every daemon in
 the field spends its retry loop downloading a build that is refused just the
 same.
 
+A browser tab left open across releases also reloads itself, and that is not
+a forced update. A page that has known for six hours that the server's web
+build is not its own, has been hidden for five minutes and has nothing of its
+own in flight (an upload, a download, a preview, a launch waiting to be typed,
+an unanswered change, an open dialog or typed text) reloads after a random
+wait of up to five minutes and a fresh check (`web/src/lib/quiet-reload.ts`),
+so old page code does not outlive its fixes for days. The page that reloads
+is never one a person is looking at, and its screen is never taken: shown, it
+gets the ordinary dialog instead. Another tab of the same browser can notice
+it. When the reloading page owns a host's connection for the browser, the
+other tabs lose that connection for one fresh connect, and their terminals
+reattach on their own. Two things bound that: such a page counts as busy
+while any tab's channel on its connection has carried data in the last 30
+seconds, so a transfer that keeps moving is not cut (one that sits silent
+for longer than that still can be), and it waits 10 to 15 minutes where
+the others wait up to five, so the stale tabs that own nothing reload first
+and the connection usually passes to a tab already on the new code or one
+a person is looking at: one drop, not one per stale tab. A protocol bump
+remains the only forced update.
+
 ## Signed daemon releases
 
 Every daemon release has two public metadata files:
@@ -409,6 +429,61 @@ protection is the one guarantee the counter exists to give, so it is not the
 server's to waive. Use the override only when the older signed release is the
 intended recovery; it does not permit unsigned updates.
 
+**How a daemon hears of a release.** The server offers the active daemon
+release in two ways. A daemon that registers is offered it straight away. A
+daemon that is already connected is offered a release within about 15 seconds
+of that release becoming active, longer when the first read of a new release
+hashes its binaries, and then in turn: about two seconds for each host offered
+before it, and up to about five seconds for each host before it that is due but
+does not answer (the gap and the ping). The server reads the active manifest
+every 15 seconds, and when the release changes it pings each connected daemon
+that is behind and makes the same offer to each one that answers within two
+seconds, one host at a time with two seconds between offers. A daemon that does
+not answer is offered nothing, nothing is recorded for it, and its next
+registration offers the release. The second way exists because a deploy
+restarts the server before it activates the new prebuilt snapshot, so every
+daemon registers again while the previous release is still active. Both ways
+skip a host that is already on the release, cannot update itself, or failed to
+update to this release. The second way also skips a host that is updating.
+Registration does not: when a host the server marked updating registers again
+on its old build, registration records that update as failed, "restarted on the
+previous binary", whether or not any update result arrived. That is how an
+update ends when the machine sleeps or loses its network during the download;
+the ping covers only an offer sent into a connection that is already dead. The
+second way tries such an interrupted update again (issue #170): once the
+daemon's connection has stayed registered for sixteen minutes and the host's
+last offer is at least an hour old, it pings the daemon and, if the host's row
+is still exactly as it read it, clears that failure and makes the same offer.
+An earlier attempt on the machine can take about fifteen and a half minutes of
+the daemon's awake time (two manifest fetches of up to five minutes each, the
+downloads capped at five, two fifteen-second version checks); sixteen minutes
+is longer than that. Registration leaves a failed row's update fields alone, so
+the failure may have been recorded on any earlier connection, and the first
+deploy of this retry also retries every host already stored with that failure
+for the active release, once its connection has been up for sixteen minutes
+and its last offer is an hour old. The second way retries a host once per
+connection, at most once an hour (the hour is read from the host's row, so a
+server restart does not shorten it), at most three times per host and daemon
+tree while the server runs, one host at a time, and never during a release
+pass. Until then the owner's SPAWN D apps show the update as failed; then as
+updating, and as current once the new build registers. A retry that still
+finds the daemon busy with an earlier attempt leaves "precondition: busy"
+stored, which the second way never retries: unless that earlier attempt brings
+the new build up, the owner's Try again or the next release clears it. Any
+other failure for a release, such as a verify error or a health revert that the
+daemon reported in its own words, and an interrupted update that has used its
+three retries, are not offered to the host again until its owner chooses Try
+again or a newer release is published. Registration's repair of a mismatched
+worker pair is the exception to the skips: it is offered whatever the host's
+update state. The second way also leaves a host with a mismatched worker pair
+to registration, which repairs it, and never retries one. It offers nothing
+while the manifest is unreadable, and makes no pass for a release it has
+already seen or one with a lower counter than one it has seen; a retry only
+repeats, for the active release, an offer already made to that host.
+`SPAWN_DAEMON_AUTO_UPDATE=false` stops both ways, except that repair.
+`SPAWN_DAEMON_RELEASE_OFFERS=false` stops only the second, its retries
+included. `server/CLAUDE.md` ("Daemon release offers") has the details.
+
 ### Proving the updater
 
 The repeatable local updater proof has three CI scripts, all run by
@@ -478,7 +553,7 @@ question about **which tree changed**, because that is what the identities at
 | --- | --- | --- |
 | `daemon/` | signed prebuilts for every target | `prebuilt.yml` builds on a master push; **you** sign the manifest, via `deploy-prod.sh` |
 | `desktop/` | a signed, notarized app per platform | `desktop.yml` builds on a master push; **you** sign the payloads and write `latest.json` |
-| `mobile/` | an EAS OTA on the matching channel | `deploy-prod.sh`, during the deploy |
+| `mobile/` | an EAS OTA on the matching channel, when the native shell still fits; otherwise a store build for each platform that no longer fits | `deploy-prod.sh`, during the deploy; a store build only ever by a person, via `mobile-store-recovery.yml` |
 | `server/`, `web/` | a deploy | `deploy-prod.sh` |
 | a protocol name | all of the above, in the order below | see "The wire protocols" |
 
@@ -506,6 +581,65 @@ enough. Differing ones mean a store build is owed — and shipping the OTA alone
 would either be refused by every install or, worse, hand them JavaScript that
 calls native code their shell does not have. Most releases do not need one;
 this is how a release knows it is one of the ones that does.
+
+It is asked **per platform**, each against that platform's last finished
+production build, because a store build is per platform. The two fingerprints
+differ only in platform-specific native inputs: each native module's code and
+autolinking for that platform, and that platform's own icon, splash and
+service files. Everything else goes into both: the whole app config (its `ios`
+and `android` sections alike), config plugin code, `mobile/package.json`
+scripts, `mobile/.gitignore`, all of `eas.json` and `patches/`. So only a
+native module or asset change can owe one platform alone; a config, `eas.json`
+or patch change reads yes on both, and building only one leaves the other at
+yes, stopping every later release that changes `mobile/` until it is built.
+The plan reports `mobile_native_ios` and `mobile_native_android`
+(yes/no/unknown, each with a reason naming the build and, for a yes, the
+fingerprint sources that differ); `mobile_native_build` is yes if either is,
+else unknown if either is.
+
+It also reports `mobile_runtime`, the runtime version an update of this tree
+would carry (from `mobile/app.json`), and `mobile_native_ios_runtime` /
+`mobile_native_android_runtime`, the runtime of each platform's last build.
+`runtimeVersion` uses the `appVersion` policy, so a runtime is the `expo.version`
+in `mobile/app.json` of the commit an update was published from or a build was
+made from; read the current value there. Nothing bumps it automatically, so
+every build made since the last bump shares one runtime, and every installed
+app on a runtime receives every update published for it. See the runtime
+warning in "The phone" before building.
+
+The fingerprint hashes the whole evaluated app config, `extra` included, and
+`app.config.ts` stamps two values there that are not native: `extra.mobileTree`
+(the commit's mobile tree hash, which every change under `mobile/` moves) and
+`extra.apiUrl` (from the build profile's `env`). A build hashed both as they
+were for its own commit and profile, so the plan evaluates the candidate with
+that build's tree stamp and its production profile `env`, and ignores any
+`EXPO_PUBLIC_*` inherited from the shell. Comparing with any other values makes
+a test or doc change read as a new native shell — which is how, until
+2026-11-15, every release touching `mobile/` built and submitted both stores.
+A build made from the candidate's own mobile tree matches without asking EAS.
+An EAS environment variable added for `production` builds would need the same
+treatment, or every comparison reads yes.
+
+What the release does with the answer:
+
+| `mobile_native_build` | the phone OTA | store builds | the release |
+| --- | --- | --- | --- |
+| `no` | published by `deploy-prod.sh` | none | succeeds |
+| `yes` | withheld (`SPAWN_DEPLOY_MOBILE=0`) | none started; the platforms that no longer fit are named | deploys server/web/daemon, then fails at **require the owed store builds** |
+| `unknown` | withheld | none | deploys server/web/daemon, then fails at **require the owed store builds** |
+
+A store build is never started by a push. Each one costs EAS build credit and
+half an hour per platform, and whether a native change should ship to the
+stores at all is a decision, so a person starts it: see "Recover native store
+builds after deployment" below. Unknown is never read as either answer: the
+update is held back because nothing proved it fits, and no build is started
+because nothing proved one is owed. The failing job's summary names the next
+step for both cases, with commands pinned to that run's commit and baseline.
+
+After a withheld update, `scripts/verify-release.sh` reports `mobile.tree` as
+not matching: u.expo.dev still serves the previous update. That is expected
+until an update for this tree is published; a store build alone does not change
+what it serves. Hand it off with `--skip-mobile` meanwhile.
 
 Three of those rows say "you", and that is not an omission to be automated
 away later. **The offline keys never enter CI** — the Ed25519 daemon release
@@ -545,8 +679,11 @@ The native jobs build disposable locally signed Release apps containing a test-o
 driver around the real app transport and WebViews. A private UDP TURN path
 proves actual packet loss and outage. The canary runs baseline holdback,
 candidate soak, live update/recovery and failed-start rollback with real
-worker-owned sessions. See `docs/DEVICE_CONNECTIONS.md` and
-`docs/CONNECTION_CANARY.md` for the assertions and limitations. This gate uses
+worker-owned sessions. See `docs/DEVICE_CONNECTIONS.md`,
+`docs/NATIVE_ACCEPTANCE.md` and `docs/CONNECTION_CANARY.md` for the assertions
+and limitations. The native runner and its CI-only tools live in
+`scripts/native-acceptance/`, so changing them owes no phone update; what enters
+the test app's build (`mobile/e2e/`) is part of the `mobile/` tree. This gate uses
 isolated hosts and simulator/emulator evidence; it does not claim a physical
 radio handover test or a selective rollout to production users.
 
@@ -573,24 +710,44 @@ candidate rather than inferring that all release steps completed.
 scripts/deploy-prod.sh <ssh-host> --resume --acceptance-evidence /path/to/original/acceptance.json
 ```
 
+A deploy run by hand, this retry included, publishes **no** mobile OTA: the
+update goes out only with `SPAWN_DEPLOY_MOBILE=1`. Set it only if the original
+release plan for this candidate said `mobile_native_build=no`; the workflow
+sets it from that plan. Otherwise the deploy prints the publish command and
+that condition, and publishes nothing.
+
 The release workflow passes `--resume` with its own acceptance artifact. Use
-**Re-run failed jobs** to retain that run's original plan and evidence. Starting
-a fresh workflow recalculates the plan from production and cannot reconstruct
-an earlier unfinished mobile release; use the explicit retry above when the
-original workflow is unavailable. Resume does not authorize a newer commit:
+**Re-run failed jobs** to retain that run's original plan and evidence. Never
+use **Re-run all jobs** on a release that has deployed: it plans again from
+production, where its candidate is now the baseline, so it reads the mobile
+tree as unchanged, turns green without the withheld update, and leaves nothing
+for store recovery to bind to. Starting a fresh workflow recalculates the plan
+from production and cannot reconstruct an earlier unfinished mobile release;
+use the explicit retry above when the original workflow is unavailable. Resume does not authorize a newer commit:
 if master has advanced, select and push an exact-candidate recovery branch and
 use the existing explicit `--allow-branch` procedure.
 
 #### Recover native store builds after deployment
 
-Store jobs use an explicit status condition plus successful plan/deployment
-requirements. Otherwise GitHub's implicit `success()` can skip them when an
-optional ancestor, such as an unchanged daemon's prebuilt job, was skipped.
-A final store-result check fails a release that owed native builds but did not
-complete that job. This does not make a successful OTA proof of store delivery.
+This is the only way a store build starts from CI. `release.yml` has no store
+build job: when its plan says `mobile_native_build=yes`, the deploy withholds
+the OTA and the release fails at **require the owed store builds**, whose
+summary names the platforms whose fingerprint no longer matches and the exact
+commands below. That job uses an explicit `!cancelled()` condition, so it
+reports even when an optional ancestor was skipped or the deploy failed. Build
+only the platforms it names, and only if the native change is meant to ship on
+the runtime shown there (see the runtime warning in "The phone": a build that
+keeps the installed apps' runtime lets the next JavaScript-only release reach
+every one of them). A platform left unbuilt stays at yes and stops every later
+release that changes `mobile/`.
 
-If the server/web/OTA deployment succeeded but store builds were skipped or
-failed, use the original release run, not a freshly calculated release plan:
+Dispatch one operation at a time, each after the previous run has finished,
+and only while no release run is queued. Recovery shares the `release`
+concurrency group, and a newly queued run cancels any run already waiting in
+it — a pending master release included.
+
+Once the server/web deployment of that run has succeeded, start from the
+original release run, not a freshly calculated release plan:
 
 ```bash
 gh workflow run mobile-store-recovery.yml --ref master \
@@ -665,6 +822,15 @@ flat directory as the fallback until the pointer is installed. Previous
 generations and abandoned stages are retained for recovery; this script does
 not garbage-collect them. Rollback must select a complete compatible generation,
 not copy individual binaries across generations.
+
+Connected daemons are offered a release within about 15 seconds of it becoming
+active ("How a daemon hears of a release"), which can be before the deploy has
+finished checking the public manifest. So if that check fails, connected hosts
+may already have tried the update and recorded a failure for that release, and
+the server does not offer it to them again by itself. After the fault is
+fixed, their owners can retry with Try again in the host's update dialog;
+other hosts get the release at their next registration. Restoring an older release makes the
+server offer connected daemons nothing, because its counter is lower.
 
 It is **armed**, as of 2026-08-31. What that means, precisely, is worth stating
 once rather than rediscovering during an incident.
@@ -764,7 +930,12 @@ And it checks its own work:
   rollback command. (`scripts/health-check.sh` on the host's timer walks the
   same paths between deploys.)
 - after prebuilt publication, `/api/release` must report the new full server
-  commit and the new daemon tree; this proves the manifest became live
+  commit and the new daemon tree; this proves the manifest became live. The
+  daemons that registered again after the restart, while the previous release
+  was still active, are offered the new one within about 15 seconds of it
+  becoming active (longer while its binaries are first hashed), then about two
+  seconds per host offered and up to about five per host that is due but does
+  not answer ("How a daemon hears of a release")
 
 The daemon gate compares the target tree to the manifest currently on the host
 before any production mutation. `SPAWN_DEPLOY_PREBUILTS=0` is the explicit
@@ -812,11 +983,22 @@ the harder failure to notice.
 
 ## The phone
 
-The deploy script does not touch the phone. The installed app keeps running
-whatever JavaScript it was built with, so a release that stops at the deploy
-leaves the two frontends on different versions of the same feature.
-
-Push the matching update in the same release:
+The installed app keeps running whatever JavaScript it was built with, so a
+release that stops at the deploy leaves the two frontends on different versions
+of the same feature. `deploy-prod.sh` therefore publishes the matching update
+itself, last, when `mobile/` changed, through the script below — but only with
+`SPAWN_DEPLOY_MOBILE=1`, which the release workflow sets when its plan proved
+the native shell still fits (`mobile_native_build=no`). Unset, as in any
+deploy run by hand, it prints the command and that condition instead. Run it
+by hand only after that question has been answered no for the commit you
+publish, as in release checklist step 7: in a clean clone or worktree,
+`git fetch origin && git checkout -B master <deployed commit>`, `npm ci` in
+`mobile/` (the fingerprint finds native modules through `node_modules`), the
+plan, then the script from that same checkout. The script publishes the
+checked-out master's tree and passes its unpushed-commit check because that
+commit is on `origin/master`, so this publishes exactly the deployed commit
+even when `origin/master` has moved on. Never publish from another master,
+stale or newer:
 
 ```bash
 scripts/update-mobile-prod.sh -m "<same summary as the deploy>"
@@ -859,10 +1041,38 @@ alters the native layer needs a real build instead:
 - bumping `version` in `app.json` — `runtimeVersion` follows `appVersion`, so a
   version bump orphans every install from further updates until they rebuild
 
+A real build is always started by a person, one platform at a time, and only
+for a platform whose fingerprint no longer matches its last production build:
+`release.yml` never starts one (see "The master pipeline" above). After a
+release that stopped at **require the owed store builds**, use
+`mobile-store-recovery.yml` with that run. Without such a run (for example
+after an `unknown` that you answered yes by hand), build from a clean checkout
+of the commit the release deployed:
+
 ```bash
 cd mobile && EXPO_NO_CAPABILITY_SYNC=1 \
   eas build -p ios -e production --non-interactive --auto-submit
 ```
+
+**The runtime warning.** `runtimeVersion` uses the `appVersion` policy: a
+build's runtime is the `expo.version` in `mobile/app.json` at the commit it was
+built from, and nothing bumps it automatically, so every build made since the
+last bump shares one runtime. Read the current value in `mobile/app.json`; the
+plan prints it as `mobile_runtime` and each last build's as
+`mobile_native_ios_runtime` / `mobile_native_android_runtime`. Every installed
+app on a runtime receives every update published for it. Store builds go to
+TestFlight and Play internal testing, not to the public, and the plan compares
+only against the newest production build of each platform. So: a native module
+is added along with JavaScript that uses it; the release says yes; both
+platforms are built without a version bump, on the runtime the installed apps
+already have. The next release that changes only JavaScript matches those new
+builds, reads no, and publishes an update to every app on that runtime — the
+public ones without the module included — and they crash at launch. If the new
+JavaScript cannot run on the app people already have, do not build from that
+release: bump `expo.version` in `mobile/app.json` first and build from the
+release of that commit, which gives the new shell its own runtime. The plan
+reports `mobile_runtime` and each build's runtime, and the stop summary says
+which case applies.
 
 Credentials live on EAS — distribution certificate, provisioning profile, APNs
 key, and the App Store Connect key for submissions — so this needs no Apple
@@ -1533,6 +1743,30 @@ Migrations run before the new server starts, so a release is safe only when the
 old code tolerates the new schema. Add columns and backfill in one release,
 then start depending on them in the next.
 
+The support log storage migration (0072) adds two tables and the
+default-false `hosts.support_log_capable` column. Old server code tolerates all
+three additions. Leave `SPAWN_SUPPORT_LOG_DIR` unset to keep support logs off.
+To switch them on, create an empty private directory (mode 0700) on local
+disk outside the checkout and database backups. Set `SPAWN_SUPPORT_LOG_DIR` to
+its absolute path and restart the server. The launch command stays as it is,
+on uvicorn's default websocket implementation; issue #197 records why support
+logs need no other.
+At startup a worker checks the directory's locking
+and writing. A failure logs one error and keeps storage
+off for that lifespan. The apps still need to sign the owner's statement before
+collection is possible. Read the support log section of `docs/TRUST.md` before
+enabling this storage. The spawnd.dev deployment has had this storage on since
+2026-12-01 (directory `/var/lib/spawn-support-logs`, set in the host's
+`server/.env`, which is not in this repository); a rebuilt host needs the
+directory and the setting again.
+
+With the server's settings, run `python -m spawn_server.support_log_cli accounts`
+from the server directory to see accounts with sharing on. Use `collect` with
+the account, host, reason and operator label to queue one request. Use `status`
+to read its outcome and `show` to read a collected bundle on the server.
+The command works through the database. The server process handles delivery.
+`server/CLAUDE.md` lists the flags, pacing limits and exit codes.
+
 For a Windows launch or any release that changes the native Windows handoff,
 ship in this order:
 
@@ -1655,10 +1889,21 @@ standard-user accounts.
    choices, direct WebRTC, the optional Private program rule, and TURN fallback.
 6. Run `scripts/deploy-prod.sh <ssh-host>`. Do not continue past a hard gate by
    habit; fix the release or record why the emergency prebuilt override is safe.
-7. If `mobile/` changed, run
-   `scripts/update-mobile-prod.sh -m "<same summary as the deploy>"`. If native
-   code, configuration, entitlements, or the runtime version changed, publish a
-   real store build as well.
+   It publishes no mobile OTA unless `SPAWN_DEPLOY_MOBILE=1`; leave that unset
+   and let step 7 decide.
+7. If `mobile/` changed, ask whether the native shell still fits, for exactly
+   the commit you deployed. In a clean clone or worktree (`-B` moves its local
+   master), run `git fetch origin && git checkout -B master <that commit>`, then
+   `npm ci` in `mobile/` (the fingerprint finds native modules through
+   `node_modules`), then
+   `scripts/release-plan.sh --from <previous production commit> --to <that commit>`.
+   Only when its mobile store build is `no`, publish from that same checkout
+   with `scripts/update-mobile-prod.sh -m "<same summary as the deploy>"`; it
+   publishes exactly that commit's tree even when `origin/master` has moved on.
+   Never publish from another master, stale or newer. When it is `yes`, publish
+   nothing for this tree; read the runtime warning in "The phone", then start a
+   real store build for each platform it names. When it is `unknown`, find out
+   before doing either.
 8. Exercise the changed user flow. For network or signalling changes, also run
    `scripts/health-check.sh` with the production `SPAWN_TURN_URLS`; this checks
    the public WebSocket upgrade and the configured UDP TURN listener. Keep the
@@ -1675,4 +1920,7 @@ standard-user accounts.
    an intentional branch deploy and `--skip-mobile` only when this environment
    cannot reach Expo. It prints `PIECE / EXPECTED / ACTUAL / RESULT` and exits
    non-zero on any mismatch. A release is not finished until this final proof
-   passes or the skipped external dependency is explicitly handed off.
+   passes or the skipped external dependency is explicitly handed off. After a
+   withheld mobile update, `mobile.tree` cannot match until an update for that
+   tree is published (a store build alone does not change it); hand it off with
+   `--skip-mobile` and the reason.
