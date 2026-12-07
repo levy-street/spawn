@@ -49,6 +49,27 @@ export function isFinalListError(error: unknown): boolean {
   return error instanceof HostControlError && FINAL_LIST_ERRORS.has(error.code);
 }
 
+/**
+ * What a folder's query means on screen. A folder the host says is gone or
+ * shut shows why, not the rows it used to have. Any other failed read keeps
+ * them, and the browser says it could not read the folder again (the phone
+ * does the same).
+ */
+export function folderState(
+  result: { data?: DirectoryListing; error: unknown; isFetching: boolean } | undefined,
+): TreeFolderState {
+  const error = result?.error ?? null;
+  return {
+    listing: isFinalListError(error) ? undefined : result?.data,
+    // Not `isLoading`: a query waiting on the channel is pending but not
+    // fetching, and must still read as loading rather than empty.
+    loading: !result?.data && !error,
+    // Asked again, rows already on screen wait for the answer instead of
+    // repeating the last failure over them.
+    error: result?.data && result.isFetching ? null : error,
+  };
+}
+
 export function listingKey(hostId: string, path: string) {
   return ["host-files", hostId, "dir", path] as const;
 }
@@ -87,14 +108,7 @@ export function useDirectoryListings({
     (results: Array<{ data?: DirectoryListing; error: unknown; isFetching: boolean }>) => {
       const folders = new Map<string, TreeFolderState>();
       paths.forEach((path, index) => {
-        const result = results[index];
-        folders.set(path, {
-          listing: result?.data,
-          // Not `isLoading`: a query waiting on the channel is pending but not
-          // fetching, and must still read as loading rather than empty.
-          loading: !result?.data && !result?.error,
-          error: result?.error ?? null,
-        });
+        folders.set(path, folderState(results[index]));
       });
       return { folders, fetching: results.some((result) => result.isFetching) };
     },

@@ -1203,6 +1203,39 @@ test("a folder that fits on one page is kept current, and says so", async ({ pag
   await expect(page.getByText("This folder changed on Mac.")).toHaveCount(0);
 });
 
+test("a folder read again without an answer keeps its rows and says so", async ({ page }) => {
+  let failWith: string | null = null;
+  await mockApp(page, {
+    files: () => {
+      if (failWith) throw new Error(`host_error:${failWith}`);
+      return home([{ name: "a.txt" }, { name: "b.txt" }]);
+    },
+  });
+
+  await page.goto(`/hosts/${HOST_ID}/files`);
+  await expect(item(page, "b.txt")).toBeVisible();
+
+  failWith = "io_error";
+  await page.getByRole("button", { name: "Refresh files" }).click();
+  const problem = page
+    .getByRole("alert")
+    .filter({ has: page.getByRole("button", { name: "Try again" }) });
+  await expect(problem).toBeVisible();
+  await expect(item(page, "a.txt")).toBeVisible();
+  await expect(item(page, "b.txt")).toBeVisible();
+
+  failWith = null;
+  await problem.getByRole("button", { name: "Try again" }).click();
+  await expect(problem).toHaveCount(0);
+  await expect(item(page, "b.txt")).toBeVisible();
+
+  // Gone on the host: the reason, not the rows it used to have.
+  failWith = "not_found";
+  await page.getByRole("button", { name: "Refresh files" }).click();
+  await expect(page.getByText("There's no folder at that path on Mac.")).toBeVisible();
+  await expect(item(page, "a.txt")).toHaveCount(0);
+});
+
 test("session page toggles an inline files panel rooted at the cwd", async ({ page }) => {
   let requestedPath: string | null = null;
   await mockApp(page, {

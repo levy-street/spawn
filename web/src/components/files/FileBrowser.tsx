@@ -1884,6 +1884,13 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
 
   // What an empty list says, if anything.
   const rootError = cwdState?.error && !cwdListing ? cwdState.error : null;
+  // A folder read again without an answer keeps its rows and says so, with
+  // Try again (the phone's `listingProblem`). Not while the channel is down:
+  // the folder is read again when it is back.
+  const refreshProblem =
+    controlReady && cwdListing && cwdState?.error
+      ? (listErrorCopy(errorCode(cwdState.error), hostName) ?? errorMessage(cwdState.error))
+      : null;
   // Not `isLoading`: while the channel connects the query is disabled, so it
   // is pending but not fetching — and the list would claim to be empty.
   const rootBusy =
@@ -2265,6 +2272,22 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
         <p className="shrink-0 px-3 py-2 text-xs text-destructive" role="alert">
           {connectionError}
         </p>
+      )}
+      {refreshProblem && (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1 text-xs text-destructive"
+        >
+          <span className="min-w-0 flex-1">{refreshProblem}</span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-xs"
+            onClick={() => cwd && void refresh(cwd)}
+          >
+            Try again
+          </Button>
+        </div>
       )}
       {notice && (
         <p
