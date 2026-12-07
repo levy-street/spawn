@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 
 async def _signup(client, email: str) -> str:
@@ -495,6 +495,161 @@ async def test_session_restart_dispatches_shell_respawn(client):
     assert "install" not in sent
 
     await broker.unregister_daemon(daemon)
+
+
+async def _restart_fixture(client, email: str, started: datetime):
+    from spawn_server.ws.broker import DaemonConn, get_broker
+
+    token = await _signup(client, email)
+    auth = {"Authorization": f"Bearer {token}"}
+    host_id = await _create_host(email)
+    session_id = await _create_session_row(email, host_id, started_at=started)
+    fake_ws = _FakeWS()
+    daemon = DaemonConn(host_id=host_id, user_id="user", websocket=fake_ws)  # type: ignore[arg-type]
+    await get_broker().register_daemon(daemon)
+    return auth, session_id, fake_ws, daemon
+
+
+async def test_session_restart_naming_its_run(client):
+    """A restart that names the run it means: refused when the window has
+    started again since, applied when it has not, whichever way the time is
+    spelt. Without a name, any run is restarted, as before."""
+    from spawn_server.ws.broker import get_broker
+
+    started = datetime(2026, 12, 7, 11, 0, 0, 123456, tzinfo=UTC)
+    auth, session_id, fake_ws, daemon = await _restart_fixture(
+        client, "session-restart-run@example.com", started
+    )
+
+    async def restart(json_body=None):
+        return await client.post(
+            f"/api/sessions/{session_id}/restart", json=json_body, headers=auth
+        )
+
+    async def row():
+        return (await client.get(f"/api/sessions/{session_id}", headers=auth)).json()
+
+    try:
+        seen = (await row())["started_at"]
+        # A run the window is no longer on: refused, the row untouched, and
+        # nothing reaches the host.
+        r = await restart({"expected_started_at": "2026-12-07T10:59:59.123456Z"})
+        assert r.status_code == 409 and r.json()["detail"] == "restart_conflict"
+        assert (await row())["status"] == "running"
+        assert (await row())["started_at"] == seen
+        assert fake_ws.sent_text == []
+        # Only the field is accepted.
+        assert (await restart({"expected_started_at": seen, "force": True})).status_code == 422
+
+        # The run it is on, sent back as it was served: restarted.
+        r = await restart({"expected_started_at": seen})
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "starting"
+        assert json.loads(fake_ws.sent_text[-1])["type"] == "session.restart"
+        # Naming that run again is now stale.
+        r = await restart({"expected_started_at": seen})
+        assert r.status_code == 409 and r.json()["detail"] == "restart_conflict"
+
+        # The same instant spelt with a zone, UTC or not, and without one.
+        spellings = (
+            lambda at: at.astimezone(UTC).isoformat(),
+            lambda at: at.astimezone(UTC).replace(tzinfo=None).isoformat(),
+            lambda at: at.astimezone(timezone(timedelta(hours=13))).isoformat(),
+        )
+        for spell in spellings:
+            current = datetime.fromisoformat((await row())["started_at"])
+            current = current if current.tzinfo else current.replace(tzinfo=UTC)
+            r = await restart({"expected_started_at": spell(current)})
+            assert r.status_code == 200, (spell(current), r.text)
+
+        # Without a name, an empty body or none: any run, as before.
+        assert (await restart({})).status_code == 200
+        r = await client.post(f"/api/sessions/{session_id}/restart", headers=auth)
+        assert r.status_code == 200
+    finally:
+        await get_broker().unregister_daemon(daemon)
+
+
+async def test_session_restart_naming_its_run_loses_to_a_restart_that_landed_first(
+    client, monkeypatch
+):
+    """Two devices restarting the same run: the one whose write lands second
+    finds the row on another run and is refused, not applied on top."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.dml import Update
+
+    from spawn_server.db import get_sessionmaker
+    from spawn_server.models import Session
+    from spawn_server.ws.broker import get_broker
+
+    started = datetime(2026, 12, 7, 11, 0, 0, 123456, tzinfo=UTC)
+    auth, session_id, fake_ws, daemon = await _restart_fixture(
+        client, "session-restart-race@example.com", started
+    )
+    seen = (await client.get(f"/api/sessions/{session_id}", headers=auth)).json()["started_at"]
+    theirs = datetime(2026, 12, 7, 11, 5, 0, tzinfo=UTC)
+    real_execute = AsyncSession.execute
+    raced = False
+
+    async def execute(self, statement, *args, **kwargs):
+        # The other device's restart commits after this request has checked
+        # the row and before its compare-and-set runs.
+        nonlocal raced
+        if not raced and isinstance(statement, Update) and statement.table.name == "sessions":
+            raced = True
+            async with get_sessionmaker()() as other:
+                theirs_row = await other.get(Session, session_id)
+                assert theirs_row is not None
+                theirs_row.status = "starting"
+                theirs_row.started_at = theirs
+                await other.commit()
+        return await real_execute(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", execute)
+    try:
+        r = await client.post(
+            f"/api/sessions/{session_id}/restart",
+            json={"expected_started_at": seen},
+            headers=auth,
+        )
+    finally:
+        monkeypatch.setattr(AsyncSession, "execute", real_execute)
+        await get_broker().unregister_daemon(daemon)
+    assert raced
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "restart_conflict"
+    # The restart that landed first stands, and nothing was dispatched for ours.
+    after = (await client.get(f"/api/sessions/{session_id}", headers=auth)).json()
+    landed = datetime.fromisoformat(after["started_at"])
+    assert (landed if landed.tzinfo else landed.replace(tzinfo=UTC)) == theirs
+    assert fake_ws.sent_text == []
+
+
+async def test_session_restart_two_requests_naming_one_run_exactly_one_wins(client):
+    import asyncio
+
+    from spawn_server.ws.broker import get_broker
+
+    started = datetime(2026, 12, 7, 11, 0, 0, 123456, tzinfo=UTC)
+    auth, session_id, fake_ws, daemon = await _restart_fixture(
+        client, "session-restart-pair@example.com", started
+    )
+    seen = (await client.get(f"/api/sessions/{session_id}", headers=auth)).json()["started_at"]
+    try:
+        answers = await asyncio.gather(
+            *(
+                client.post(
+                    f"/api/sessions/{session_id}/restart",
+                    json={"expected_started_at": seen},
+                    headers=auth,
+                )
+                for _ in range(2)
+            )
+        )
+    finally:
+        await get_broker().unregister_daemon(daemon)
+    assert sorted(r.status_code for r in answers) == [200, 409]
+    assert [json.loads(frame)["type"] for frame in fake_ws.sent_text] == ["session.restart"]
 
 
 async def test_session_kill_addresses_only_the_host_it_names(client):

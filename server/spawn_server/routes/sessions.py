@@ -364,9 +364,21 @@ async def create_session(
 @router.post("/{session_id}/restart", response_model=schemas.SessionOut)
 async def restart_session(
     session_id: str,
+    body: schemas.SessionRestart | None = None,
     db: AsyncSession = Depends(get_session),
     user: User = Depends(auth.current_user),
 ) -> schemas.SessionOut:
+    """Start the window's shell again in its folder.
+
+    A client that names the run it means (`expected_started_at`, the
+    `started_at` it saw) is refused with 409 `restart_conflict` when the row
+    has a different start — the window was restarted or moved since — and
+    nothing changes. The comparison is of instants: a time the client sends
+    back without a zone (a SQLite row is served without one) is UTC. The
+    write of `starting` repeats the condition on the start just read, so of
+    two requests naming the same run exactly one passes, whichever commits
+    first. Without it any run is restarted, as before.
+    """
     session_row = await db.get(Session, session_id)
     if session_row is None or session_row.owner_user_id != user.id:
         raise HTTPException(status_code=404, detail="session not found")
@@ -375,18 +387,35 @@ async def restart_session(
     if host is None or host.owner_user_id != user.id:
         raise HTTPException(status_code=404, detail="host not found")
 
+    expected = body.expected_started_at if body is not None else None
+    if expected is not None and _aware(expected) != _aware(session_row.started_at):
+        raise HTTPException(status_code=409, detail="restart_conflict")
+
     daemon = get_broker().get_daemon_for_host(host.id)
     if daemon is None:
         raise HTTPException(status_code=409, detail="host daemon is offline")
 
     now = _utcnow()
-    session_row.status = "starting"
-    session_row.started_at = now
-    session_row.exited_at = None
-    session_row.exit_code = None
-    session_row.last_output_at = None
-    session_row.last_input_at = None
-    session_row.foreground_command = None
+    # The start just read, compared in the database as it is stored there, so
+    # a restart or move that landed after the read leaves this one no row.
+    same_run = (Session.started_at == session_row.started_at,) if expected is not None else ()
+    result = await db.execute(
+        update(Session)
+        .where(Session.id == session_row.id, Session.owner_user_id == user.id, *same_run)
+        .values(
+            status="starting",
+            started_at=now,
+            exited_at=None,
+            exit_code=None,
+            last_output_at=None,
+            last_input_at=None,
+            foreground_command=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="restart_conflict")
     await db.commit()
     await db.refresh(session_row)
     skills = await capabilities.get_session_launch_capabilities(
