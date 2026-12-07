@@ -555,7 +555,9 @@ while holding a report the server had not yet been shown to have handled; when
 the daemon was not running for more than the worker's 60-second linger as the
 session ended; when the exit could not be read at adoption; when the report
 went out on a connection that ended before confirming it and the next server
-did not take late reports (a rollback); or when the 256-report or 24-hour
+did not take late reports (a rollback); when the daemon's credentials changed
+to another host or server address while it held the report; or when the
+256-report or 24-hour
 bound dropped the report (both times count only while the machine is awake, on
 Linux and macOS). Acting on it can therefore, rarely, bring back a shell
 someone ended.
@@ -581,11 +583,11 @@ the session's process ends, once that connection's registration is
 acknowledged, and the daemon keeps it until the server has answered a
 `host.heartbeat` queued after it: the server handles a connection's frames in
 order and answers a heartbeat after the frames before it, so that answer says
-the exit was handled. One that could not go out at once (no connection, a
-registration not yet acknowledged, a full outgoing queue: then it waits for
-the next heartbeat, at most 30 seconds), or whose connection ended before that
-answer, goes after the next acknowledged registration with `late: true`; the
-field is absent otherwise. A server applies a late exit only to a row still
+the exit was handled. One that could not go out at once goes later with `late: true`; the field is
+absent otherwise. With no connection, a registration not yet acknowledged, or
+a connection that ended before that answer, it goes after the next
+acknowledged registration. With a full outgoing queue it is retried on the
+same connection at each heartbeat, 30 seconds apart, until the queue has room. A server applies a late exit only to a row still
 `running`, so a repeat, or an earlier run's exit reaching a restarted row,
 changes nothing. It says so with `late_exit_reports: true` in `registered`; to
 a server that does not, the daemon sends no exit twice, and one that never

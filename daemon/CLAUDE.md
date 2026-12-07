@@ -173,8 +173,10 @@ ended, or whose connection ended before such an answer, goes after the next
 acknowledged registration, from the `Registered` arm before the loop reads
 another frame, marked `late`; the server applies a late report only to a
 row still `running`, so a repeat or an earlier run's report changes
-nothing. A report the channel had no room for is retried on the heartbeat
-(at most 30 seconds on), late. The server says it takes late reports with
+nothing. A report the channel had no room for is retried on the same
+connection at each heartbeat (30 seconds apart) until the channel has room,
+marked late to a server that takes late reports and unmarked to one that
+does not. The server says it takes late reports with
 `late_exit_reports: true` in `registered`; to one that does not (an older
 or rolled-back server, which would apply a repeat in full) a report that
 already went out once is dropped, not sent again, and one that never went
@@ -205,7 +207,9 @@ holding a report the server had not yet been shown to have handled; when the
 daemon was not running for more than the worker's 60-second linger as the
 session ended; when the exit could not be read at adoption; when the report
 went out on a connection that ended before confirming it and the next server
-did not take late reports (a rollback); or when the 256-report or 24-hour
+did not take late reports (a rollback); when the daemon's credentials changed
+to another host or server address while it held the report; or when the
+256-report or 24-hour
 bound dropped the report (both times count only while the machine is awake,
 on Linux and macOS). Acting on it can therefore, rarely, bring back a shell
 someone ended.

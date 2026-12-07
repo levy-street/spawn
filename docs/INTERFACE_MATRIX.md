@@ -130,7 +130,9 @@ while holding a report the server had not yet been shown to have handled; when
 the daemon was not running for more than the worker's 60-second linger as the
 session ended; when the exit could not be read at adoption; when the report
 went out on a connection that ended before confirming it and the next server
-did not take late reports (a rollback); or when the 256-report or 24-hour
+did not take late reports (a rollback); when the daemon's credentials changed
+to another host or server address while it held the report; or when the
+256-report or 24-hour
 bound dropped the report (both times count only while the machine is awake, on
 Linux and macOS). Acting on it can therefore, rarely, bring back a shell
 someone ended. Web and phone do not read it yet.
