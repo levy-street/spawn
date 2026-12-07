@@ -199,7 +199,7 @@ export function TreeStatusRow({
           onClick={onRetry}
           className="shrink-0 rounded px-1 font-medium text-foreground underline underline-offset-2 hover:bg-accent"
         >
-          {state === "changed" ? "Refresh" : "Retry"}
+          {state === "changed" ? "Refresh" : "Try again"}
         </button>
       )}
     </div>

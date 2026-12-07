@@ -585,7 +585,7 @@ export function FileBrowserBody({
               }}
               variant="outline"
             >
-              Retry
+              Try again
             </Button>
           }
           description={

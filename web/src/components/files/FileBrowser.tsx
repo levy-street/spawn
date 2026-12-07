@@ -1989,7 +1989,7 @@ export const FileBrowser = forwardRef<FileBrowserHandle, FileBrowserProps>(funct
             className="mt-2 h-7"
             onClick={() => void refresh(cwd)}
           >
-            Retry
+            Try again
           </Button>
         )}
       </div>

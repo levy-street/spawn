@@ -156,12 +156,12 @@ describe("FileExplorer", () => {
     expect(screen.getByText("Charlies-MacBook-Pro.local · ~/dev")).toBeOnTheScreen();
   });
 
-  test("a refused tool channel says too many views are open, and offers Retry", async () => {
+  test("a refused tool channel says too many views are open, and offers Try again", async () => {
     mockSurfaceFailure = { code: HOST_CONSUMER_LIMIT_CODE, message: HOST_CONSUMER_LIMIT_MESSAGE };
     await renderExplorer();
     expect(screen.getByText("Files unavailable")).toBeOnTheScreen();
     expect(screen.getByText(HOST_CONSUMER_LIMIT_MESSAGE)).toBeOnTheScreen();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeOnTheScreen();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeOnTheScreen();
   });
 
   test("any other failure keeps the plain connection copy", async () => {
