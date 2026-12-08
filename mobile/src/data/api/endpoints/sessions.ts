@@ -65,6 +65,15 @@ export function moveSession(sessionId: string, body: SessionMove): Promise<Sessi
   });
 }
 
+/** The owner has this window in front of them now: clears its attention
+ *  badge here and, through the server's data frame, on every other device. */
+export function markSessionSeen(sessionId: string): Promise<SessionOut> {
+  return api(`/api/sessions/${pathPart(sessionId)}/seen`, {
+    method: "POST",
+    schema: SessionOutSchema,
+  });
+}
+
 export function deleteSession(sessionId: string): Promise<void> {
   return api(`/api/sessions/${pathPart(sessionId)}`, { method: "DELETE" });
 }

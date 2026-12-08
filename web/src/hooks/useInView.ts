@@ -48,7 +48,7 @@ function subscribeToVisibility(onChange: () => void): () => void {
 }
 
 /** The tab is in front. False on the server, where nothing is on screen. */
-function usePageVisible(): boolean {
+export function usePageVisible(): boolean {
   return useSyncExternalStore(
     subscribeToVisibility,
     () => document.visibilityState === "visible",

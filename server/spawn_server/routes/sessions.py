@@ -291,6 +291,29 @@ async def patch_session(
     return _to_out(session_row, host.name if host is not None else None)
 
 
+@router.post("/{session_id}/seen", response_model=schemas.SessionOut)
+async def mark_session_seen(
+    session_id: str,
+    db: AsyncSession = Depends(get_session),
+    user: User = Depends(auth.current_user),
+) -> schemas.SessionOut:
+    """The owner has this window in front of them now.
+
+    Clears its attention badge on every device: a window only asks for
+    attention when it went quiet or stopped after the last time it was seen.
+    The mutation fans out as a `sessions` data frame, so the other devices
+    re-read and drop the badge too.
+    """
+    session_row = await db.get(Session, session_id)
+    if session_row is None or session_row.owner_user_id != user.id:
+        raise HTTPException(status_code=404, detail="session not found")
+    session_row.attention_seen_at = _utcnow()
+    await db.commit()
+    await db.refresh(session_row)
+    host = await db.get(Host, session_row.host_id)
+    return _to_out(session_row, host.name if host is not None else None)
+
+
 @router.post("", response_model=schemas.SessionOut, status_code=status.HTTP_201_CREATED)
 async def create_session(
     body: schemas.SessionCreate,

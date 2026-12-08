@@ -22,6 +22,7 @@ function makeSession(overrides: Partial<Session> = {}): Session {
     foreground_command: null,
     agent_id: null,
     agent_session_id: null,
+    attention_seen_at: null,
     ...overrides,
   };
 }

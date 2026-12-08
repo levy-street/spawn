@@ -235,6 +235,7 @@ const session: SessionOut = {
   foreground_command: "codex",
   agent_id: null,
   agent_session_id: null,
+  attention_seen_at: null,
 };
 
 const host: HostOut = {

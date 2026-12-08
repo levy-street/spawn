@@ -1,5 +1,5 @@
 import type { Host, ProfileDay, Session } from "@/lib/api";
-import { isShellCommand } from "@/lib/sessions";
+import { isShellCommand, sessionNeedsAttention } from "@/lib/sessions";
 
 /**
  * Pure derivations for your hosts — every computer you have possessed and
@@ -158,12 +158,9 @@ export function summarizeFleet(hosts: Host[], sessions: Session[]): FleetSummary
       return {
         host,
         live: live.length,
-        attention: all.filter(
-          (session) =>
-            session.activity_state === "waiting" ||
-            session.status === "exited" ||
-            session.status === "killed",
-        ).length,
+        // The same rule as the tab and sidebar badges: news since you last
+        // looked, not every idle window.
+        attention: all.filter((session) => sessionNeedsAttention(session) !== null).length,
         busy: live.filter((session) => session.activity_state === "active").length,
         running: runningAgents(live),
         sessions: orderSessions(live),

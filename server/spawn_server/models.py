@@ -1006,6 +1006,13 @@ class Session(Base):
     # started by hand or by a client that predates this column; a restart then
     # falls back to the CLI's own "continue the latest conversation here".
     agent_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # When the owner last had this window in front of them, on any device. A
+    # window that went quiet or stopped after this wants attention; one that
+    # did so before it has already been seen. Server-clocked so the phone and
+    # the browser agree. NULL means never seen since this column existed.
+    attention_seen_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     owner: Mapped[User] = relationship(back_populates="sessions")
     host: Mapped[Host] = relationship(back_populates="sessions")

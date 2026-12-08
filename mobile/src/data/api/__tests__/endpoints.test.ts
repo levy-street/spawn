@@ -46,7 +46,12 @@ import { patchHost, updateHost } from "@/data/api/endpoints/hosts";
 import { downloadSpawnWorker } from "@/data/api/endpoints/install";
 import { getProfile } from "@/data/api/endpoints/profile";
 import { getRelease } from "@/data/api/endpoints/release";
-import { createSession, moveSession, patchSessionAccess } from "@/data/api/endpoints/sessions";
+import {
+  createSession,
+  markSessionSeen,
+  moveSession,
+  patchSessionAccess,
+} from "@/data/api/endpoints/sessions";
 import { createSkill } from "@/data/api/endpoints/skills";
 import { deleteWorkspaceTemplate } from "@/data/api/endpoints/templates";
 import { listEndorsements } from "@/data/api/endpoints/trust";
@@ -254,4 +259,12 @@ it("requests installer bytes without auth", async () => {
     auth: false,
     responseType: "arrayBuffer",
   });
+});
+
+it("marks a window seen by its own id, with no body", async () => {
+  await markSessionSeen(UUID_A);
+  expect(api).toHaveBeenCalledWith(
+    `/api/sessions/${UUID_A}/seen`,
+    expect.objectContaining({ method: "POST" }),
+  );
 });

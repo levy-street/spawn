@@ -104,8 +104,28 @@ export function relativeTime(value: string | null | undefined): string | null {
   return `${days}d ago`;
 }
 
-/** Attention states a multi-pane workspace should surface at a glance. */
+/**
+ * Attention states a multi-pane workspace should surface at a glance: a window
+ * that stopped, or went quiet waiting on you, *since you last saw it*. A
+ * finished chat you have already read is not news, so it wears no badge until
+ * it does something new. "Seen" is the server's `attention_seen_at`, shared by
+ * every device; the phone applies the same rule (mobile selectors/session.ts).
+ */
 export function sessionNeedsAttention(session: Session): "waiting" | "dead" | null {
+  const level = sessionAttentionState(session);
+  if (level === null) return null;
+  const seen = session.attention_seen_at ? Date.parse(session.attention_seen_at) : Number.NaN;
+  if (!Number.isFinite(seen)) return level;
+  const since = Date.parse(
+    (level === "dead" ? (session.exited_at ?? session.started_at) : session.last_output_at) ?? "",
+  );
+  // No moment to compare means nothing proves it was seen; keep the badge.
+  if (!Number.isFinite(since)) return level;
+  return since > seen ? level : null;
+}
+
+/** What the window is doing, seen or not: stopped, or quiet waiting on you. */
+export function sessionAttentionState(session: Session): "waiting" | "dead" | null {
   if (session.status === "exited" || session.status === "killed") return "dead";
   if (session.activity_state === "waiting") return "waiting";
   return null;

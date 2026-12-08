@@ -33,7 +33,7 @@ WHERE hosts.id = '<host>'
 SELECT hosts.id 
 FROM hosts 
 WHERE hosts.id = '<host>' AND hosts.daemon_connection_id = '<connection>' AND hosts.daemon_generation = 1
-SELECT sessions.id AS sessions_id, sessions.owner_user_id AS sessions_owner_user_id, sessions.host_id AS sessions_host_id, sessions.cwd AS sessions_cwd, sessions.name AS sessions_name, sessions.status AS sessions_status, sessions.started_at AS sessions_started_at, sessions.exited_at AS sessions_exited_at, sessions.last_output_at AS sessions_last_output_at, sessions.last_input_at AS sessions_last_input_at, sessions.exit_code AS sessions_exit_code, sessions.foreground_command AS sessions_foreground_command, sessions.agent_id AS sessions_agent_id, sessions.agent_session_id AS sessions_agent_session_id 
+SELECT sessions.id AS sessions_id, sessions.owner_user_id AS sessions_owner_user_id, sessions.host_id AS sessions_host_id, sessions.cwd AS sessions_cwd, sessions.name AS sessions_name, sessions.status AS sessions_status, sessions.started_at AS sessions_started_at, sessions.exited_at AS sessions_exited_at, sessions.last_output_at AS sessions_last_output_at, sessions.last_input_at AS sessions_last_input_at, sessions.exit_code AS sessions_exit_code, sessions.foreground_command AS sessions_foreground_command, sessions.agent_id AS sessions_agent_id, sessions.agent_session_id AS sessions_agent_session_id, sessions.attention_seen_at AS sessions_attention_seen_at 
 FROM sessions 
 WHERE sessions.id = '<worker>'
 2 x driver rollback
@@ -57,7 +57,7 @@ WHERE revoked_browser_keys.owner_user_id = '<account>'
 SELECT hosts.id 
 FROM hosts 
 WHERE hosts.id = '<host>' AND hosts.daemon_connection_id = '<connection>' AND hosts.daemon_generation = 1
-SELECT sessions.id AS sessions_id, sessions.owner_user_id AS sessions_owner_user_id, sessions.host_id AS sessions_host_id, sessions.cwd AS sessions_cwd, sessions.name AS sessions_name, sessions.status AS sessions_status, sessions.started_at AS sessions_started_at, sessions.exited_at AS sessions_exited_at, sessions.last_output_at AS sessions_last_output_at, sessions.last_input_at AS sessions_last_input_at, sessions.exit_code AS sessions_exit_code, sessions.foreground_command AS sessions_foreground_command, sessions.agent_id AS sessions_agent_id, sessions.agent_session_id AS sessions_agent_session_id 
+SELECT sessions.id AS sessions_id, sessions.owner_user_id AS sessions_owner_user_id, sessions.host_id AS sessions_host_id, sessions.cwd AS sessions_cwd, sessions.name AS sessions_name, sessions.status AS sessions_status, sessions.started_at AS sessions_started_at, sessions.exited_at AS sessions_exited_at, sessions.last_output_at AS sessions_last_output_at, sessions.last_input_at AS sessions_last_input_at, sessions.exit_code AS sessions_exit_code, sessions.foreground_command AS sessions_foreground_command, sessions.agent_id AS sessions_agent_id, sessions.agent_session_id AS sessions_agent_session_id, sessions.attention_seen_at AS sessions_attention_seen_at 
 FROM sessions 
 WHERE sessions.id = '<worker>'
 2 x driver rollback

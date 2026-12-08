@@ -56,6 +56,7 @@ function session(overrides: Partial<SessionOut> = {}): SessionOut {
     foreground_command: "codex",
     agent_id: null,
     agent_session_id: null,
+    attention_seen_at: null,
     ...overrides,
   };
 }

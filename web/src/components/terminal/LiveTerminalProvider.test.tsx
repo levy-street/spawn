@@ -217,6 +217,7 @@ function row(hostId: string): Session {
     foreground_command: "zsh",
     agent_id: null,
     agent_session_id: null,
+    attention_seen_at: null,
   };
 }
 

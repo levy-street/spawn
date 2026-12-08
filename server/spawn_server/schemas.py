@@ -1508,6 +1508,9 @@ class SessionOut(BaseModel):
     # The conversation that agent was started with, for a restart to resume.
     # See models.Session.agent_session_id.
     agent_session_id: str | None = None
+    # When the owner last had this window in front of them. See
+    # models.Session.attention_seen_at.
+    attention_seen_at: datetime | None = None
 
 
 # ---------- workspaces ----------

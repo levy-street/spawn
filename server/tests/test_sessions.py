@@ -463,6 +463,42 @@ async def test_session_activity_fields(client):
     assert body["last_activity_at"] is not None
 
 
+async def test_session_seen_is_recorded_once_per_look_and_scoped_to_its_owner(client):
+    """Seeing a window stamps it with the server's clock, so every device can
+    tell a window that went quiet after it was last looked at from one that has
+    already been read. Nobody else can mark someone's window seen."""
+    token = await _signup(client, "session-seen@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+    host_id = await _create_host("session-seen@example.com")
+    session_id = await _create_session_row(
+        "session-seen@example.com",
+        host_id,
+        last_output_at=datetime.now(UTC) - timedelta(seconds=30),
+    )
+
+    r = await client.get(f"/api/sessions/{session_id}", headers=auth)
+    assert r.json()["attention_seen_at"] is None
+
+    before = datetime.now(UTC)
+    r = await client.post(f"/api/sessions/{session_id}/seen", headers=auth)
+    assert r.status_code == 200, r.text
+    seen = datetime.fromisoformat(r.json()["attention_seen_at"])
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=UTC)
+    assert seen >= before
+    # Seeing a window says nothing about what it is doing.
+    assert r.json()["activity_state"] == "waiting"
+    r = await client.get("/api/sessions", headers=auth)
+    assert r.json()[0]["attention_seen_at"] is not None
+
+    other_token = await _signup(client, "session-seen-other@example.com")
+    other = {"Authorization": f"Bearer {other_token}"}
+    r = await client.post(f"/api/sessions/{session_id}/seen", headers=other)
+    assert r.status_code == 404
+    r = await client.post("/api/sessions/no-such-session/seen", headers=auth)
+    assert r.status_code == 404
+
+
 async def test_session_restart_dispatches_shell_respawn(client):
     token = await _signup(client, "session-restart@example.com")
     auth = {"Authorization": f"Bearer {token}"}

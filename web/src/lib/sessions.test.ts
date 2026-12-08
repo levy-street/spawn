@@ -36,6 +36,7 @@ function makeSession(overrides: Partial<Session> = {}): Session {
     foreground_command: null,
     agent_id: null,
     agent_session_id: null,
+    attention_seen_at: null,
     ...overrides,
   };
 }
@@ -113,6 +114,54 @@ describe("sessionNeedsAttention", () => {
       sessionNeedsAttention(makeSession({ status: "exited", activity_state: "waiting" })),
     ).toBe("dead");
     expect(sessionNeedsAttention(makeSession({ activity_state: "quiet" }))).toBeNull();
+  });
+
+  test("a window seen after it went quiet or stopped needs nothing", () => {
+    expect(
+      sessionNeedsAttention(
+        makeSession({
+          activity_state: "waiting",
+          last_output_at: "2026-08-19T01:00:00Z",
+          attention_seen_at: "2026-08-19T01:00:05Z",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      sessionNeedsAttention(
+        makeSession({
+          status: "exited",
+          exited_at: "2026-08-19T02:00:00Z",
+          attention_seen_at: "2026-08-19T02:00:01Z",
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  test("a window that went quiet or stopped after it was last seen asks again", () => {
+    expect(
+      sessionNeedsAttention(
+        makeSession({
+          activity_state: "waiting",
+          last_output_at: "2026-08-19T01:00:00Z",
+          attention_seen_at: "2026-08-19T00:59:00Z",
+        }),
+      ),
+    ).toBe("waiting");
+    expect(
+      sessionNeedsAttention(
+        makeSession({
+          status: "exited",
+          exited_at: "2026-08-19T02:00:00Z",
+          attention_seen_at: "2026-08-19T01:00:00Z",
+        }),
+      ),
+    ).toBe("dead");
+    // A kill with no recorded exit time falls back to when the run started.
+    expect(
+      sessionNeedsAttention(
+        makeSession({ status: "killed", attention_seen_at: "2026-08-18T00:00:00Z" }),
+      ),
+    ).toBe("dead");
   });
 });
 
