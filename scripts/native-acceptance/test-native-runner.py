@@ -148,116 +148,67 @@ class NativeRunnerSetup(unittest.TestCase):
         self.assertEqual(platform["runtime"], RUNTIME)
         self.assertEqual(platform["simulator_sdk"], "18.5")
 
-    def warm_up(self, launches, *, shutdown_stderr=None, run=None):
-        """Run setup with scripted Settings launches.
+    def setup_steps(self, app_launch=None):
+        """Run iOS setup with the runner's own app launch.
 
-        Each warm-up launch takes the next outcome from `launches`: None
-        completes, "timeout" hangs past its limit, "exit" is refused. A
-        `shutdown_stderr` makes `simctl shutdown` exit non-zero with it.
-        Returns the simulator steps after installation (each with its time
-        limit, then the fixture start and the app launch) and the error
-        setup raised, if any.
+        Returns the simulator steps in order (a launch by its target, any
+        other step by its time limit, with the fixture start between them) and
+        the error setup raised, if any. `app_launch` "timeout" makes every
+        launch hang past its limit; "exit" makes every launch be refused.
         """
-        steps, outcomes = [], iter(launches)
+        steps = []
 
         def native(command, **kwargs):
             if command[:2] == ("xcrun", "simctl"):
-                steps.append((command[2], kwargs["timeout"]))
                 if command[2] == "launch":
-                    self.assertEqual(command[-1], "com.apple.Preferences")
-                    outcome = next(outcomes)
-                    if outcome == "timeout":
+                    steps.append(("launch", command[-1]))
+                    if app_launch == "timeout":
                         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-                    if outcome == "exit":
+                    if app_launch == "exit":
                         raise subprocess.CalledProcessError(3, command, "", "launch refused")
-                if command[2] == "shutdown" and shutdown_stderr:
-                    raise subprocess.CalledProcessError(149, command, "", shutdown_stderr)
+                else:
+                    steps.append((command[2], kwargs["timeout"]))
             return self.completed(command, **kwargs)
 
         self.runner.device = None
         self.runner.start_fixture = Mock(side_effect=lambda: steps.append(("fixture", None)))
-        self.runner.launch = Mock(side_effect=lambda: steps.append(("app", None)))
+        self.runner.launch = module.Runner.launch.__get__(self.runner)
         error = None
         with patch.object(module.subprocess, "run", side_effect=native):
             try:
-                (run or self.runner.install)()
+                self.runner.install()
             except Exception as caught:
                 error = caught
-        self.assertEqual(steps[:3], [("list", 120), ("boot", 120), ("bootstatus", 300)])
-        self.assertEqual(steps[3], ("install", 600))
-        return steps[4:], error
+        return steps, error
 
     def records(self):
         return [json.loads(line) for line in
                 (self.runner.args.output / "native-runner.jsonl").read_text().splitlines()]
 
-    RESTART = [("shutdown", 120), ("boot", 120), ("bootstatus", 300)]
-
-    def test_ios_background_target_is_warmed_before_fixture_and_app_launch_without_a_restart(self):
-        steps, error = self.warm_up([None])
+    def test_ios_setup_launches_nothing_before_the_fixture_but_the_app(self):
+        # Setup used to warm Settings here for the background cases; that cold
+        # launch hung for its whole limit on hosted runs, before and after a
+        # simulator restart. Backgrounding no longer needs a cold app.
+        steps, error = self.setup_steps()
         self.assertIsNone(error)
-        self.assertEqual(steps, [("launch", 120), ("fixture", None), ("app", None)])
-        self.assertFalse([record for record in self.records() if "warm_settings" in record])
-
-    def test_timed_out_settings_warm_up_restarts_the_simulator_before_one_more_launch(self):
-        # Hosted evidence: issued 18 to 38 s after the boot wait, the launch
-        # hung for its whole 120 s, and a second launch on the same boot hung
-        # for its whole 120 s as well.
-        steps, error = self.warm_up(["timeout", None])
-        self.assertIsNone(error)
-        self.assertEqual(
-            steps, [("launch", 120), *self.RESTART, ("launch", 120), ("fixture", None), ("app", None)]
-        )
-        records = self.records()
-        restart = next(index for index, record in enumerate(records) if "warm_settings" in record)
-        self.assertEqual(records[restart]["warm_settings"],
-                         "restarting the simulator after a timed-out launch")
-        logged = [(record["command"][2], record["status"]) for record in records[restart + 1:]
-                  if record.get("command", [])[:2] == ["xcrun", "simctl"]]
-        self.assertEqual(logged, [
-            ("shutdown", "started"), ("shutdown", "completed"),
-            ("boot", "started"), ("boot", "completed"),
-            ("bootstatus", "started"), ("bootstatus", "completed"),
-            ("launch", "started"), ("launch", "completed"),
+        self.assertEqual(steps, [
+            ("list", 120), ("boot", 120), ("bootstatus", 300), ("install", 600),
+            ("fixture", None), ("launch", module.APP_ID),
         ])
-
-    def test_settings_warm_up_restart_tolerates_a_simulator_that_has_already_shut_down(self):
-        steps, error = self.warm_up(["timeout", None], shutdown_stderr=(
-            "An error was encountered processing the command "
-            "(domain=com.apple.CoreSimulator.SimError, code=405):\n"
-            "Unable to shutdown device in current state: Shutdown\n"))
-        self.assertIsNone(error)
         self.assertEqual(
-            steps, [("launch", 120), *self.RESTART, ("launch", 120), ("fixture", None), ("app", None)]
+            [record["phase"] for record in self.records() if "phase" in record],
+            ["selected", "booting", "installing", "starting_fixture", "launching", "launched"],
         )
 
-    def test_settings_warm_up_that_times_out_after_the_restart_fails_setup_with_a_screenshot(self):
-        steps, error = self.warm_up(["timeout", "timeout"], run=self.runner.execute)
-        self.assertIsInstance(error, TimeoutError)
-        self.assertEqual(str(error),
-                         "Settings did not launch within 120 seconds, before or after a simulator restart")
-        self.assertEqual(steps, [("launch", 120), *self.RESTART, ("launch", 120), ("io", 30)])
-        self.assertEqual(
-            [record["warm_settings"] for record in self.records() if "warm_settings" in record],
-            ["restarting the simulator after a timed-out launch", "failed after a restart"],
-        )
-        self.runner.event.assert_called_once_with(
-            "runner-error", {"error": unittest.mock.ANY}, status="failed"
-        )
-
-    def test_settings_warm_up_fails_setup_on_any_failure_other_than_a_first_timeout(self):
-        cases = {
-            "first launch refused": (["exit"], None, [("launch", 120)]),
-            "shutdown refused": (["timeout"], "simulator service unavailable",
-                                 [("launch", 120), ("shutdown", 120)]),
-            "launch after the restart refused": (["timeout", "exit"], None,
-                                                 [("launch", 120), *self.RESTART, ("launch", 120)]),
-        }
-        for name, (launches, shutdown_stderr, expected) in cases.items():
-            with self.subTest(name):
-                steps, error = self.warm_up(launches, shutdown_stderr=shutdown_stderr)
-                self.assertIsInstance(error, subprocess.CalledProcessError)
-                self.assertEqual(steps, expected)
+    def test_ios_app_launch_that_times_out_or_is_refused_fails_setup_without_a_retry(self):
+        for failure in ("timeout", "exit"):
+            with self.subTest(failure=failure):
+                steps, error = self.setup_steps(app_launch=failure)
+                self.assertIsInstance(error, subprocess.SubprocessError)
+                self.assertEqual(steps[-2:], [("fixture", None), ("launch", module.APP_ID)])
+                self.assertEqual([step for step in steps if step[0] == "launch"],
+                                 [("launch", module.APP_ID)])
+                self.runner.event.assert_not_called()
 
     def test_ios_foreground_activates_without_url_prompt_or_process_termination(self):
         self.runner.device = DEVICE
@@ -273,8 +224,19 @@ class NativeRunnerSetup(unittest.TestCase):
         self.runner.launch = Mock(side_effect=lambda: order.append("foreground"))
         with patch.object(module.time, "sleep", side_effect=lambda duration: order.append(duration)):
             self.runner.perform("background-cycle", {"durationMs": 0})
-        self.assertEqual(order, [("launch", DEVICE, "com.apple.Preferences"), 0, "foreground"])
+        self.assertEqual(order, [("launch", DEVICE, "com.apple.springboard"), 0, "foreground"])
         self.runner.control.assert_not_called()
+
+    def test_ios_background_brings_springboard_forward_instead_of_launching_settings(self):
+        # A cold Settings launch hung for its whole limit on hosted runs;
+        # SpringBoard is already running once the simulator has booted.
+        self.runner.device = DEVICE
+        self.runner.simctl = Mock()
+        with patch.object(module.time, "sleep") as sleep:
+            self.runner.perform("background", {"durationMs": 5000})
+        self.runner.simctl.assert_called_once_with("launch", DEVICE, "com.apple.springboard")
+        sleep.assert_called_once_with(5)
+        self.runner.launch.assert_not_called()
 
     def test_long_background_cycle_retains_requested_delay(self):
         self.runner.device = DEVICE

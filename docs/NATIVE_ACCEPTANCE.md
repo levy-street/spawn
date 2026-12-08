@@ -131,16 +131,8 @@ they do not replace native runtime acceptance.
 
 The iOS runner allows one 600-second installation attempt after its bounded
 300-second boot wait; a cold hosted run exceeded the previous 120-second
-installation limit. The cause of that timeout was not captured. The Settings
-warm-up that follows installation is the first app launch after a cold boot:
-it took 12 to 55 seconds on passing runs, and on failing runs it hung past its
-120-second limit when issued 18 to 38 seconds after the boot wait, as did a
-second launch on the same boot. So a timed-out warm-up launch restarts the
-simulator (shutdown, boot and the same 300-second boot wait; the installed app
-is kept) and launches Settings once more with the same limit. A timeout after
-the restart, or any other failure, fails setup: the timed background cases
-launch Settings the same way, so skipping the warm-up would only move the
-failure into a product case. Simulator
+installation limit. The cause of that timeout was not captured. Setup launches
+no app before the fixture starts; the test app's own launch follows it. Simulator
 selection is now saved before boot/install in `native-platform.json`, and
 `native-runner.jsonl` records command timing, free disk space, separate stdout
 and stderr, and failures with credentials redacted. Setup failures report a
@@ -224,8 +216,14 @@ The native runner selects an installed iPhone simulator matching the active
 Xcode simulator SDK's major/minor version, or the single running Android
 emulator. A missing matching iPhone runtime fails setup; use `--device UUID`
 for intentional coverage of another installed iPhone runtime. It refuses
-physical Android devices. On iOS it warms Settings before starting the fixture
-or test app, so initializing that system app is outside the timed cases.
+physical Android devices. Background brings the home screen forward: Android
+presses Home, and iOS launches SpringBoard (`com.apple.springboard`), which is
+already running once the simulator has booted. iOS used to launch Settings
+instead, warmed up once at setup, but that first cold launch hung for its whole
+120 seconds on three hosted runs, a second try hung too, and so did a try after
+restarting the simulator; no cold app now takes part in backgrounding. The
+background cases still require the app's own lifecycle callbacks, so a
+SpringBoard launch that did not background the app would fail them.
 Foreground resumes the existing app directly with `simctl launch`; URL
 activation can leave it behind an iOS confirmation dialog. Only the explicit
 process-restart case terminates the app before launching it again.

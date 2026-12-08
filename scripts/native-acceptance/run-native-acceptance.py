@@ -19,6 +19,14 @@ import uuid
 APP_ID = "dev.spawnd.acceptance"
 SIMULATOR_BOOT_TIMEOUT_SECONDS = 300
 SIMULATOR_INSTALL_TIMEOUT_SECONDS = 600
+# iOS backgrounds the app by bringing the home screen forward, as Android
+# presses Home. SpringBoard is already running once the simulator has booted.
+# The lane used to launch Settings instead, warmed up once at setup, but that
+# first cold launch hung for its whole 120 seconds on three hosted runs in two
+# days, and a second try hung too; restarting the simulator before the second
+# try was tested on the pull request that added it, and the launch hung again
+# after the fresh boot. So no cold app takes part in backgrounding.
+IOS_BACKGROUND_TARGET = "com.apple.springboard"
 # A backstop behind the fixture's own deadlines, never shorter than them: the
 # fixture gives its daemon DAEMON_REGISTRATION_SECONDS (180) to register inside
 # PROVISION_TIMEOUT_SECONDS (240) for all of provisioning, both in
@@ -212,60 +220,12 @@ class Runner:
             # Installation exceeded the default 120s on a cold hosted run.
             # Give setup one larger bounded attempt; product cases are not retried.
             self.simctl("install", self.device, str(artifact), timeout=SIMULATOR_INSTALL_TIMEOUT_SECONDS)
-            # The timed background case switches to Settings. Its first launch
-            # initializes a cold system app and can dominate the measured gap.
-            # Warm only that control app before the fixture or test app starts.
-            self.platform_phase(platform_info, "warming_background_target")
-            self.warm_settings()
         self.platform_phase(platform_info, "starting_fixture")
         self.start_fixture()
         self.platform_phase(platform_info, "launching")
         self.launch()
         self.platform_phase(platform_info, "launched")
         self.event("launch", platform_info)
-
-    def warm_settings(self) -> None:
-        # The first Settings launch after a cold boot took 12 to 55 seconds on
-        # ten passing hosted runs. On four failing runs it was issued 18 to 38
-        # seconds after the boot wait and hung for its whole limit with the
-        # home screen showing; on all three runs that tried again, a second
-        # launch on the same simulator two minutes later hung as well. Waiting
-        # on that boot did not help, so a timed-out launch restarts the
-        # simulator and is tried once more. Nothing else is running on the
-        # simulator yet (the fixture and the app start after this), and a
-        # shutdown keeps the installed app. Worst case, the warm-up now takes
-        # 780 seconds instead of 240.
-        #
-        # A timeout after the restart still fails setup. The timed background
-        # cases switch to Settings with this same 120-second launch, the
-        # fixture waits only 90 seconds for that command, and the short case
-        # repeats over-long cycles, not timed-out ones; so skipping the
-        # warm-up would only move this failure into a product case. Any other
-        # failure fails setup at once.
-        try:
-            self.simctl("launch", self.device, "com.apple.Preferences")
-            return
-        except subprocess.TimeoutExpired:
-            self.diagnostic({"warm_settings": "restarting the simulator after a timed-out launch"})
-        self.restart_simulator()
-        try:
-            self.simctl("launch", self.device, "com.apple.Preferences")
-        except subprocess.TimeoutExpired as error:
-            self.diagnostic({"warm_settings": "failed after a restart"})
-            raise TimeoutError(
-                f"Settings did not launch within {error.timeout:g} seconds, "
-                "before or after a simulator restart"
-            ) from error
-
-    def restart_simulator(self) -> None:
-        # A simulator that stopped on its own is booted again all the same.
-        try:
-            self.simctl("shutdown", self.device)
-        except subprocess.CalledProcessError as error:
-            if "current state: Shutdown" not in (error.stderr or ""):
-                raise
-        self.simctl("boot", self.device)
-        self.simctl("bootstatus", self.device, "-b", timeout=SIMULATOR_BOOT_TIMEOUT_SECONDS)
 
     def launch(self) -> None:
         if self.args.platform == "android":
@@ -339,7 +299,7 @@ class Runner:
             if self.args.platform == "android":
                 self.adb("shell", "input", "keyevent", "KEYCODE_HOME")
             else:
-                self.simctl("launch", self.device, "com.apple.Preferences")
+                self.simctl("launch", self.device, IOS_BACKGROUND_TARGET)
             time.sleep(duration)
             if action == "background-cycle":
                 # Keep fixture HTTP acknowledgements and polling outside the
