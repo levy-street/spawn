@@ -17,6 +17,7 @@ const vendorFiles = [
 ];
 
 const runtimeFiles = [
+  "worker-paths.js",
   "worker-runtime.js",
   "worker-session.js",
   "worker-host.js",

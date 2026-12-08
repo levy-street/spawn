@@ -4,9 +4,13 @@ import {
   folderFromHistoryState,
   HANDOFF_TTL_MS,
   handOffFolder,
+  handOffReturn,
   historyStateWithFolder,
+  historyStateWithReturn,
   initialFolder,
+  returnFromHistoryState,
   takeHandedOffFolder,
+  takeHandedOffReturn,
 } from "./folder-handoff";
 
 describe("handing a folder to the Files page", () => {
@@ -59,5 +63,38 @@ describe("where the page opens", () => {
     expect(initialFolder({ handedOff: null, linked: "/b", kept: "/c" })).toBe("/b");
     expect(initialFolder({ handedOff: null, linked: null, kept: "/c" })).toBe("/c");
     expect(initialFolder({ handedOff: null, linked: "", kept: null })).toBeNull();
+  });
+});
+
+describe("the way back from the Files page", () => {
+  test("a return address is taken once, by the right host, while fresh", () => {
+    handOffReturn("h1", "/sessions/abc", 1_000);
+    expect(takeHandedOffReturn("h2", 1_100)).toBeNull();
+    expect(takeHandedOffReturn("h1", 1_100)).toBe("/sessions/abc");
+    expect(takeHandedOffReturn("h1", 1_200)).toBeNull();
+    handOffReturn("h1", "/sessions/abc", 1_000);
+    expect(takeHandedOffReturn("h1", 1_000 + HANDOFF_TTL_MS + 1)).toBeNull();
+  });
+
+  test("only in-app addresses are honoured", () => {
+    handOffReturn("h1", "https://example.com/", 0);
+    expect(takeHandedOffReturn("h1", 0)).toBeNull();
+    handOffReturn("h1", "//example.com/x", 0);
+    expect(takeHandedOffReturn("h1", 0)).toBeNull();
+    expect(
+      returnFromHistoryState({ spawnFilesReturn: { hostId: "h1", href: "//x" } }, "h1"),
+    ).toBeNull();
+  });
+
+  test("the address is kept with the tab beside the folder", () => {
+    const state = historyStateWithReturn(
+      historyStateWithFolder({ a: 1 }, "h1", "/home/x"),
+      "h1",
+      "/w/1",
+    );
+    expect(returnFromHistoryState(state, "h1")).toBe("/w/1");
+    expect(returnFromHistoryState(state, "h2")).toBeNull();
+    expect(folderFromHistoryState(state, "h1")).toBe("/home/x");
+    expect(state.a).toBe(1);
   });
 });

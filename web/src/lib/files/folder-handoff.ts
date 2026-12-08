@@ -52,6 +52,50 @@ export function takeHandedOffFolder(hostId: string, now: number = Date.now()): s
   return handoff.path;
 }
 
+/** The key, beside the folder, for where the page's back arrow goes. */
+export const RETURN_STATE_KEY = "spawnFilesReturn";
+
+let pendingReturn: Handoff | null = null;
+
+/**
+ * Leave `href` (an in-app address, such as the session a path was clicked
+ * in) for the next Files page of `hostId`'s back arrow to return to.
+ */
+export function handOffReturn(hostId: string, href: string, now: number = Date.now()): void {
+  pendingReturn = { hostId, path: href, at: now };
+}
+
+/** The return address handed over for `hostId`, once. Only in-app paths count. */
+export function takeHandedOffReturn(hostId: string, now: number = Date.now()): string | null {
+  const handoff = pendingReturn;
+  if (!handoff || handoff.hostId !== hostId) return null;
+  pendingReturn = null;
+  if (now - handoff.at > HANDOFF_TTL_MS) return null;
+  return isInAppHref(handoff.path) ? handoff.path : null;
+}
+
+/** The return address this tab's history entry holds for `hostId`, if any. */
+export function returnFromHistoryState(state: unknown, hostId: string): string | null {
+  if (!isRecord(state)) return null;
+  const kept = state[RETURN_STATE_KEY];
+  if (!isRecord(kept) || kept.hostId !== hostId || typeof kept.href !== "string") return null;
+  return isInAppHref(kept.href) ? kept.href : null;
+}
+
+/** `state` with the return address recorded, everything else kept. */
+export function historyStateWithReturn(
+  state: unknown,
+  hostId: string,
+  href: string,
+): Record<string, unknown> {
+  return { ...(isRecord(state) ? state : {}), [RETURN_STATE_KEY]: { hostId, href } };
+}
+
+/** A path on this site: `/x`, never `//other.site` or a full URL. */
+function isInAppHref(href: string): boolean {
+  return href.startsWith("/") && !href.startsWith("//") && !href.startsWith("/\\");
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

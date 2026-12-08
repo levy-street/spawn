@@ -592,6 +592,13 @@
       }),
     );
     terminal.open(document.getElementById("terminal"));
+    // A tap on a path printed in the output names it to native, which checks
+    // it with the host and asks before opening it (`worker-paths.js`).
+    globalThis.spawnTerminalPaths?.installPathTaps(
+      document.getElementById("terminal"),
+      terminal,
+      (path) => api.post({ type: "path-tap", path }),
+    );
     // The DOM renderer, chosen rather than fallen back to. WebGL draws every
     // glyph into a canvas, and a canvas holds no text the system can select,
     // magnify, look up or copy — which is why selecting output used to need a
