@@ -4,10 +4,12 @@ import { type SwipeAction, SwipeableRow } from "@/components/gestures/swipeable-
 import { Icon } from "@/components/ui/icon";
 import { ListRow } from "@/components/ui/list-row";
 import { Menu, type MenuEntry } from "@/components/ui/menu";
+import { FlagDot } from "@/components/workspace-detail/session-flag";
 import { TabAttentionBadge } from "@/components/workspace-detail/tab-attention-badge";
 import { WorkspaceIcon } from "@/components/workspaces/workspace-icon";
 import type { WorkspaceOut } from "@/data/api/schemas/workspaces";
 import { attentionSummaryFromCounts } from "@/data/queries/alerts";
+import { flagSummaryLabel } from "@/data/selectors/session";
 import type { WorkspaceStats } from "@/data/types/domain";
 import { haptics } from "@/lib/haptics";
 import { opacity } from "@/theme";
@@ -196,6 +198,13 @@ export function WorkspaceRow({
                   summary={attentionSummaryFromCounts(stats.waiting, stats.dead)}
                   testID={`workspace-${workspace.id}-attention`}
                 />
+                {stats.flag ? (
+                  <FlagDot
+                    accessibilityLabel={flagSummaryLabel(stats.flag)}
+                    flag={stats.flag}
+                    testID={`workspace-${workspace.id}-flag-${stats.flag}`}
+                  />
+                ) : null}
                 <Pressable
                   accessibilityLabel={`${workspace.name} actions`}
                   accessibilityRole="button"

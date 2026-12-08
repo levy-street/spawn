@@ -236,6 +236,7 @@ const session: SessionOut = {
   agent_id: null,
   agent_session_id: null,
   attention_seen_at: null,
+  flag: null,
 };
 
 const host: HostOut = {

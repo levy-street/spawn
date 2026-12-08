@@ -74,6 +74,7 @@ const stats: WorkspaceStats = {
   waiting: 1,
   dead: 0,
   attention: 1,
+  flag: null,
   remainingTabs: 6,
   nominalRemainingPanes: 27,
   archived: false,

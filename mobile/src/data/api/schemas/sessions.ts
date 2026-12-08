@@ -28,6 +28,9 @@ export const SessionPatchSchema = z.object({
   /** Travels with `agent_id`: a fresh conversation for a fresh launch, null
    *  for a stop. */
   agent_session_id: z.string().max(64).nullable().optional(),
+  /** The owner's own mark on the window; null clears it. "fine" also marks
+   *  the window seen. */
+  flag: z.enum(["fine", "attention", "urgent"]).nullable().optional(),
 });
 /**
  * Run the same window on another host: the row — id, name, agent, skills —
@@ -81,6 +84,11 @@ export const SessionOutSchema = z.object({
    * seen, or from a server that predates it.
    */
   attention_seen_at: z.string().nullable().default(null),
+  /**
+   * The owner's own mark on the window, from the orb on it. A mark this
+   * client does not know reads as none rather than refusing the whole row.
+   */
+  flag: z.enum(["fine", "attention", "urgent"]).nullable().default(null).catch(null),
 });
 
 export type TilePlacement = z.infer<typeof TilePlacementSchema>;

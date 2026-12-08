@@ -121,6 +121,8 @@ export interface TabStats {
   waiting: number;
   dead: number;
   attention: number;
+  /** The most pressing mark the owner put on one of its windows; "fine" never travels. */
+  flag: "attention" | "urgent" | null;
   nominalRemaining: number;
   canAdd: boolean;
 }
@@ -134,6 +136,8 @@ export interface WorkspaceStats {
   waiting: number;
   dead: number;
   attention: number;
+  /** The most pressing mark the owner put on one of its windows; "fine" never travels. */
+  flag: "attention" | "urgent" | null;
   remainingTabs: number;
   nominalRemainingPanes: number;
   archived: boolean;

@@ -101,6 +101,46 @@ export function sessionUnseenAttention(session: Session): Attention {
   return since > seen ? level : null;
 }
 
+/**
+ * The owner's own mark on a window, set from the orb on it: it is fine, it
+ * needs attention, it is urgent. Separate from the automatic attention above,
+ * which says what the window did; this says what the owner thinks of it. The
+ * browser keeps the same list and words (web/src/lib/sessions.ts).
+ */
+export type SessionFlag = "fine" | "attention" | "urgent";
+
+/** Mildest first, which is also the order the orb's menu offers them. */
+export const SESSION_FLAGS: readonly SessionFlag[] = ["fine", "attention", "urgent"];
+
+export const SESSION_FLAG_LABEL: Record<SessionFlag, string> = {
+  fine: "Fine",
+  attention: "Needs attention",
+  urgent: "Urgent",
+};
+
+/**
+ * The most pressing mark among some windows, for a tab or a workspace to
+ * carry. Only the marks that ask for something travel: a window marked fine
+ * is the absence of news, so it never lights its tab.
+ */
+export function worstFlag(
+  sessions: Iterable<Pick<Session, "flag"> | undefined>,
+): Exclude<SessionFlag, "fine"> | null {
+  let worst: Exclude<SessionFlag, "fine"> | null = null;
+  for (const session of sessions) {
+    if (session?.flag === "urgent") return "urgent";
+    if (session?.flag === "attention") worst = "attention";
+  }
+  return worst;
+}
+
+/** What a tab or workspace says about the worst mark behind it. */
+export function flagSummaryLabel(flag: Exclude<SessionFlag, "fine">): string {
+  return flag === "urgent"
+    ? "A window is marked urgent"
+    : "A window is marked as needing attention";
+}
+
 export function attentionRank(session: Session): number {
   const attention = sessionAttention(session);
   return attention === "dead" ? 2 : attention === "waiting" ? 1 : 0;

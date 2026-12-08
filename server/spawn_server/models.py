@@ -1013,6 +1013,11 @@ class Session(Base):
     attention_seen_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # The owner's own mark on the window, set by hand from either frontend:
+    # "fine", "attention" or "urgent"; NULL for none. Separate from the
+    # automatic attention above, which says what the window did; this says
+    # what the owner thinks of it. Marking a window fine also marks it seen.
+    flag: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     owner: Mapped[User] = relationship(back_populates="sessions")
     host: Mapped[Host] = relationship(back_populates="sessions")

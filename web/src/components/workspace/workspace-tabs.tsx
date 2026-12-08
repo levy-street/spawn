@@ -23,6 +23,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { FlagDot, flagSummaryLabel } from "@/components/session/session-flag-orb";
 import { AttentionBadge } from "@/components/ui/attention-badge";
 import { Button } from "@/components/ui/button";
 import { confirm } from "@/components/ui/confirm";
@@ -77,6 +78,7 @@ import { templateSpecFromWorkspace } from "@/lib/workspace-templates";
 import {
   tabAttentionCount,
   tabAttentionLevel,
+  tabFlag,
   workspaceFolder,
   workspaceLiveSessionCount,
 } from "@/lib/workspaces";
@@ -1270,6 +1272,7 @@ export function WorkspaceTabs({
         const active = tab.id === activeTabId;
         const attention = tabAttentionCount(tab, sessionsById);
         const attentionLevel = tabAttentionLevel(tab, sessionsById);
+        const flag = tabFlag(tab, sessionsById);
         // The tab's shape, shared by the tab and by its rename: renaming
         // swaps the label for a field and changes nothing else, so the tab
         // keeps its place in the strip and its footing on the panel.
@@ -1387,6 +1390,9 @@ export function WorkspaceTabs({
                   puts on a workspace row — read before the name. */}
               <AttentionBadge count={attention} level={attentionLevel} />
               <span className="min-w-0 truncate">{tab.name}</span>
+              {/* The owner's own mark, a solid dot where the automatic badge
+                  is a pill: the worst one behind the tab. */}
+              {flag && <FlagDot flag={flag} label={flagSummaryLabel(flag)} />}
             </button>
             {canClose && (
               <button

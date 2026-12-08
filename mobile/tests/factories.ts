@@ -74,6 +74,7 @@ export function makeSession(overrides: Partial<Session> = {}): Session {
     agent_id: null,
     agent_session_id: null,
     attention_seen_at: null,
+    flag: null,
     ...overrides,
   };
 }

@@ -7,6 +7,7 @@ import {
   sessionTitle,
   sessionTitleDetail,
   sessionUnseenAttention,
+  worstFlag,
 } from "@/data/selectors/session";
 import type {
   DomainSnapshot,
@@ -37,6 +38,7 @@ export function tabStats(tab: WorkspaceTab, sessionsById: ReadonlyMap<string, Se
   let waiting = 0;
   let dead = 0;
   let attention = 0;
+  const marked: Session[] = [];
 
   for (const tile of tab.layout.tiles) {
     if (tile.widget) {
@@ -52,6 +54,7 @@ export function tabStats(tab: WorkspaceTab, sessionsById: ReadonlyMap<string, Se
     if (unseen === "waiting") waiting += 1;
     if (unseen === "dead") dead += 1;
     if (unseen !== null) attention += 1;
+    marked.push(session);
   }
 
   return {
@@ -62,6 +65,7 @@ export function tabStats(tab: WorkspaceTab, sessionsById: ReadonlyMap<string, Se
     waiting,
     dead,
     attention,
+    flag: worstFlag(marked),
     nominalRemaining: Math.max(0, 16 - tab.layout.tiles.length),
     canAdd: canAddTile(tab.layout),
   };
@@ -92,7 +96,7 @@ export function workspaceStats(
   sessionsById: ReadonlyMap<string, Session>,
 ): WorkspaceStats {
   const tabs = workspace.layout.tabs.map((tab) => tabStats(tab, sessionsById));
-  const sum = (field: keyof Omit<TabStats, "canAdd">) =>
+  const sum = (field: keyof Omit<TabStats, "canAdd" | "flag">) =>
     tabs.reduce((total, stats) => total + stats[field], 0);
   return {
     tabs: tabs.length,
@@ -103,6 +107,7 @@ export function workspaceStats(
     waiting: sum("waiting"),
     dead: sum("dead"),
     attention: sum("attention"),
+    flag: worstFlag(tabs),
     remainingTabs: Math.max(0, 8 - tabs.length),
     nominalRemainingPanes: sum("nominalRemaining"),
     archived: workspace.archived_at !== null,

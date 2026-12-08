@@ -34,6 +34,7 @@ const SESSION: Session = {
   agent_id: null,
   agent_session_id: null,
   attention_seen_at: null,
+  flag: null,
 };
 
 function alert(overrides: Partial<AlertEvent> = {}): AlertEvent {

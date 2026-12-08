@@ -20,6 +20,7 @@ import { restartConversationHooks } from "@/data/queries/conversation";
 import { killSession, removeSessionPanes } from "@/data/queries/session-teardown";
 import { qk } from "@/data/queryKeys";
 import { isRestartConflict } from "@/data/selectors/lost-session-restart";
+import type { SessionFlag } from "@/data/selectors/session";
 import type { AgentDef } from "@/data/types/domain";
 
 /** Definitions change when someone edits them in Settings, not per keystroke. */
@@ -152,6 +153,21 @@ export function useRenameTerminalSession(sessionId: string) {
     onSuccess: (session) => {
       queryClient.setQueryData(qk.session(sessionId), session);
       void queryClient.invalidateQueries({ queryKey: qk.sessions() });
+    },
+  });
+}
+
+/** The owner's mark from the orb on a window. Marking it fine also marks it
+ *  seen, so the server's answer carries a fresh `attention_seen_at`. */
+export function useSetSessionFlag(sessionId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (flag: SessionFlag | null) => patchSession(sessionId, { flag }),
+    onSuccess: (session) => {
+      queryClient.setQueryData(qk.session(sessionId), session);
+      queryClient.setQueryData<SessionOut[]>(qk.sessions(), (list) =>
+        list?.map((item) => (item.id === session.id ? session : item)),
+      );
     },
   });
 }

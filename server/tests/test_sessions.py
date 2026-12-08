@@ -590,6 +590,48 @@ async def test_marking_an_ended_session_seen(client):
     assert await _seen_stamp(session_id) == stamp
 
 
+async def test_session_flag_is_the_owners_mark_and_fine_also_marks_it_seen(client):
+    """The orb on a window: the owner marks it fine, needing attention or
+    urgent, or clears the mark. Marking it fine is the owner saying they have
+    dealt with it, so its automatic badge clears too; the other marks say
+    nothing about having looked. Anything else is refused."""
+    token = await _signup(client, "session-flag@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+    host_id = await _create_host("session-flag@example.com")
+    session_id = await _create_session_row(
+        "session-flag@example.com",
+        host_id,
+        last_output_at=datetime.now(UTC) - timedelta(seconds=30),
+    )
+    url = f"/api/sessions/{session_id}"
+
+    r = await client.get(url, headers=auth)
+    assert r.json()["flag"] is None
+
+    r = await client.patch(url, json={"flag": "urgent"}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["flag"] == "urgent"
+    assert r.json()["attention_seen_at"] is None
+
+    r = await client.patch(url, json={"flag": "attention"}, headers=auth)
+    assert r.json()["flag"] == "attention"
+    assert r.json()["attention_seen_at"] is None
+
+    r = await client.patch(url, json={"flag": "fine"}, headers=auth)
+    assert r.json()["flag"] == "fine"
+    assert r.json()["attention_seen_at"] is not None
+
+    # A rename says nothing about the mark.
+    r = await client.patch(url, json={"name": "build"}, headers=auth)
+    assert r.json()["flag"] == "fine"
+
+    r = await client.patch(url, json={"flag": None}, headers=auth)
+    assert r.json()["flag"] is None
+
+    r = await client.patch(url, json={"flag": "red"}, headers=auth)
+    assert r.status_code == 422
+
+
 async def test_session_restart_dispatches_shell_respawn(client):
     token = await _signup(client, "session-restart@example.com")
     auth = {"Authorization": f"Bearer {token}"}

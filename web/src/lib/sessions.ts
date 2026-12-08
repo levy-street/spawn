@@ -151,6 +151,39 @@ export function sessionsToMarkSeen(
   return due;
 }
 
+/**
+ * The owner's own mark on a window, set from the orb on it: it is fine, it
+ * needs attention, it is urgent. Separate from the automatic attention above,
+ * which says what the window did; this says what the owner thinks of it. The
+ * phone keeps the same list and words (mobile selectors/session.ts).
+ */
+export type SessionFlag = "fine" | "attention" | "urgent";
+
+/** Mildest first, which is also the order the orb's menu offers them. */
+export const SESSION_FLAGS: readonly SessionFlag[] = ["fine", "attention", "urgent"];
+
+export const SESSION_FLAG_LABEL: Record<SessionFlag, string> = {
+  fine: "Fine",
+  attention: "Needs attention",
+  urgent: "Urgent",
+};
+
+/**
+ * The most pressing mark among some windows, for the tab and the sidebar to
+ * carry. Only the marks that ask for something travel: a window marked fine
+ * is the absence of news, so it never lights its tab.
+ */
+export function worstFlag(
+  sessions: Iterable<Pick<Session, "flag"> | undefined>,
+): Exclude<SessionFlag, "fine"> | null {
+  let worst: Exclude<SessionFlag, "fine"> | null = null;
+  for (const session of sessions) {
+    if (session?.flag === "urgent") return "urgent";
+    if (session?.flag === "attention") worst = "attention";
+  }
+  return worst;
+}
+
 /** What the window is doing, seen or not: stopped, or quiet waiting on you. */
 export function sessionAttentionState(session: Session): "waiting" | "dead" | null {
   if (session.status === "exited" || session.status === "killed") return "dead";

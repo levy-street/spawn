@@ -26,6 +26,7 @@ import {
 import { createPortal } from "react-dom";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
 import { AgentIcon, agentDisplayName } from "@/components/icons/AgentIcon";
+import { SessionFlagOrb } from "@/components/session/session-flag-orb";
 import { SessionTranscriptsDialog } from "@/components/session/session-transcripts-dialog";
 import { useLiveTerminal } from "@/components/terminal/LiveTerminalProvider";
 import type { TerminalHandle } from "@/components/terminal/Terminal";
@@ -469,6 +470,7 @@ export function SessionPane({
             }}
           />
         )}
+        {session && <SessionFlagOrb session={session} onError={onError} />}
         <DropdownMenu
           align="end"
           renderTrigger={(props) => (

@@ -375,6 +375,11 @@ export const SessionSchema = z.object({
    * seen, or from a server that predates it.
    */
   attention_seen_at: z.string().nullable().default(null),
+  /**
+   * The owner's own mark on the window, from the orb on it. A mark this
+   * client does not know reads as none rather than refusing the whole row.
+   */
+  flag: z.enum(["fine", "attention", "urgent"]).nullable().default(null).catch(null),
 });
 export type Session = z.infer<typeof SessionSchema>;
 
@@ -1372,7 +1377,13 @@ export const sessions = {
     }),
   update: (
     id: string,
-    body: { name?: string | null; agent_id?: string | null; agent_session_id?: string | null },
+    body: {
+      name?: string | null;
+      agent_id?: string | null;
+      agent_session_id?: string | null;
+      /** The owner's mark; null clears it. "fine" also marks the window seen. */
+      flag?: "fine" | "attention" | "urgent" | null;
+    },
   ) =>
     api(`/api/sessions/${id}`, {
       method: "PATCH",

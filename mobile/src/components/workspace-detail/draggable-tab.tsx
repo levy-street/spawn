@@ -6,9 +6,11 @@ import { scheduleOnRN } from "react-native-worklets";
 import { attentionAccessibilityLabel } from "@/components/alerts/attention-badge";
 import { Icon } from "@/components/ui/icon";
 import { Text } from "@/components/ui/text";
+import { FlagDot } from "@/components/workspace-detail/session-flag";
 import { TabAttentionBadge } from "@/components/workspace-detail/tab-attention-badge";
 import { tabDestinationIndex } from "@/components/workspace-detail/tab-reorder";
 import type { AttentionSummary } from "@/data/queries/alerts";
+import { flagSummaryLabel } from "@/data/selectors/session";
 import type { WorkspaceTab } from "@/data/types/layout";
 import { duration, layer, shadow, spacing, useTheme } from "@/theme";
 import { sizing } from "@/theme/sizing";
@@ -39,6 +41,8 @@ export interface TabDragValues {
 interface DraggableTabProps {
   active: boolean;
   attention: AttentionSummary | null;
+  /** The most pressing mark the owner put on a window in this tab. */
+  flag?: "attention" | "urgent" | null;
   canClose: boolean;
   dragValues: TabDragValues;
   dragging: boolean;
@@ -66,6 +70,7 @@ interface DraggableTabProps {
 export function DraggableTab({
   active,
   attention,
+  flag = null,
   canClose,
   dragValues,
   dragging,
@@ -86,9 +91,11 @@ export function DraggableTab({
   const theme = useTheme();
   const connected = active && tab.layout.tiles.length > 0;
   const dragEnabled = tabCount > 1;
-  const tabAccessibilityLabel = attention
-    ? `${tab.name}, ${attentionAccessibilityLabel(attention)}`
-    : tab.name;
+  const tabAccessibilityLabel = [
+    tab.name,
+    ...(attention ? [attentionAccessibilityLabel(attention)] : []),
+    ...(flag ? [flagSummaryLabel(flag)] : []),
+  ].join(", ");
 
   const gesture = useMemo(
     () =>
@@ -296,6 +303,9 @@ export function DraggableTab({
           >
             {tab.name}
           </Text>
+          {/* The owner's own mark, a solid dot where the automatic badge is a
+              plate: the worst one behind the tab. */}
+          {flag ? <FlagDot flag={flag} testID={`tab-flag-${tab.id}-${flag}`} /> : null}
         </Pressable>
       </GestureDetector>
       {canClose ? (

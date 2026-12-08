@@ -10,6 +10,7 @@ import {
   sessionTitle,
   sessionUnseenAttention,
   terminalHasNewOutput,
+  worstFlag,
 } from "@/data/selectors/session";
 import type { Host, Session, TransportState } from "@/data/types/domain";
 
@@ -39,6 +40,7 @@ function session(overrides: Partial<Session> = {}): Session {
     agent_id: null,
     agent_session_id: null,
     attention_seen_at: null,
+    flag: null,
     ...overrides,
   };
 }
@@ -241,5 +243,17 @@ describe("sessionUnseenAttention", () => {
     ).toBeNull();
     // Seeing a window never invents attention it does not have.
     expect(sessionUnseenAttention(session({ attention_seen_at: iso(5_000) }))).toBeNull();
+  });
+});
+
+describe("worstFlag", () => {
+  it("lets urgent beat needs attention, and never lets fine travel to a tab", () => {
+    expect(worstFlag([session({ flag: "fine" }), undefined])).toBeNull();
+    expect(worstFlag([session({ flag: "attention" }), session({ flag: "fine" })])).toBe(
+      "attention",
+    );
+    expect(
+      worstFlag([session({ flag: "attention" }), session({ flag: "urgent" }), session()]),
+    ).toBe("urgent");
   });
 });

@@ -18,6 +18,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { SessionFilesAside, SessionFilesPanel } from "@/components/files/session-files-aside";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
 import { agentDisplayName } from "@/components/icons/AgentIcon";
+import { SessionFlagOrb } from "@/components/session/session-flag-orb";
 import { SessionTranscriptsDialog } from "@/components/session/session-transcripts-dialog";
 import { ConnectionChip } from "@/components/terminal/ConnectionChip";
 import { useLiveTerminal } from "@/components/terminal/LiveTerminalProvider";
@@ -357,6 +358,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
         >
           <FolderOpen className="size-4" aria-hidden />
         </Button>
+        <SessionFlagOrb session={session} onError={setErrorMessage} />
         <DropdownMenu
           align="end"
           renderTrigger={(props) => (

@@ -32,6 +32,7 @@ import { type PaneDragValues, tabIndexAtPoint } from "@/components/workspace-det
 import { tabDestinationIndex, tabInsertionX } from "@/components/workspace-detail/tab-reorder";
 import { TAB_LIMIT_MESSAGE } from "@/data/layout/tabs";
 import { tabAttentionSummary } from "@/data/queries/alerts";
+import { tabStats } from "@/data/selectors/workspace";
 import type { Session } from "@/data/types/domain";
 import type { WorkspaceTab } from "@/data/types/layout";
 import { haptics } from "@/lib/haptics";
@@ -352,6 +353,7 @@ export function TabStrip({
             <DraggableTab
               active={index === activeIndex}
               attention={tabAttentionSummary(tab, sessionsById)}
+              flag={tabStats(tab, sessionsById).flag}
               canClose={tabs.length > 1}
               dragValues={dragValues}
               dragging={draggingId === tab.id}

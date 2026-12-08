@@ -218,6 +218,7 @@ function row(hostId: string): Session {
     agent_id: null,
     agent_session_id: null,
     attention_seen_at: null,
+    flag: null,
   };
 }
 
