@@ -258,6 +258,33 @@ prepending `/`. Upload roots deliberately reject UNC and device namespaces in
 the first Windows release because their reparse, identity, hard-link, and
 atomic-move guarantees have not been established.
 
+A Windows path that leaves the Win32 file API is the plain form (`C:\…`,
+`\\server\share\…`), never the verbatim one `std::fs::canonicalize` gives
+(`\\?\C:\…`), by the one helper `platform::plain_windows_path`: the folder a
+session's shell starts in and its worker reports (`worker::session_folder`;
+spawnd keeps it for the window, and an upload's path, sent to the device, is
+built on it), anything spawnd puts in a session's environment, the paths
+sent to a client (the home folder and listings, an upload's path, an
+agent's path in the Host Agents check), and a program
+named on a command line (the session's shell and the batch file it runs,
+and `run_program_capture`'s probes and the cmd shim they hand to cmd.exe,
+which takes its command text as is, `raw_arg`, built only from fixed
+words). One path a person reads is still verbatim: the running executable
+that `spawnd status` shows on the host itself. The verbatim form stays where
+it is used on purpose: the
+host files root capability is opened from it, while the home folder and
+listings carry its plain name (`host_files::windows_wire_path`, with no
+length limit, since that name is only shown and compared, never opened), and a
+client's path is compared with that plain name component by component,
+ignoring case, so a verbatim spelling never matches it. A folder with no
+plain spelling (`\\?\Volume{…}\…`), or whose plain spelling canonicalizes to
+another folder (Win32 drops a final dot), stays verbatim, and its session
+starts in that form. A folder whose plain form would reach 260 UTF-16 units
+stays verbatim too, but Windows starts no process in a current directory
+longer than MAX_PATH, so a session there fails to start, as it always has.
+Hashes of a canonical path (instance and keyring tags) keep hashing the
+bytes canonicalize gives.
+
 Construct every installed binary name with `std::env::consts::EXE_SUFFIX` via
 the platform helpers. Tags precede the suffix: `spawnd.prev.exe`,
 `spawnd.tmp.<pid>.exe`, and `spawnd.failed.<pid>.exe`; `spawnd.updating` is data
@@ -1173,7 +1200,8 @@ stderr is NUL) and exits before its endpoint exists, so the session does not
 start.
 
 A path the shell or a person reads carries no verbatim `\\?\` prefix, which
-`std::fs::canonicalize` adds on Windows and Explorer refuses: the Run value
+`std::fs::canonicalize` adds on Windows and Explorer refuses (for sessions
+and clients, see "Platform boundaries and Windows paths"): the Run value
 (started through the shell at sign-in), the launch record, the task's
 `<Command>` and `<WorkingDirectory>`, and the worker path in a failed
 session's log line (`platform::plain_windows_path`; a path whose plain form

@@ -2840,6 +2840,65 @@ mod tests {
         );
     }
 
+    /// The root capability is opened from the verbatim path canonicalize
+    /// gives; what a client is sent, and what it sends back is compared with,
+    /// is that root's plain name. A plain path inside it is accepted, one
+    /// beside or above it refused, and a verbatim spelling never matches it.
+    #[cfg(windows)]
+    #[test]
+    fn plain_paths_are_compared_against_the_plain_name_of_a_verbatim_root() {
+        let root = windows_wire_path(Path::new(r"\\?\C:\Users\someone"));
+        assert_eq!(root, PathBuf::from(r"C:\Users\someone"));
+        assert_eq!(
+            relative_to_root(&root, Path::new(r"C:\Users\someone\src\notes.txt")).unwrap(),
+            PathBuf::from(r"src\notes.txt")
+        );
+        assert_eq!(
+            relative_to_root(&root, Path::new(r"C:\Users\someone")).unwrap(),
+            PathBuf::new()
+        );
+        for outside in [
+            r"C:\Users\someone2\notes.txt",
+            r"C:\Users\someone.old",
+            r"C:\Users",
+            r"D:\Users\someone\notes.txt",
+            r"\\?\C:\Users\someone\notes.txt",
+            r"\\?\UNC\server\share\someone",
+        ] {
+            assert_eq!(
+                relative_to_root(&root, Path::new(outside))
+                    .unwrap_err()
+                    .code,
+                "outside_root",
+                "{outside}"
+            );
+        }
+        // A display name is never opened by its spelling, so a root too deep
+        // for the plain form to open is still shown plain.
+        let deep = format!(r"C:\Users\someone\{}", "d".repeat(250));
+        assert_eq!(
+            windows_wire_path(Path::new(&format!(r"\\?\{deep}"))),
+            PathBuf::from(&deep)
+        );
+    }
+
+    /// The home folder a client is sent: the canonical root, on Windows in
+    /// its plain spelling, and elsewhere byte for byte as canonicalize gives it.
+    #[tokio::test]
+    async fn the_home_folder_sent_to_clients_is_the_plain_canonical_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(temp.path()).unwrap();
+        let canonical = canonical.to_str().unwrap();
+        let home = HostFileService::rooted_at(temp.path())
+            .await
+            .unwrap()
+            .home_dir();
+        assert!(!home.starts_with(r"\\?\"), "{home:?}");
+        assert_eq!(home, crate::platform::plain_windows_path(canonical));
+        #[cfg(unix)]
+        assert_eq!(home.as_bytes(), canonical.as_bytes());
+    }
+
     #[tokio::test]
     async fn atomic_write_verifies_length_hash_and_no_clobber() {
         let temp = tempfile::tempdir().unwrap();

@@ -3311,8 +3311,14 @@ async fn check_host_agent(
 }
 
 async fn binary_path(bin: &str, env: &BTreeMap<String, String>) -> Option<String> {
-    resolve_program_in_env(Path::new(bin), env)
-        .map(|resolved| resolved.path.to_string_lossy().into_owned())
+    resolve_program_in_env(Path::new(bin), env).map(|resolved| shown_program_path(&resolved.path))
+}
+
+/// An agent's program as the Host Agents panel shows it: only shown, never
+/// opened, so on Windows the plain spelling of the canonical path the
+/// resolver gives (`platform::plain_windows_path`); elsewhere as it is.
+fn shown_program_path(path: &Path) -> String {
+    crate::platform::plain_windows_path(&path.to_string_lossy()).into_owned()
 }
 
 fn env_get_ci<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a String> {
@@ -3951,10 +3957,19 @@ pub(crate) async fn run_program_capture_in(
         command.args(args);
         command
     };
+    // Started, and a cmd shim named to cmd.exe, by the plain path a person
+    // would type, never the verbatim one the resolver's canonicalize gives
+    // (`platform::plain_windows_path`).
+    #[cfg(windows)]
+    let program_path = resolved
+        .path
+        .to_str()
+        .map(|text| PathBuf::from(crate::platform::plain_windows_path(text).as_ref()))
+        .unwrap_or_else(|| resolved.path.clone());
     #[cfg(windows)]
     let mut command = match resolved.kind {
         crate::platform::ProgramKind::Native => {
-            let mut command = Command::new(&resolved.path);
+            let mut command = Command::new(&program_path);
             command.args(args);
             command
         }
@@ -3964,9 +3979,17 @@ pub(crate) async fn run_program_capture_in(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("cmd.exe"));
             let mut command = Command::new(comspec);
-            command.env("SPAWN_CMD_SHIM", &resolved.path);
-            command.args(["/d", "/s", "/c"]);
-            command.arg(cmd_shim_command_line(args).expect("fixed shim arguments were checked"));
+            // The path stays in the variable, expanded inside quotes, where
+            // `&`, `|`, `<`, `>` and `^` are literal and a `%` is not expanded
+            // again; delayed expansion is off, so a `!` is literal too.
+            command.env("SPAWN_CMD_SHIM", &program_path);
+            command.args(["/d", "/v:OFF", "/s", "/c"]);
+            // As is: cmd.exe reads its own quoting, not the `\"` escapes
+            // `arg` would add, which it took as part of the command name, so
+            // no shim ever ran. Only the fixed words `cmd_shim_command_line`
+            // admits are in it.
+            command
+                .raw_arg(cmd_shim_command_line(args).expect("fixed shim arguments were checked"));
             command
         }
     };
@@ -5333,6 +5356,102 @@ mod tests {
             "{capture:?}"
         );
         assert_eq!(capture.output, "fixture-ok");
+    }
+
+    /// A program is started by its plain path: the resolver's canonicalize
+    /// gives the verbatim one, which would otherwise be the program's own
+    /// name on its command line. cmd.exe says what it was started with.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_is_started_by_its_plain_path() {
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let resolved = resolve_program_in_env(Path::new("cmd"), &env).unwrap();
+        assert_eq!(resolved.kind, crate::platform::ProgramKind::Native);
+        let expected =
+            crate::platform::plain_windows_path(resolved.path.to_str().unwrap()).into_owned();
+        assert!(!expected.starts_with(r"\\?\"), "{expected:?}");
+        let capture = run_program_capture(
+            "cmd",
+            &["/d", "/c", "echo", "%CMDCMDLINE%"],
+            Duration::from_secs(20),
+            4096,
+            None,
+        )
+        .await;
+        assert!(capture.exited && capture.success, "{capture:?}");
+        assert!(
+            capture
+                .output
+                .trim_start_matches('"')
+                .to_lowercase()
+                .starts_with(&expected.to_lowercase()),
+            "cmd.exe was started as {:?}, not by {expected:?}",
+            capture.output
+        );
+        assert!(!capture.output.contains(r"\\?\"), "{capture:?}");
+    }
+
+    /// A cmd shim runs, and is named to cmd.exe by its plain path: the
+    /// resolver's canonicalize gives the verbatim one, which the shim would
+    /// otherwise see as its own name (`%~f0`) and build its paths from. The
+    /// folder has a space and an `&`, which cmd.exe must take as part of the
+    /// name.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cmd_shim_is_started_by_its_plain_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("npm & co");
+        fs::create_dir(&folder).unwrap();
+        let shim = folder.join("agent.cmd");
+        fs::write(&shim, b"@echo off\r\necho \"shim:%~f0:%1\"\r\n").unwrap();
+        let canonical = fs::canonicalize(&shim).unwrap();
+        let expected =
+            crate::platform::plain_windows_path(canonical.to_str().unwrap()).into_owned();
+        assert!(!expected.starts_with(r"\\?\"), "{expected:?}");
+        let capture = run_program_capture(
+            shim.to_str().unwrap(),
+            &["--version"],
+            Duration::from_secs(20),
+            4096,
+            None,
+        )
+        .await;
+        assert!(capture.exited && capture.success, "{capture:?}");
+        assert!(
+            capture
+                .output
+                .eq_ignore_ascii_case(&format!("\"shim:{expected}:--version\"")),
+            "the shim saw itself as {:?}, not {expected:?}",
+            capture.output
+        );
+    }
+
+    /// The agent path the Host Agents panel shows: plain where the resolver
+    /// gave the verbatim form, byte for byte otherwise.
+    #[test]
+    fn an_agent_path_sent_to_clients_is_plain() {
+        for (resolved, shown) in [
+            (
+                r"\\?\C:\Users\someone\AppData\Roaming\npm\claude.cmd",
+                r"C:\Users\someone\AppData\Roaming\npm\claude.cmd",
+            ),
+            (
+                r"\\?\UNC\fileserver\share\tools\codex.exe",
+                r"\\fileserver\share\tools\codex.exe",
+            ),
+            (
+                r"C:\Users\someone\.local\bin\claude.exe",
+                r"C:\Users\someone\.local\bin\claude.exe",
+            ),
+            (
+                "/home/someone/.local/bin/claude",
+                "/home/someone/.local/bin/claude",
+            ),
+        ] {
+            assert_eq!(shown_program_path(Path::new(resolved)), shown);
+        }
+        let deep = format!(r"\\?\C:\Users\someone\{}\claude.exe", "d".repeat(250));
+        assert_eq!(shown_program_path(Path::new(&deep)), deep);
     }
 
     /// A process id, read from a file the fixture wrote it to.

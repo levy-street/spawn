@@ -1632,7 +1632,8 @@ impl RepaintNudge {
 pub struct SessionHandle {
     pub session_id: Uuid,
     /// Canonical cwd capability root reported by the worker that owns this
-    /// exact backend generation.
+    /// exact backend generation (on Windows the plain spelling its shell
+    /// started in; an upload's path, sent to the device, is built on it).
     pub cwd: Arc<str>,
     /// The session's shell, as its worker reported it; 0 when the worker did
     /// not say. Read only to find the window's own processes (`host_conv`).
