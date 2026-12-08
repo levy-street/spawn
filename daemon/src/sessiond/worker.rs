@@ -1234,13 +1234,7 @@ fn env_value_case_insensitive(
 #[cfg(windows)]
 fn batch_command_string(script: &std::path::Path, args: &[String]) -> Result<String> {
     let script = script.to_str().context("batch command path is not UTF-8")?;
-    let script = if let Some(unc) = script.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(dos) = script.strip_prefix(r"\\?\") {
-        dos.to_owned()
-    } else {
-        script.to_owned()
-    };
+    let script = crate::platform::plain_windows_path(script);
     if script.contains('"') || script.ends_with('\\') {
         bail!("batch command path is invalid");
     }
@@ -2182,6 +2176,50 @@ mod windows_tests {
             windows_process_path(std::path::Path::new(r"\\?\Volume{abc}\tool.exe")),
             PathBuf::from(r"\\?\Volume{abc}\tool.exe")
         );
+    }
+
+    /// What the T_START handler does, on a real folder: canonicalize gives
+    /// the verbatim form, and the shell's folder is its plain spelling, which
+    /// canonicalizes back to the same folder.
+    #[test]
+    fn a_real_folder_starts_the_shell_in_its_plain_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(temp.path()).unwrap();
+        let canonical = canonical.to_str().unwrap();
+        assert!(canonical.starts_with(r"\\?\"), "{canonical:?}");
+        let folder = session_folder(canonical, |plain| std::fs::canonicalize(plain).ok());
+        assert!(!folder.starts_with(r"\\?\"), "{folder:?}");
+        assert_eq!(folder, crate::platform::plain_windows_path(canonical));
+        assert_eq!(
+            std::fs::canonicalize(&folder).unwrap().to_str().unwrap(),
+            canonical
+        );
+    }
+
+    /// A folder whose name ends in a dot, made through the verbatim form:
+    /// Win32 drops that dot from the plain spelling, which then names
+    /// another folder or none, so the shell keeps the verbatim form.
+    #[test]
+    fn a_real_folder_with_a_final_dot_stays_verbatim() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let dotted = PathBuf::from(format!(r"{}\notes.", base.to_str().unwrap()));
+        std::fs::create_dir(&dotted).unwrap();
+        let canonical = std::fs::canonicalize(&dotted).unwrap();
+        let canonical = canonical.to_str().unwrap().to_owned();
+        assert!(canonical.ends_with(r"\notes."), "{canonical:?}");
+        assert_eq!(
+            session_folder(&canonical, |plain| std::fs::canonicalize(plain).ok()),
+            canonical
+        );
+        // And with an undotted `notes` beside it, which the plain spelling
+        // would name instead.
+        std::fs::create_dir(base.join("notes")).unwrap();
+        assert_eq!(
+            session_folder(&canonical, |plain| std::fs::canonicalize(plain).ok()),
+            canonical
+        );
+        std::fs::remove_dir(&dotted).unwrap();
     }
 
     #[test]

@@ -3311,8 +3311,14 @@ async fn check_host_agent(
 }
 
 async fn binary_path(bin: &str, env: &BTreeMap<String, String>) -> Option<String> {
-    resolve_program_in_env(Path::new(bin), env)
-        .map(|resolved| resolved.path.to_string_lossy().into_owned())
+    resolve_program_in_env(Path::new(bin), env).map(|resolved| shown_program_path(&resolved.path))
+}
+
+/// An agent's program as the Host Agents panel shows it: only shown, never
+/// opened, so on Windows the plain spelling of the canonical path the
+/// resolver gives (`platform::plain_windows_path`); elsewhere as it is.
+fn shown_program_path(path: &Path) -> String {
+    crate::platform::plain_windows_path(&path.to_string_lossy()).into_owned()
 }
 
 fn env_get_ci<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a String> {
@@ -5418,6 +5424,34 @@ mod tests {
             "the shim saw itself as {:?}, not {expected:?}",
             capture.output
         );
+    }
+
+    /// The agent path the Host Agents panel shows: plain where the resolver
+    /// gave the verbatim form, byte for byte otherwise.
+    #[test]
+    fn an_agent_path_sent_to_clients_is_plain() {
+        for (resolved, shown) in [
+            (
+                r"\\?\C:\Users\someone\AppData\Roaming\npm\claude.cmd",
+                r"C:\Users\someone\AppData\Roaming\npm\claude.cmd",
+            ),
+            (
+                r"\\?\UNC\fileserver\share\tools\codex.exe",
+                r"\\fileserver\share\tools\codex.exe",
+            ),
+            (
+                r"C:\Users\someone\.local\bin\claude.exe",
+                r"C:\Users\someone\.local\bin\claude.exe",
+            ),
+            (
+                "/home/someone/.local/bin/claude",
+                "/home/someone/.local/bin/claude",
+            ),
+        ] {
+            assert_eq!(shown_program_path(Path::new(resolved)), shown);
+        }
+        let deep = format!(r"\\?\C:\Users\someone\{}\claude.exe", "d".repeat(250));
+        assert_eq!(shown_program_path(Path::new(&deep)), deep);
     }
 
     /// A process id, read from a file the fixture wrote it to.
