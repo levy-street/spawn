@@ -133,9 +133,14 @@ The iOS runner allows one 600-second installation attempt after its bounded
 300-second boot wait; a cold hosted run exceeded the previous 120-second
 installation limit. The cause of that timeout was not captured. The Settings
 warm-up that follows installation is the first app launch after a cold boot:
-it took 12 to 55 seconds on passing runs and has hung past its 120-second limit
-when issued about 30 seconds after the boot wait finished, so a timed-out
-warm-up launch is tried once more with the same limit. Simulator
+it took 12 to 55 seconds on passing runs, and on failing runs it hung past its
+120-second limit when issued 18 to 38 seconds after the boot wait, as did a
+second launch on the same boot. So a timed-out warm-up launch restarts the
+simulator (shutdown, boot and the same 300-second boot wait; the installed app
+is kept) and launches Settings once more with the same limit. A timeout after
+the restart, or any other failure, fails setup: the timed background cases
+launch Settings the same way, so skipping the warm-up would only move the
+failure into a product case. Simulator
 selection is now saved before boot/install in `native-platform.json`, and
 `native-runner.jsonl` records command timing, free disk space, separate stdout
 and stderr, and failures with credentials redacted. Setup failures report a

@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import uuid
 
 APP_ID = "dev.spawnd.acceptance"
+SIMULATOR_BOOT_TIMEOUT_SECONDS = 300
 SIMULATOR_INSTALL_TIMEOUT_SECONDS = 600
 # A backstop behind the fixture's own deadlines, never shorter than them: the
 # fixture gives its daemon DAEMON_REGISTRATION_SECONDS (180) to register inside
@@ -206,7 +207,7 @@ class Runner:
             self.platform_phase(platform_info, "booting")
             if selected[1]["state"] != "Booted":
                 self.simctl("boot", self.device)
-            self.simctl("bootstatus", self.device, "-b", timeout=300)
+            self.simctl("bootstatus", self.device, "-b", timeout=SIMULATOR_BOOT_TIMEOUT_SECONDS)
             self.platform_phase(platform_info, "installing")
             # Installation exceeded the default 120s on a cold hosted run.
             # Give setup one larger bounded attempt; product cases are not retried.
@@ -225,18 +226,46 @@ class Runner:
 
     def warm_settings(self) -> None:
         # The first Settings launch after a cold boot took 12 to 55 seconds on
-        # passing hosted runs, after the boot wait above had already finished.
-        # Issued about 30 seconds after that wait, it has also hung past its
-        # limit with the home screen showing. A timed-out launch is tried once
-        # more, with the same limit; any other failure, or a second timeout,
-        # still fails setup.
-        for attempt in (1, 2):
-            try:
-                self.simctl("launch", self.device, "com.apple.Preferences")
-                return
-            except subprocess.TimeoutExpired:
-                if attempt == 2:
-                    raise
+        # ten passing hosted runs. On four failing runs it was issued 18 to 38
+        # seconds after the boot wait and hung for its whole limit with the
+        # home screen showing; on all three runs that tried again, a second
+        # launch on the same simulator two minutes later hung as well. Waiting
+        # on that boot did not help, so a timed-out launch restarts the
+        # simulator and is tried once more. Nothing else is running on the
+        # simulator yet (the fixture and the app start after this), and a
+        # shutdown keeps the installed app. Worst case, the warm-up now takes
+        # 780 seconds instead of 240.
+        #
+        # A timeout after the restart still fails setup. The timed background
+        # cases switch to Settings with this same 120-second launch, the
+        # fixture waits only 90 seconds for that command, and the short case
+        # repeats over-long cycles, not timed-out ones; so skipping the
+        # warm-up would only move this failure into a product case. Any other
+        # failure fails setup at once.
+        try:
+            self.simctl("launch", self.device, "com.apple.Preferences")
+            return
+        except subprocess.TimeoutExpired:
+            self.diagnostic({"warm_settings": "restarting the simulator after a timed-out launch"})
+        self.restart_simulator()
+        try:
+            self.simctl("launch", self.device, "com.apple.Preferences")
+        except subprocess.TimeoutExpired as error:
+            self.diagnostic({"warm_settings": "failed after a restart"})
+            raise TimeoutError(
+                f"Settings did not launch within {error.timeout:g} seconds, "
+                "before or after a simulator restart"
+            ) from error
+
+    def restart_simulator(self) -> None:
+        # A simulator that stopped on its own is booted again all the same.
+        try:
+            self.simctl("shutdown", self.device)
+        except subprocess.CalledProcessError as error:
+            if "current state: Shutdown" not in (error.stderr or ""):
+                raise
+        self.simctl("boot", self.device)
+        self.simctl("bootstatus", self.device, "-b", timeout=SIMULATOR_BOOT_TIMEOUT_SECONDS)
 
     def launch(self) -> None:
         if self.args.platform == "android":
