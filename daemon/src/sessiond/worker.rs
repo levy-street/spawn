@@ -28,8 +28,6 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::RawFd;
-#[cfg(windows)]
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -868,10 +866,10 @@ async fn handle_frame(
             if !canonical_cwd.is_dir() {
                 bail!("session cwd capability root is not a directory");
             }
-            spec.cwd = canonical_cwd
+            let canonical_cwd = canonical_cwd
                 .to_str()
-                .context("session cwd capability root is not UTF-8")?
-                .to_string();
+                .context("session cwd capability root is not UTF-8")?;
+            spec.cwd = session_folder(canonical_cwd, |plain| std::fs::canonicalize(plain).ok());
             let (cols, rows) = (spec.cols.max(1), spec.rows.max(1));
             let opened = ScrollbackLog::with_limits(
                 &setup.dir,
@@ -1186,31 +1184,41 @@ fn resolve_windows_start_program(spec: &wire::StartSpec) -> Result<PathBuf> {
     bail!("session command was not found in START PATH/PATHEXT")
 }
 
+/// The folder a session's shell starts in, from `canonical`, the folder as
+/// `std::fs::canonicalize` names it. On Windows that is the verbatim form
+/// (`\\?\C:\…`), which the shell would start in and show (`cmd.exe` refuses
+/// it as its current directory), and which spawnd keeps for the window and
+/// hands on (an upload's path goes back to the device that sent it): so the
+/// plain spelling (`platform::plain_windows_path`). The verbatim form stays
+/// where there is no plain spelling, where the plain one would reach MAX_PATH,
+/// and where `resolve` (canonicalize again) finds that the plain spelling
+/// names another folder or none: Win32 rewrites some names, a final dot for
+/// one. Elsewhere `canonical` comes back as it is: a canonical Unix path
+/// starts with `/` and never has the prefix.
+fn session_folder(canonical: &str, resolve: impl FnOnce(&str) -> Option<PathBuf>) -> String {
+    let plain = crate::platform::plain_windows_path(canonical);
+    if plain == canonical {
+        return canonical.to_owned();
+    }
+    match resolve(&plain) {
+        Some(again) if again.as_os_str() == std::ffi::OsStr::new(canonical) => plain.into_owned(),
+        _ => canonical.to_owned(),
+    }
+}
+
 /// `canonicalize` returns verbatim (`\\?\`) paths on Windows. They are useful
 /// for identity checks, but Windows PowerShell's ConsoleHost exits with
 /// `0xFFFF0000` when argv[0] has that form under ConPTY. Convert canonical DOS
 /// and UNC paths back to the equivalent process command-line spelling only at
-/// this final launch boundary; leave device-namespace paths unchanged.
+/// this final launch boundary, by the one rule (`platform::plain_windows_path`):
+/// device-namespace paths, and those whose plain form would reach MAX_PATH,
+/// stay as they are.
 #[cfg(windows)]
 fn windows_process_path(path: &std::path::Path) -> PathBuf {
-    let encoded: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
-    let verbatim_unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
-    let converted = if let Some(rest) = encoded.strip_prefix(verbatim_unc.as_slice()) {
-        let mut ordinary = vec!['\\' as u16, '\\' as u16];
-        ordinary.extend_from_slice(rest);
-        Some(ordinary)
-    } else if let Some(rest) = encoded.strip_prefix(verbatim.as_slice()) {
-        (rest.len() >= 3
-            && rest[1] == ':' as u16
-            && (rest[2] == '\\' as u16 || rest[2] == '/' as u16))
-            .then(|| rest.to_vec())
-    } else {
-        None
-    };
-    converted
-        .map(|wide| PathBuf::from(OsString::from_wide(&wide)))
-        .unwrap_or_else(|| path.to_path_buf())
+    match path.to_str() {
+        Some(text) => PathBuf::from(crate::platform::plain_windows_path(text).as_ref()),
+        None => path.to_path_buf(),
+    }
 }
 
 #[cfg(windows)]
@@ -1691,6 +1699,70 @@ async fn run_lifecycle_listener(
         #[cfg(windows)]
         if terminate_after_ack && ack == wire::LIFECYCLE_ACK_DELIVERED {
             let _ = platform.job.terminate();
+        }
+    }
+}
+
+/// `session_folder` is string work given its resolver, so every platform
+/// proves the Windows spellings and that a Unix folder is left byte for byte.
+#[cfg(test)]
+mod session_folder_tests {
+    use super::session_folder;
+    use std::path::PathBuf;
+
+    fn resolves_to(path: &str) -> impl FnOnce(&str) -> Option<PathBuf> + '_ {
+        move |_| Some(PathBuf::from(path))
+    }
+
+    fn never_asked(plain: &str) -> Option<PathBuf> {
+        panic!("a folder with nothing to strip was resolved again: {plain:?}")
+    }
+
+    #[test]
+    fn a_verbatim_folder_starts_the_shell_in_its_plain_spelling() {
+        let home = r"\\?\C:\Users\someone";
+        assert_eq!(session_folder(home, resolves_to(home)), r"C:\Users\someone");
+        let project = r"\\?\C:\Users\someone\src\project";
+        assert_eq!(
+            session_folder(project, resolves_to(project)),
+            r"C:\Users\someone\src\project"
+        );
+        let share = r"\\?\UNC\fileserver\share\someone";
+        assert_eq!(
+            session_folder(share, resolves_to(share)),
+            r"\\fileserver\share\someone"
+        );
+        assert_eq!(session_folder(r"\\?\D:\", resolves_to(r"\\?\D:\")), r"D:\");
+    }
+
+    #[test]
+    fn a_folder_with_no_faithful_plain_spelling_stays_verbatim() {
+        // Too long for the plain form: only the verbatim one opens.
+        let deep = format!(r"\\?\C:\Users\someone\{}", "d".repeat(250));
+        assert_eq!(session_folder(&deep, never_asked), deep);
+        // No plain spelling at all.
+        let volume = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\work";
+        assert_eq!(session_folder(volume, never_asked), volume);
+        // Win32 drops the final dot of `notes.`: the plain spelling names
+        // another folder, or none.
+        let dotted = r"\\?\C:\Users\someone\notes.";
+        assert_eq!(
+            session_folder(dotted, resolves_to(r"\\?\C:\Users\someone\notes")),
+            dotted
+        );
+        assert_eq!(session_folder(dotted, |_| None), dotted);
+    }
+
+    #[test]
+    fn a_plain_or_unix_folder_is_returned_byte_for_byte() {
+        for folder in [
+            "/",
+            "/home/someone",
+            "/Users/someone/src/a b/ü",
+            r"C:\Users\someone",
+            r"\\fileserver\share\someone",
+        ] {
+            assert_eq!(session_folder(folder, never_asked), folder);
         }
     }
 }

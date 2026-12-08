@@ -3951,10 +3951,19 @@ pub(crate) async fn run_program_capture_in(
         command.args(args);
         command
     };
+    // Started, and a cmd shim named to cmd.exe, by the plain path a person
+    // would type, never the verbatim one the resolver's canonicalize gives
+    // (`platform::plain_windows_path`).
+    #[cfg(windows)]
+    let program_path = resolved
+        .path
+        .to_str()
+        .map(|text| PathBuf::from(crate::platform::plain_windows_path(text).as_ref()))
+        .unwrap_or_else(|| resolved.path.clone());
     #[cfg(windows)]
     let mut command = match resolved.kind {
         crate::platform::ProgramKind::Native => {
-            let mut command = Command::new(&resolved.path);
+            let mut command = Command::new(&program_path);
             command.args(args);
             command
         }
@@ -3964,7 +3973,7 @@ pub(crate) async fn run_program_capture_in(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("cmd.exe"));
             let mut command = Command::new(comspec);
-            command.env("SPAWN_CMD_SHIM", &resolved.path);
+            command.env("SPAWN_CMD_SHIM", &program_path);
             command.args(["/d", "/s", "/c"]);
             command.arg(cmd_shim_command_line(args).expect("fixed shim arguments were checked"));
             command
@@ -5333,6 +5342,35 @@ mod tests {
             "{capture:?}"
         );
         assert_eq!(capture.output, "fixture-ok");
+    }
+
+    /// A cmd shim is named to cmd.exe by its plain path: the resolver's
+    /// canonicalize gives the verbatim one, which the shim would otherwise
+    /// see as its own name (`%~f0`) and build its paths from.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cmd_shim_is_started_by_its_plain_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let shim = temp.path().join("agent.cmd");
+        fs::write(&shim, b"@echo off\r\necho %~f0\r\n").unwrap();
+        let canonical = fs::canonicalize(&shim).unwrap();
+        let expected =
+            crate::platform::plain_windows_path(canonical.to_str().unwrap()).into_owned();
+        assert!(!expected.starts_with(r"\\?\"), "{expected:?}");
+        let capture = run_program_capture(
+            shim.to_str().unwrap(),
+            &["--version"],
+            Duration::from_secs(20),
+            4096,
+            None,
+        )
+        .await;
+        assert!(capture.exited && capture.success, "{capture:?}");
+        assert!(
+            capture.output.eq_ignore_ascii_case(&expected),
+            "the shim saw itself as {:?}, not {expected:?}",
+            capture.output
+        );
     }
 
     /// A process id, read from a file the fixture wrote it to.

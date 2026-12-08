@@ -93,8 +93,9 @@ pub struct Hello {
     pub cols: u16,
     #[serde(default)]
     pub rows: u16,
-    /// Canonical absolute cwd retained by this worker. Required for
-    /// capability-rooted direct uploads after supervisor adoption.
+    /// Canonical absolute cwd retained by this worker, the one its shell
+    /// started in (on Windows the plain spelling, see `worker::session_folder`).
+    /// Required for capability-rooted direct uploads after supervisor adoption.
     #[serde(default)]
     pub cwd: Option<String>,
     /// This worker can stream committed-history deltas (`T_HISTORY`) once the

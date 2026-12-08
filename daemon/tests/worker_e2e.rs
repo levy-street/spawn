@@ -1421,6 +1421,85 @@ mod windows {
         }
     }
 
+    /// A session started in the home folder, as `session.create` with no
+    /// folder starts one, runs its shell in the plain spelling of that folder
+    /// and reports that spelling, never the verbatim one (`\\?\C:\…`) the
+    /// worker's canonicalize gives: `cmd.exe` cannot start in that one.
+    #[tokio::test]
+    async fn real_worker_starts_the_shell_in_the_plain_form_of_its_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker_dir = temp.path().join("workers");
+        endpoint::ensure_private_dir(&worker_dir).unwrap();
+        let home = dirs::home_dir().expect("the test runner has a home folder");
+        let canonical = std::fs::canonicalize(&home).unwrap();
+        let expected =
+            spawnd::platform::plain_windows_path(canonical.to_str().unwrap()).into_owned();
+        assert!(!expected.starts_with(r"\\?\"), "{expected:?}");
+
+        let session_id = Uuid::new_v4();
+        let launched = launch_and_connect(&worker_dir, session_id).await;
+        let (_worker, _worker_endpoint, mut stream) = match launched {
+            Ok(launched) => launched,
+            Err(error) if test_runner_denied_worker_breakaway(&error) => {
+                eprintln!(
+                    "skipping real worker folder case: the test runner job denies worker breakaway"
+                );
+                return;
+            }
+            Err(error) => panic!("launch worker fixture: {error:#}"),
+        };
+        let (frame_type, payload) = read_frame(&mut stream).await;
+        assert_eq!(frame_type, wire::T_HELLO);
+        let hello: wire::Hello = wire::decode_json(&payload).unwrap();
+        assert_eq!(hello.state, "awaiting_start");
+
+        let comspec = std::env::var("ComSpec").expect("ComSpec names cmd.exe");
+        let spec = wire::StartSpec {
+            cwd: home.to_string_lossy().into_owned(),
+            argv: vec![
+                comspec,
+                "/d".into(),
+                "/c".into(),
+                "echo".into(),
+                "cwd=%CD%=end".into(),
+            ],
+            env: std::env::vars().collect(),
+            cols: 240,
+            rows: 24,
+        };
+        wire::write_json_frame(&mut stream, wire::T_START, &spec)
+            .await
+            .unwrap();
+
+        let mut output = Vec::new();
+        let mut started_cwd = None;
+        let exit = loop {
+            let (frame_type, payload) = read_frame(&mut stream).await;
+            match frame_type {
+                wire::T_STARTED => {
+                    let started: wire::Started = wire::decode_json(&payload).unwrap();
+                    started_cwd = Some(started.cwd);
+                }
+                wire::T_OUTPUT => {
+                    let (_, bytes) = wire::decode_output(&payload).unwrap();
+                    output.extend_from_slice(bytes);
+                }
+                wire::T_EXIT => break wire::decode_json::<wire::ExitInfo>(&payload).unwrap(),
+                wire::T_FOREGROUND => {}
+                other => panic!("unexpected worker frame {other}"),
+            }
+        };
+        let started_cwd = started_cwd.expect("the worker never said it started");
+        assert_eq!(started_cwd, expected);
+        assert_eq!(exit.exit_code, Some(0));
+        let visible = String::from_utf8_lossy(&output).to_lowercase();
+        assert!(
+            visible.contains(&format!("cwd={}=end", expected.to_lowercase())),
+            "the shell did not start in {expected:?}: {visible:?}"
+        );
+        assert!(!visible.contains(r"\\?\"), "{visible:?}");
+    }
+
     #[tokio::test]
     async fn real_worker_keeps_windows_powershell_interactive() {
         let temp = tempfile::tempdir().unwrap();
