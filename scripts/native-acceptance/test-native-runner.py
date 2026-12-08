@@ -148,64 +148,67 @@ class NativeRunnerSetup(unittest.TestCase):
         self.assertEqual(platform["runtime"], RUNTIME)
         self.assertEqual(platform["simulator_sdk"], "18.5")
 
-    def test_ios_background_target_is_warmed_before_fixture_and_app_launch(self):
-        order = []
+    def setup_steps(self, app_launch=None):
+        """Run iOS setup with the runner's own app launch.
+
+        Returns the simulator steps in order (a launch by its target, any
+        other step by its time limit, with the fixture start between them) and
+        the error setup raised, if any. `app_launch` "timeout" makes every
+        launch hang past its limit; "exit" makes every launch be refused.
+        """
+        steps = []
 
         def native(command, **kwargs):
-            if command[:3] == ("xcrun", "simctl", "launch"):
-                self.assertEqual(command[-1], "com.apple.Preferences")
-                order.append("warm-settings")
+            if command[:2] == ("xcrun", "simctl"):
+                if command[2] == "launch":
+                    steps.append(("launch", command[-1]))
+                    if app_launch == "timeout":
+                        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                    if app_launch == "exit":
+                        raise subprocess.CalledProcessError(3, command, "", "launch refused")
+                else:
+                    steps.append((command[2], kwargs["timeout"]))
             return self.completed(command, **kwargs)
 
-        self.runner.start_fixture = Mock(side_effect=lambda: order.append("fixture"))
-        self.runner.launch = Mock(side_effect=lambda: order.append("app"))
+        self.runner.device = None
+        self.runner.start_fixture = Mock(side_effect=lambda: steps.append(("fixture", None)))
+        self.runner.launch = module.Runner.launch.__get__(self.runner)
+        error = None
         with patch.object(module.subprocess, "run", side_effect=native):
-            self.runner.install()
-        self.assertEqual(order, ["warm-settings", "fixture", "app"])
+            try:
+                self.runner.install()
+            except Exception as caught:
+                error = caught
+        return steps, error
 
-    def test_settings_warm_up_that_times_out_once_is_tried_again_with_the_same_limit(self):
-        # Hosted evidence: bootstatus had finished, the install took 33 s, and
-        # the first Settings launch then hung for its whole 120 s.
-        order, limits = [], []
+    def records(self):
+        return [json.loads(line) for line in
+                (self.runner.args.output / "native-runner.jsonl").read_text().splitlines()]
 
-        def native(command, **kwargs):
-            if command[:3] == ("xcrun", "simctl", "launch"):
-                self.assertEqual(command[-1], "com.apple.Preferences")
-                limits.append(kwargs["timeout"])
-                order.append("warm-settings")
-                if len(limits) == 1:
-                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-            return self.completed(command, **kwargs)
+    def test_ios_setup_launches_nothing_before_the_fixture_but_the_app(self):
+        # Setup used to warm Settings here for the background cases; that cold
+        # launch hung for its whole limit on hosted runs, before and after a
+        # simulator restart. Backgrounding no longer needs a cold app.
+        steps, error = self.setup_steps()
+        self.assertIsNone(error)
+        self.assertEqual(steps, [
+            ("list", 120), ("boot", 120), ("bootstatus", 300), ("install", 600),
+            ("fixture", None), ("launch", module.APP_ID),
+        ])
+        self.assertEqual(
+            [record["phase"] for record in self.records() if "phase" in record],
+            ["selected", "booting", "installing", "starting_fixture", "launching", "launched"],
+        )
 
-        self.runner.start_fixture = Mock(side_effect=lambda: order.append("fixture"))
-        self.runner.launch = Mock(side_effect=lambda: order.append("app"))
-        with patch.object(module.subprocess, "run", side_effect=native):
-            self.runner.install()
-        self.assertEqual(order, ["warm-settings", "warm-settings", "fixture", "app"])
-        self.assertEqual(limits, [120, 120])
-
-    def test_settings_warm_up_fails_setup_after_a_second_timeout_or_any_other_failure(self):
+    def test_ios_app_launch_that_times_out_or_is_refused_fails_setup_without_a_retry(self):
         for failure in ("timeout", "exit"):
             with self.subTest(failure=failure):
-                self.runner.device = None
-                self.runner.control.reset_mock()
-                self.runner.launch.reset_mock()
-                launches = []
-
-                def native(command, **kwargs):
-                    if command[:3] == ("xcrun", "simctl", "launch"):
-                        launches.append(command)
-                        if failure == "timeout":
-                            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-                        raise subprocess.CalledProcessError(3, command, "", "launch refused")
-                    return self.completed(command, **kwargs)
-
-                with patch.object(module.subprocess, "run", side_effect=native):
-                    with self.assertRaises(subprocess.SubprocessError):
-                        self.runner.install()
-                self.assertEqual(len(launches), 2 if failure == "timeout" else 1)
-                self.runner.control.assert_not_called()
-                self.runner.launch.assert_not_called()
+                steps, error = self.setup_steps(app_launch=failure)
+                self.assertIsInstance(error, subprocess.SubprocessError)
+                self.assertEqual(steps[-2:], [("fixture", None), ("launch", module.APP_ID)])
+                self.assertEqual([step for step in steps if step[0] == "launch"],
+                                 [("launch", module.APP_ID)])
+                self.runner.event.assert_not_called()
 
     def test_ios_foreground_activates_without_url_prompt_or_process_termination(self):
         self.runner.device = DEVICE
@@ -221,8 +224,19 @@ class NativeRunnerSetup(unittest.TestCase):
         self.runner.launch = Mock(side_effect=lambda: order.append("foreground"))
         with patch.object(module.time, "sleep", side_effect=lambda duration: order.append(duration)):
             self.runner.perform("background-cycle", {"durationMs": 0})
-        self.assertEqual(order, [("launch", DEVICE, "com.apple.Preferences"), 0, "foreground"])
+        self.assertEqual(order, [("launch", DEVICE, "com.apple.springboard"), 0, "foreground"])
         self.runner.control.assert_not_called()
+
+    def test_ios_background_brings_springboard_forward_instead_of_launching_settings(self):
+        # A cold Settings launch hung for its whole limit on hosted runs;
+        # SpringBoard is already running once the simulator has booted.
+        self.runner.device = DEVICE
+        self.runner.simctl = Mock()
+        with patch.object(module.time, "sleep") as sleep:
+            self.runner.perform("background", {"durationMs": 5000})
+        self.runner.simctl.assert_called_once_with("launch", DEVICE, "com.apple.springboard")
+        sleep.assert_called_once_with(5)
+        self.runner.launch.assert_not_called()
 
     def test_long_background_cycle_retains_requested_delay(self):
         self.runner.device = DEVICE
