@@ -5344,22 +5344,21 @@ mod tests {
         assert_eq!(capture.output, "fixture-ok");
     }
 
-    /// A cmd shim is named to cmd.exe by its plain path: the resolver's
-    /// canonicalize gives the verbatim one, which the shim would otherwise
-    /// see as its own name (`%~f0`) and build its paths from.
+    /// A program is started by its plain path: the resolver's canonicalize
+    /// gives the verbatim one, which would otherwise be the program's own
+    /// name on its command line. cmd.exe says what it was started with.
     #[cfg(windows)]
     #[tokio::test]
-    async fn a_cmd_shim_is_started_by_its_plain_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let shim = temp.path().join("agent.cmd");
-        fs::write(&shim, b"@echo off\r\necho %~f0\r\n").unwrap();
-        let canonical = fs::canonicalize(&shim).unwrap();
+    async fn a_program_is_started_by_its_plain_path() {
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let resolved = resolve_program_in_env(Path::new("cmd"), &env).unwrap();
+        assert_eq!(resolved.kind, crate::platform::ProgramKind::Native);
         let expected =
-            crate::platform::plain_windows_path(canonical.to_str().unwrap()).into_owned();
+            crate::platform::plain_windows_path(resolved.path.to_str().unwrap()).into_owned();
         assert!(!expected.starts_with(r"\\?\"), "{expected:?}");
         let capture = run_program_capture(
-            shim.to_str().unwrap(),
-            &["--version"],
+            "cmd",
+            &["/d", "/c", "echo", "%CMDCMDLINE%"],
             Duration::from_secs(20),
             4096,
             None,
@@ -5367,10 +5366,15 @@ mod tests {
         .await;
         assert!(capture.exited && capture.success, "{capture:?}");
         assert!(
-            capture.output.eq_ignore_ascii_case(&expected),
-            "the shim saw itself as {:?}, not {expected:?}",
+            capture
+                .output
+                .trim_start_matches('"')
+                .to_lowercase()
+                .starts_with(&expected.to_lowercase()),
+            "cmd.exe was started as {:?}, not by {expected:?}",
             capture.output
         );
+        assert!(!capture.output.contains(r"\\?\"), "{capture:?}");
     }
 
     /// A process id, read from a file the fixture wrote it to.
