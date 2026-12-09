@@ -1614,6 +1614,12 @@ class WorkspaceLayout(BaseModel):
         return grid.lift_layout(value)
 
 
+# The most tabs a workspace holds, and so a template (proto/README.md, "Layout
+# schema v3"). No person reaches it: it is there so a stored layout stays a
+# bounded document. The web's and the phone's `MAX_TABS` are the same number.
+MAX_TABS = 64
+
+
 class WorkspaceTab(BaseModel):
     """One named 24x24 grid inside a workspace (layout schema v3).
 
@@ -1645,7 +1651,7 @@ class WorkspaceLayoutV3(BaseModel):
     # The tab the workspace last had open; must name a tab when set. Carried
     # along on layout writes rather than written on every switch.
     active_tab: str | None = None
-    tabs: list[WorkspaceTab] = Field(min_length=1, max_length=8)
+    tabs: list[WorkspaceTab] = Field(min_length=1, max_length=MAX_TABS)
 
 
 class WorkspaceFirstSession(BaseModel):
@@ -1740,7 +1746,7 @@ class WorkspaceTemplateSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: Literal[2]
-    tabs: list[TemplateTab] = Field(min_length=1, max_length=8)
+    tabs: list[TemplateTab] = Field(min_length=1, max_length=MAX_TABS)
 
     @model_validator(mode="before")
     @classmethod

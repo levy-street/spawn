@@ -2,7 +2,7 @@ import { ActionSheet, type ActionSheetAction } from "@/components/ui/action-shee
 import { Icon } from "@/components/ui/icon";
 import { StatusDot } from "@/components/ui/status-dot";
 import { UNSUPPORTED_PANE_TITLE } from "@/components/workspace-detail/pane-list";
-import { canMovePaneToTab, canRemoveTab } from "@/data/layout/tabs";
+import { canMovePaneToTab, canRemoveTab, TAB_LIMIT_MESSAGE } from "@/data/layout/tabs";
 import { canAddTile, orderedTiles } from "@/data/layout/tiles";
 import { restartDetail } from "@/data/selectors/agent";
 import { displayPath, placeReasonLabel, suggestPlaces } from "@/data/selectors/places";
@@ -388,7 +388,7 @@ export function WorkspaceActionsSheet({
           label: "Add tab",
           icon: <Icon name="Plus" />,
           disabled: !canAddTab,
-          ...(canAddTab ? {} : { detail: "A workspace can have up to 8 tabs" }),
+          ...(canAddTab ? {} : { detail: TAB_LIMIT_MESSAGE }),
           onPress: onAddTab,
         },
       ]}

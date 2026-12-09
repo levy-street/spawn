@@ -82,4 +82,24 @@ describe("LayoutV3 envelope codec", () => {
   it("rejects malformed JSON", () => {
     expect(() => parseLayoutV3("{")).toThrow(LayoutV3ParseError);
   });
+
+  it("accepts nine tabs and sixty-four, and refuses sixty-five", () => {
+    const withTabs = (count: number): WorkspaceLayoutV3 => ({
+      version: 3,
+      active_tab: "tab-0",
+      tabs: Array.from({ length: count }, (_, index) => ({
+        id: `tab-${index}`,
+        name: `Tab ${index + 1}`,
+        host_id: null,
+        cwd: null,
+        layout: { version: 3, tiles: [] },
+      })),
+    });
+
+    expect(validateLayoutV3(withTabs(9))).toEqual({ ok: true, errors: [] });
+    expect(parseLayoutV3(withTabs(64)).tabs).toHaveLength(64);
+    expect(validateLayoutV3(withTabs(65)).errors).toEqual([
+      { path: "tabs", message: "tabs must contain between 1 and 64 items" },
+    ]);
+  });
 });

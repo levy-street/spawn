@@ -1,7 +1,16 @@
 import { autoPlace, canAddTile, orderedTiles, removeTile } from "@/data/layout/tiles";
 import type { PaneId, TabId, Tile, WorkspaceLayoutV3, WorkspaceTab } from "@/data/types/layout";
 
-export const MAX_TABS = 8;
+/**
+ * The most tabs a workspace holds: a ceiling no person reaches, kept so the
+ * stored layout stays a bounded document. The server's and the browser's are
+ * the same number. Every request tells the server this app reads this many
+ * (`X-Spawn-Max-Tabs`, `data/api/client.ts`).
+ */
+export const MAX_TABS = 64;
+
+/** What the strip and its sheets say when a workspace already holds MAX_TABS tabs. */
+export const TAB_LIMIT_MESSAGE = `A workspace can have up to ${MAX_TABS} tabs`;
 
 export function getActiveTab(layout: WorkspaceLayoutV3): WorkspaceTab {
   return (

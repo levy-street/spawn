@@ -410,6 +410,218 @@ async def test_workspace_layout_rejects_grid_invariant_violations(client):
     assert (await client.get(f"/api/workspaces/{workspace_id}", headers=auth)).status_code == 200
 
 
+READS_EVERY_TAB = {"X-Spawn-Max-Tabs": "64"}
+UPDATE_REQUIRED = {
+    "detail": "Update SPAWN D to change this workspace.",
+    "code": "client_update_required",
+}
+
+
+def _tabs(count: int, tiles: dict[int, list[dict]] | None = None) -> dict:
+    """A v3 layout of `count` tabs, `tiles` placed in the tabs their keys number."""
+    return {
+        "version": 3,
+        "active_tab": "tab-1",
+        "tabs": [
+            {
+                "id": f"tab-{n}",
+                "name": f"Tab {n}",
+                "host_id": None,
+                "cwd": None,
+                "layout": {"version": 3, "tiles": (tiles or {}).get(n, [])},
+            }
+            for n in range(1, count + 1)
+        ],
+    }
+
+
+async def test_a_workspace_holds_up_to_sixty_four_tabs(client):
+    token = await _signup(client, "ws-many-tabs@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+    created = await client.post("/api/workspaces", json={"name": "many"}, headers=auth)
+    workspace_id = created.json()["workspace"]["id"]
+
+    for count in (9, 64):
+        r = await client.patch(
+            f"/api/workspaces/{workspace_id}",
+            json={"layout": _tabs(count)},
+            headers={**auth, **READS_EVERY_TAB},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["layout"] == _tabs(count)
+        listed = await client.get("/api/workspaces", headers=auth)
+        assert len(listed.json()[0]["layout"]["tabs"]) == count
+
+    # One past the limit is refused as a ninth tab was before: by the schema.
+    r = await client.patch(
+        f"/api/workspaces/{workspace_id}",
+        json={"layout": _tabs(65)},
+        headers={**auth, **READS_EVERY_TAB},
+    )
+    assert r.status_code == 422
+    stored = await client.get(f"/api/workspaces/{workspace_id}", headers=auth)
+    assert len(stored.json()["layout"]["tabs"]) == 64
+
+
+async def test_a_client_that_cannot_read_every_tab_cannot_write_eight_over_more(client):
+    """A client that has not said it reads more than eight tabs may not turn a
+    workspace of more into one of eight or fewer: the copy it holds is older
+    than the workspace, and writing it back would drop every tab since."""
+    email = "ws-legacy-writer@example.com"
+    token = await _signup(client, email)
+    auth = {"Authorization": f"Bearer {token}"}
+    host_id = await _create_host(email)
+    session = await _create_session_row(email, host_id)
+    created = await client.post("/api/workspaces", json={"name": "nine"}, headers=auth)
+    workspace_id = created.json()["workspace"]["id"]
+    nine = _tabs(9, {1: [_tile(session, 0, 0, 24, 24)]})
+
+    async def store_nine() -> None:
+        r = await client.patch(
+            f"/api/workspaces/{workspace_id}",
+            json={"name": "nine", "layout": nine},
+            headers={**auth, **READS_EVERY_TAB},
+        )
+        assert r.status_code == 200, r.text
+
+    async def stored() -> dict:
+        return (await client.get(f"/api/workspaces/{workspace_id}", headers=auth)).json()
+
+    await store_nine()
+    eight = _tabs(8, {1: [_tile(session, 0, 0, 24, 24)]})
+    for declared in ({}, {"X-Spawn-Max-Tabs": "8"}, {"X-Spawn-Max-Tabs": "many"}):
+        refused = await client.patch(
+            f"/api/workspaces/{workspace_id}",
+            json={"name": "renamed", "position": 0, "layout": eight},
+            headers={**auth, **declared},
+        )
+        assert refused.status_code == 409, declared
+        assert refused.json() == UPDATE_REQUIRED
+        # Nothing in the request was applied: not the layout, not the name.
+        assert (await stored())["layout"] == nine
+        assert (await stored())["name"] == "nine"
+
+    # A single tab is eight or fewer too.
+    refused = await client.patch(
+        f"/api/workspaces/{workspace_id}", json={"layout": _tabs(1)}, headers=auth
+    )
+    assert refused.status_code == 409
+    assert (await stored())["layout"] == nine
+
+    # Every tab sent back, one window moved: the sender read them all.
+    moved = _tabs(9, {2: [_tile(session, 0, 0, 24, 24)]})
+    r = await client.patch(f"/api/workspaces/{workspace_id}", json={"layout": moved}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert (await stored())["layout"] == moved
+
+    # A client that reads every tab closes the ninth as it always could.
+    await store_nine()
+    r = await client.patch(
+        f"/api/workspaces/{workspace_id}",
+        json={"name": "eight", "layout": eight},
+        headers={**auth, **READS_EVERY_TAB},
+    )
+    assert r.status_code == 200, r.text
+    assert (await stored())["layout"] == eight
+    assert (await stored())["name"] == "eight"
+
+
+async def test_a_workspace_of_eight_tabs_or_fewer_takes_every_write_as_before(client):
+    token = await _signup(client, "ws-legacy-small@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+    created = await client.post("/api/workspaces", json={"name": "small"}, headers=auth)
+    workspace_id = created.json()["workspace"]["id"]
+
+    # No declaration anywhere: what every client released before sends.
+    for count in (8, 3, 1, 8, 2):
+        r = await client.patch(
+            f"/api/workspaces/{workspace_id}",
+            json={"name": f"{count}", "layout": _tabs(count)},
+            headers=auth,
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["layout"] == _tabs(count)
+        assert r.json()["name"] == f"{count}"
+    # Writes that carry no layout are untouched by the rule, whatever is stored.
+    r = await client.patch(
+        f"/api/workspaces/{workspace_id}",
+        json={"layout": _tabs(9)},
+        headers=auth,
+    )
+    assert r.status_code == 200
+    r = await client.patch(f"/api/workspaces/{workspace_id}", json={"name": "named"}, headers=auth)
+    assert r.status_code == 200
+    assert r.json()["name"] == "named"
+
+
+async def test_a_declaration_below_eight_is_taken_as_eight(client):
+    """A workspace of eight tabs or fewer takes every write whatever a client
+    declares: a declaration below eight never refuses a workspace its own writes."""
+    token = await _signup(client, "ws-declares-few@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+    created = await client.post("/api/workspaces", json={"name": "three"}, headers=auth)
+    workspace_id = created.json()["workspace"]["id"]
+
+    for declared in ("0", "2"):
+        r = await client.patch(
+            f"/api/workspaces/{workspace_id}", json={"layout": _tabs(3)}, headers=auth
+        )
+        assert r.status_code == 200, r.text
+        r = await client.patch(
+            f"/api/workspaces/{workspace_id}",
+            json={"layout": _tabs(2)},
+            headers={**auth, "X-Spawn-Max-Tabs": declared},
+        )
+        assert r.status_code == 200, (declared, r.text)
+        stored = await client.get(f"/api/workspaces/{workspace_id}", headers=auth)
+        assert stored.json()["layout"] == _tabs(2)
+
+
+async def test_a_declaration_of_five_digits_is_read(client):
+    token = await _signup(client, "ws-declares-many@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+    created = await client.post("/api/workspaces", json={"name": "nine"}, headers=auth)
+    workspace_id = created.json()["workspace"]["id"]
+    r = await client.patch(
+        f"/api/workspaces/{workspace_id}",
+        json={"layout": _tabs(9)},
+        headers={**auth, **READS_EVERY_TAB},
+    )
+    assert r.status_code == 200, r.text
+
+    r = await client.patch(
+        f"/api/workspaces/{workspace_id}",
+        json={"layout": _tabs(8)},
+        headers={**auth, "X-Spawn-Max-Tabs": "99999"},
+    )
+    assert r.status_code == 200, r.text
+    stored = await client.get(f"/api/workspaces/{workspace_id}", headers=auth)
+    assert stored.json()["layout"] == _tabs(8)
+
+
+async def test_a_malformed_declaration_is_taken_as_eight(client):
+    token = await _signup(client, "ws-declares-malformed@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+    created = await client.post("/api/workspaces", json={"name": "nine"}, headers=auth)
+    workspace_id = created.json()["workspace"]["id"]
+    r = await client.patch(
+        f"/api/workspaces/{workspace_id}",
+        json={"layout": _tabs(9)},
+        headers={**auth, **READS_EVERY_TAB},
+    )
+    assert r.status_code == 200, r.text
+
+    refused = await client.patch(
+        f"/api/workspaces/{workspace_id}",
+        json={"layout": _tabs(8)},
+        headers={**auth, "X-Spawn-Max-Tabs": "abc"},
+    )
+    assert refused.status_code == 409
+    assert refused.json() == UPDATE_REQUIRED
+    stored = await client.get(f"/api/workspaces/{workspace_id}", headers=auth)
+    assert stored.json()["layout"] == _tabs(9)
+
+
 async def test_workspace_position_reordering(client):
     token = await _signup(client, "ws-order@example.com")
     auth = {"Authorization": f"Bearer {token}"}

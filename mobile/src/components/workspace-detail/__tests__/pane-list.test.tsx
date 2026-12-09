@@ -3,7 +3,7 @@ import { type StyleProp, StyleSheet, type ViewStyle } from "react-native";
 
 import { PaneList } from "@/components/workspace-detail/pane-list";
 import { TabStrip } from "@/components/workspace-detail/tab-strip";
-import { canAddTab } from "@/data/layout/tabs";
+import { canAddTab, MAX_TABS } from "@/data/layout/tabs";
 import { canAddTile } from "@/data/layout/tiles";
 import type { Tile } from "@/data/types/layout";
 import { ThemeProvider } from "@/theme";
@@ -262,8 +262,8 @@ describe("workspace tab pane lists", () => {
     expect(screen.getAllByTestId("list-separator")).toHaveLength(2);
   });
 
-  it("disables add-tab at the eight-tab ceiling", async () => {
-    const tabs = Array.from({ length: 8 }, (_, index) => makeTab(`tab-${index + 1}`));
+  it("disables add-tab at the tab ceiling, and says why", async () => {
+    const tabs = Array.from({ length: MAX_TABS }, (_, index) => makeTab(`tab-${index + 1}`));
     const layout = { version: 3 as const, active_tab: tabs[0]?.id ?? null, tabs };
     const screen = await render(
       <TabStrip
@@ -281,6 +281,9 @@ describe("workspace tab pane lists", () => {
     );
 
     expect(screen.getByTestId("add-tab-button")).toBeDisabled();
+    expect(screen.getByTestId("add-tab-button").props["accessibilityHint"]).toBe(
+      "A workspace can have up to 64 tabs",
+    );
   });
 
   it("disables add-pane at the sixteen-tile ceiling", async () => {

@@ -168,7 +168,7 @@ describe("workspace action sheets", () => {
     expectEveryActionHandled(actions);
     expect(actions.find((action) => action.id === "add-tab")).toMatchObject({
       disabled: true,
-      detail: "A workspace can have up to 8 tabs",
+      detail: "A workspace can have up to 64 tabs",
     });
   });
 });

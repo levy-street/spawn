@@ -14,6 +14,7 @@ import {
   removeTab,
   renameTab,
   reorderTab,
+  TAB_LIMIT_MESSAGE,
   tabOfSession,
   tabTiles,
   withActiveTab,
@@ -63,6 +64,18 @@ describe("tab envelope", () => {
     expect(addTab(layout, "a", "dup")).toBeNull();
     const full = envelope(Array.from({ length: MAX_TABS }, (_, i) => ({ id: `t${i}` })));
     expect(addTab(full, "extra", "x")).toBeNull();
+  });
+
+  test("a workspace takes a ninth tab and stops at sixty-four, saying so", () => {
+    const eight = envelope(Array.from({ length: 8 }, (_, i) => ({ id: `t${i}` })));
+    expect(addTab(eight, "t8", "Tab 9")?.tabs).toHaveLength(9);
+    const sixtyThree = envelope(Array.from({ length: 63 }, (_, i) => ({ id: `t${i}` })));
+    const sixtyFour = addTab(sixtyThree, "t63", "Tab 64");
+    expect(sixtyFour?.tabs).toHaveLength(64);
+    expect(addTab(sixtyFour as LayoutV3, "t64", "Tab 65")).toBeNull();
+    expect(duplicateTab(sixtyFour as LayoutV3, "t0", "t64", "copy", new Map())).toBeNull();
+    expect(MAX_TABS).toBe(64);
+    expect(TAB_LIMIT_MESSAGE).toBe("A workspace holds at most 64 tabs.");
   });
 
   test("removeTab keeps at least one tab and re-homes the active pointer", () => {

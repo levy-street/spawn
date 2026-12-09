@@ -2,7 +2,7 @@ import { z } from "zod";
 import { CLIENT_INSTANCE_ID } from "@/lib/client-instance";
 import type { GridLayout, Tile, TileWidget } from "@/lib/grid";
 import { type ReleaseInfo, ReleaseSchema } from "@/lib/release";
-import type { LayoutV3, WorkspaceTab } from "@/lib/tabs";
+import { type LayoutV3, MAX_TABS, type WorkspaceTab } from "@/lib/tabs";
 
 /**
  * Typed REST helpers. Shapes mirror `/proto/README.md` exactly.
@@ -46,6 +46,11 @@ export async function api<T>(
       // Echoed as `origin` on the data-changed frames a mutation fans out,
       // so this tab can tell its own echo from another client's change.
       "X-Spawn-Client": CLIENT_INSTANCE_ID,
+      // How many tabs this client reads. The server refuses a layout write
+      // that would shrink a workspace of more tabs than that to eight or
+      // fewer, which is all a client that says nothing could have read. Sent
+      // on every request so that no layout write can leave it out.
+      "X-Spawn-Max-Tabs": String(MAX_TABS),
       ...headers,
     },
     ...rest,
@@ -1443,7 +1448,7 @@ export const WorkspaceTemplateSpecSchema = z.object({
   tabs: z
     .array(z.object({ name: z.string(), tiles: z.array(TemplateTileSchema).default([]) }))
     .min(1)
-    .max(8),
+    .max(MAX_TABS),
 });
 export type WorkspaceTemplateSpec = z.infer<typeof WorkspaceTemplateSpecSchema>;
 

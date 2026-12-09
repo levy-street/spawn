@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { IsoDateTimeSchema, UUIDSchema } from "@/data/api/schemas/common";
 import { SessionOutSchema } from "@/data/api/schemas/sessions";
+import { MAX_TABS } from "@/data/layout/tabs";
 
 export const WorkspaceIconSourceSchema = z.enum(["auto", "custom", "none"]);
 export const WorkspaceIconFieldsSchema = z.object({
@@ -47,7 +48,7 @@ export const WorkspaceTabSchema = z.object({
 export const WorkspaceLayoutV3Schema = z.object({
   version: z.literal(3),
   active_tab: z.string().nullable(),
-  tabs: z.array(WorkspaceTabSchema).min(1).max(8),
+  tabs: z.array(WorkspaceTabSchema).min(1).max(MAX_TABS),
 });
 export const WorkspaceFirstSessionSchema = z.object({
   host_id: UUIDSchema,

@@ -453,11 +453,23 @@ tile grid (grid schema v3):
                           "widget": {"kind": "files", "host_id": "uuid", "path": "/home/me"}}]}}]}
 ```
 
-Envelope invariants (server-validated on every write): 1–8 tabs, unique
+Envelope invariants (server-validated on every write): 1–64 tabs, unique
 non-empty tab `id`s (≤64 chars), non-empty `name`s (≤64), and `active_tab`
 must name a tab when set (it records the last-open tab; new sessions land
 there when no explicit target is given). A session lives in exactly one tab
-— duplicates across tabs are pruned, first tab wins. Migration `0046` wraps
+— duplicates across tabs are pruned, first tab wins. A template's `spec`
+holds 1–64 tabs too.
+
+A client never replaces a layout it could not have read. Every request says
+how many tabs its sender reads, in `X-Spawn-Max-Tabs` (the client's own
+limit, 64 today); a request without it is taken at 8, which is all a client
+released before the limit was raised can read. A `PATCH` whose `layout` has 8
+tabs or fewer, on a workspace that stores more tabs than its sender reads, is
+refused with 409 `{"detail": "Update SPAWN D to change this workspace.",
+"code": "client_update_required"}` and changes nothing, the rest of that
+request included. Such a client holds an older copy of the workspace, and
+writing it back would drop every tab added since. A layout of more than 8 tabs
+was read whole and is accepted from anyone. Migration `0046` wraps
 every stored v2 layout into a single `{"id": "tab-1", "name": "Tab 1"}` tab,
 and `parse_workspace_layout` performs the same upgrade at read time for any
 straggler rows.

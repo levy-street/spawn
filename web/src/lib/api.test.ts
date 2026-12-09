@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { auth, SESSION_STATUSES, SessionSchema, trust, WorkspaceSchema } from "./api";
+import {
+  auth,
+  SESSION_STATUSES,
+  SessionSchema,
+  trust,
+  WorkspaceSchema,
+  WorkspaceTemplateSpecSchema,
+  workspaces,
+} from "./api";
 import { isFilesWidget } from "./grid";
+import { type LayoutV3, MAX_TABS } from "./tabs";
 
 const originalFetch = globalThis.fetch;
 
@@ -117,6 +126,42 @@ describe("authenticated API requests", () => {
       credentials: "include",
       body: "{}",
     });
+  });
+
+  test("a layout write says how many tabs this client reads", async () => {
+    // The server refuses a write that shrinks a workspace of more tabs than
+    // the sender can read; a sender that says nothing is taken at eight.
+    const requests: Array<RequestInit | undefined> = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(init);
+      return jsonResponse({}, { status: 500 });
+    }) as typeof fetch;
+    const layout: LayoutV3 = {
+      version: 3,
+      active_tab: "t1",
+      tabs: [{ id: "t1", name: "Tab 1", layout: { version: 3, tiles: [] } }],
+    };
+
+    await expect(workspaces.update("w1", { layout })).rejects.toThrow();
+    await expect(workspaces.update("w1", { name: "renamed" })).rejects.toThrow();
+    for (const init of requests) {
+      const headers = init?.headers as Record<string, string>;
+      expect(headers["X-Spawn-Max-Tabs"]).toBe(String(MAX_TABS));
+    }
+    expect(requests).toHaveLength(2);
+  });
+});
+
+describe("how many tabs this client reads", () => {
+  const spec = (count: number) => ({
+    version: 2,
+    tabs: Array.from({ length: count }, (_, index) => ({ name: `Tab ${index + 1}`, tiles: [] })),
+  });
+
+  test("a template of more than eight tabs reads, up to the limit", () => {
+    expect(WorkspaceTemplateSpecSchema.parse(spec(9)).tabs).toHaveLength(9);
+    expect(WorkspaceTemplateSpecSchema.parse(spec(64)).tabs).toHaveLength(64);
+    expect(() => WorkspaceTemplateSpecSchema.parse(spec(65))).toThrow();
   });
 });
 

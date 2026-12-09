@@ -63,6 +63,13 @@ tests/          pytest; test_<module>.py mirrors the module it covers
   starts, so old code must tolerate the new schema (`docs/RELEASE.md`).
 - Validate at the boundary: request bodies through pydantic, websocket frames
   field by field before use.
+- A workspace holds up to `schemas.MAX_TABS` (64) tabs. A client never
+  replaces a layout it could not have read: `routes/workspaces.py` refuses,
+  with 409 `client_update_required`, a layout write of 8 tabs or fewer to a
+  workspace storing more tabs than the sender declares in `X-Spawn-Max-Tabs`
+  (8 when it declares nothing, as every client from before 64 does). Both
+  frontends send their `MAX_TABS` on every request (proto/README.md, "Layout
+  schema v3").
 - Production's database is SQLite. `db.py` sets every connection's pragmas —
   WAL, a fifteen-second busy timeout, `synchronous=NORMAL`, foreign keys — so
   readers never wait on a writer. A `database is locked` in the log is a

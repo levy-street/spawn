@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +36,42 @@ _WORKSPACE_NAME_PATTERN = re.compile(r"\AWorkspace (\d+)\Z")
 # `parse_workspace_layout` agree on them).
 DEFAULT_TAB_ID = "tab-1"
 DEFAULT_TAB_NAME = "Tab 1"
-MAX_TABS = 8
+
+# A client never replaces a layout it could not have read. Every client
+# released while a workspace stopped at eight tabs refuses to read one with
+# more, and still writes back the copy it last read: a phone holding a
+# workspace from before a ninth tab was added elsewhere would write its eight
+# over the nine. So a client says in `X-Spawn-Max-Tabs` how many tabs it can
+# read (its `MAX_TABS`, on every request), one that says nothing is taken at
+# LEGACY_MAX_TABS, and a layout write that would turn a workspace of more tabs
+# than its sender can read into one of LEGACY_MAX_TABS or fewer is refused.
+# A browser from before then reads any number and sends them all back, so only
+# its closing of a ninth tab is refused; everything it can do to a workspace of
+# eight or fewer, and to one of more that stays above eight, goes through.
+LEGACY_MAX_TABS = 8
+READABLE_TABS_HEADER = "X-Spawn-Max-Tabs"
+_READABLE_TABS_PATTERN = re.compile(r"\A[0-9]{1,9}\Z")
+CLIENT_UPDATE_REQUIRED = "client_update_required"
+CLIENT_UPDATE_REQUIRED_MESSAGE = "Update SPAWN D to change this workspace."
+
+
+def readable_tabs(request: Request) -> int:
+    """How many tabs the sender says it can read, never fewer than
+    LEGACY_MAX_TABS; LEGACY_MAX_TABS when it says nothing or nothing readable."""
+    declared = request.headers.get(READABLE_TABS_HEADER, "").strip()
+    if _READABLE_TABS_PATTERN.match(declared):
+        return max(int(declared), LEGACY_MAX_TABS)
+    return LEGACY_MAX_TABS
+
+
+def _replaces_unreadable_layout(
+    request: Request, stored: object, incoming: schemas.WorkspaceLayoutV3
+) -> bool:
+    """The write would shrink a workspace its sender could not have read to
+    LEGACY_MAX_TABS tabs or fewer: the copy it holds is older than what is
+    stored, and writing it would drop every tab added since."""
+    stored_tabs = len(parse_workspace_layout(stored)["tabs"])
+    return stored_tabs > readable_tabs(request) and len(incoming.tabs) <= LEGACY_MAX_TABS
 
 
 def _single_tab_layout(tiles: list[dict]) -> dict:
@@ -412,10 +448,21 @@ async def get_workspace(
 async def update_workspace(
     workspace_id: str,
     body: schemas.WorkspacePatch,
+    request: Request,
     db: AsyncSession = Depends(get_session),
     user: User = Depends(auth.current_user),
-) -> schemas.WorkspaceOut:
+) -> schemas.WorkspaceOut | JSONResponse:
     workspace = await _get_owned_workspace(db, workspace_id, user)
+    # Before anything in the request is applied, so a refused write changes
+    # nothing: not the layout, and not a name or position sent with it. The
+    # sentence is the `detail` every older client shows for a refusal.
+    if body.layout is not None and _replaces_unreadable_layout(
+        request, workspace.layout, body.layout
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": CLIENT_UPDATE_REQUIRED_MESSAGE, "code": CLIENT_UPDATE_REQUIRED},
+        )
     if body.name is not None:
         name = body.name.strip()
         if not name:
