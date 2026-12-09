@@ -110,6 +110,13 @@ export function TerminalHeader({
   const saveRename = async (): Promise<void> => {
     const name = draftName.trim();
     if (name.length === 0 || saving) return;
+    // The field starts with the title shown, which may be the chat's name
+    // read from the host: saved untouched, it would go to the server as the
+    // window's name. Unchanged is no rename.
+    if (name === title.trim()) {
+      setRenaming(false);
+      return;
+    }
     setSaving(true);
     try {
       await onRename(name);

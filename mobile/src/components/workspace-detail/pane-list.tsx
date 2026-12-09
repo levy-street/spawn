@@ -14,6 +14,7 @@ import { TerminalRow } from "@/components/workspace-detail/terminal-row";
 import { readingOrder } from "@/data/layout/mobile-order";
 import { identifyAgent } from "@/data/selectors/agent";
 import { sessionTitle } from "@/data/selectors/session";
+import { useChatTitlesVersion } from "@/data/stores/chat-titles";
 import type { AgentDef, Host, Session, TransportState } from "@/data/types/domain";
 import { isFilesWidget, type Tile, type WorkspaceTab } from "@/data/types/layout";
 import { haptics } from "@/lib/haptics";
@@ -63,6 +64,8 @@ export const PaneList = memo(function PaneList({
 }: PaneListProps) {
   const theme = useTheme();
   const tiles = useMemo(() => readingOrder(tab), [tab]);
+  // A chat name arriving from a host retitles the rows and their drag ghosts.
+  const chatTitlesVersion = useChatTitlesVersion();
 
   const renderItem = useCallback(
     ({ item: tile }: { item: Tile }) => {
@@ -137,6 +140,7 @@ export const PaneList = memo(function PaneList({
     <FlashList
       contentContainerStyle={styles.listContent}
       data={tiles}
+      extraData={chatTitlesVersion}
       ItemSeparatorComponent={ListSeparator}
       keyExtractor={(tile) => tile.session_id}
       ListEmptyComponent={

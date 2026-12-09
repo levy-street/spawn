@@ -37,6 +37,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { SessionStatusDot } from "@/components/ui/status";
+import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import { useLostSessionRestart } from "@/hooks/useLostSessionRestart";
 import { usePendingLaunchDrain } from "@/hooks/usePendingLaunchDrain";
 import { agents as agentsApi, type Host, hosts, type Session, sessions } from "@/lib/api";
@@ -44,7 +45,7 @@ import { askWindowHost } from "@/lib/conversation-inspect";
 import { highlightStore, useHighlightedSession } from "@/lib/highlight-store";
 import { isRestartConflict } from "@/lib/lost-session-restart";
 import { toggleSessionMuted, useSessionMuted } from "@/lib/notify-prefs";
-import { sessionAtShell, sessionOwnName, sessionTitle, sessionTitleDetail } from "@/lib/sessions";
+import { paneTitle, sessionAtShell, sessionTitle, sessionTitleDetail } from "@/lib/sessions";
 import { cn } from "@/lib/utils";
 import { shellQuote } from "./agent-command";
 import { restartSessionAgent } from "./agent-restart";
@@ -273,7 +274,9 @@ export function SessionPane({
   const submitRename = () => {
     if (!session) return;
     const next = draftName.trim() || null;
-    if (next === session.name) {
+    // Leaving the field holding the title it showed changes nothing, so a
+    // chat's name (`lib/chat-titles.ts`) never reaches the server by a click.
+    if (next === session.name || next === title) {
       setEditingName(false);
       return;
     }
@@ -319,6 +322,8 @@ export function SessionPane({
   // Before the portal-host early return below: hooks must run in the same
   // order on every render, and this component can bail out before painting.
   const muted = useSessionMuted(sessionId);
+  // A chat name arriving from the host redraws the title.
+  useChatTitlesVersion();
 
   if (!hostRef.current && typeof document !== "undefined") {
     const host = document.createElement("div");
@@ -328,10 +333,9 @@ export function SessionPane({
   if (!hostRef.current) return null;
 
   // The where chip beside it carries the host and folder, so the title is the
-  // window's own name, or what runs in it — never the folder a second time.
-  const title = session
-    ? sessionOwnName(session) || agentDisplayName(session.foreground_command)
-    : "Missing session";
+  // window's own name, its chat's, or what runs in it — never the folder a
+  // second time.
+  const title = session ? paneTitle(session) : "Missing session";
   const stacked = slot?.stacked ?? false;
 
   return createPortal(

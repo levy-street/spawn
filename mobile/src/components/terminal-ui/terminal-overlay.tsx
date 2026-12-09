@@ -54,6 +54,8 @@ import {
   type PendingLaunchDeliveryResult,
 } from "@/data/queries/launcher";
 import { identifyAgent, isShellCommand } from "@/data/selectors/agent";
+import { terminalScreenTitle } from "@/data/selectors/session";
+import { useChatTitlesVersion } from "@/data/stores/chat-titles";
 import { DEFAULT_SESSION_UI, useSessionUiStore } from "@/data/stores/session-ui";
 import { DEVICE_NOT_TRUSTED_CODE, invalidateDeviceHostTrust } from "@/data/trust/device-trust";
 import { useHostApprovalWatch } from "@/data/trust/use-host-approval-watch";
@@ -158,6 +160,8 @@ export function TerminalOverlay({
   const setLastKnownTitle = useSessionUiStore((state) => state.setLastKnownTitle);
   const fontSize = sessionUi?.fontSize ?? DEFAULT_SESSION_UI.fontSize;
   const lastKnownTitle = sessionUi?.lastKnownTitle ?? null;
+  // A chat name arriving from the host redraws the title.
+  useChatTitlesVersion();
   const [surfaceGeneration, setSurfaceGeneration] = useState(0);
   const run = useMemo(
     () => ({
@@ -575,7 +579,7 @@ export function TerminalOverlay({
     cwd: session.cwd ?? null,
   });
 
-  const title = session.name ?? lastKnownTitle ?? "Terminal";
+  const title = terminalScreenTitle(session, lastKnownTitle);
   const hostKey = host.host_public_key;
 
   return (

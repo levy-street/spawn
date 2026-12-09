@@ -6,6 +6,7 @@ import { qk } from "@/data/queryKeys";
 import { useConnectionStore } from "@/data/stores/connection";
 import { DEVICE_NOT_TRUSTED_CODE, invalidateDeviceHostTrust } from "@/data/trust/device-trust";
 import { useHostApprovalWatch } from "@/data/trust/use-host-approval-watch";
+import { useChatTitleSync } from "@/terminal/chat-title-sync";
 import { HostTransportSurface } from "@/terminal/HostTransportSurface";
 import type { HostTransport } from "@/terminal/transport/types";
 
@@ -97,6 +98,9 @@ export function DaemonConnections({ accountId }: { accountId: string }) {
     if (host.status === "online") retained.current.add(host.id);
     return retained.current.has(host.id) && host.host_public_key !== null;
   });
+  // Chat names come from each window's host over these connections, never
+  // from the server (`data/chat-titles.ts`).
+  useChatTitleSync(new Map(hosts.map((host) => [host.id, host.host_public_key ?? ""])));
   return (
     <View pointerEvents="none" style={styles.container}>
       {hosts.map((host) => (

@@ -9,8 +9,11 @@ import {
   renameTab,
   reorderTab,
   TAB_LIMIT_MESSAGE,
+  tabDisplayName,
+  tabRenameChanges,
 } from "@/data/layout/tabs";
-import type { WorkspaceLayoutV3 } from "@/data/types/layout";
+import type { Tile, WorkspaceLayoutV3 } from "@/data/types/layout";
+import { makeSession } from "../../../../tests/factories";
 
 function withTabs(count: number): WorkspaceLayoutV3 {
   return {
@@ -119,5 +122,58 @@ describe("tab algebra", () => {
       h: 24,
     });
     expect(original.tabs[0]?.layout.tiles).toHaveLength(1);
+  });
+});
+
+describe("tabDisplayName", () => {
+  const sessions = new Map(
+    ["a", "b", "c"].map((id) => [
+      id,
+      makeSession({ id, name: `Window ${id}`, host_name: "Mac", foreground_command: "zsh" }),
+    ]),
+  );
+  const tile = (session_id: string, x: number, y: number, extra: Partial<Tile> = {}): Tile => ({
+    session_id,
+    x,
+    y,
+    w: 12,
+    h: 12,
+    ...extra,
+  });
+  const tab = (name: string, tiles: Tile[]) => ({ name, layout: { version: 3 as const, tiles } });
+
+  it("keeps a name someone gave", () => {
+    expect(tabDisplayName(tab("Backend", [tile("a", 0, 0)]), sessions)).toBe("Backend");
+  });
+
+  it("keeps Tab N for a tab with no windows", () => {
+    expect(tabDisplayName(tab("Tab 2", []), sessions)).toBe("Tab 2");
+    expect(tabDisplayName(tab("Tab 2", [tile("gone", 0, 0)]), sessions)).toBe("Tab 2");
+  });
+
+  it("names an unnamed tab after its window", () => {
+    expect(tabDisplayName(tab(" Tab 1 ", [tile("a", 0, 0)]), sessions)).toBe("Window a");
+  });
+
+  it("names it after the first window in reading order and counts the rest", () => {
+    const tiles = [tile("c", 12, 12), tile("b", 12, 0), tile("a", 0, 0)];
+    expect(tabDisplayName(tab("Tab 3", tiles), sessions)).toBe("Window a + 2");
+  });
+
+  it("leaves files widgets and missing sessions out", () => {
+    const files = tile("files-1", 0, 0, {
+      widget: { kind: "files", host_id: "host-1", path: "/work" },
+    });
+    const tiles = [files, tile("gone", 6, 0), tile("b", 12, 0), tile("c", 12, 12)];
+    expect(tabDisplayName(tab("Tab 4", tiles), sessions)).toBe("Window b + 1");
+    expect(tabDisplayName(tab("Tab 4", [files]), sessions)).toBe("Tab 4");
+  });
+
+  it("is only a label: an untouched rename saves nothing", () => {
+    const unnamed = tab("Tab 1", [tile("a", 0, 0)]);
+    expect(tabRenameChanges(unnamed, " Window a ", sessions)).toBe(false);
+    expect(tabRenameChanges(unnamed, "Tab 1", sessions)).toBe(false);
+    expect(tabRenameChanges(unnamed, "  ", sessions)).toBe(false);
+    expect(tabRenameChanges(unnamed, "Frontend", sessions)).toBe(true);
   });
 });

@@ -21,6 +21,61 @@ export interface InspectedHost {
   readonly hostIdentityPublicKey: string;
 }
 
+/** A consumer channel opened for a round of questions; `close` lets it go. */
+export interface HostQuestionChannel {
+  readonly transport: StreamingHostTransport;
+  close(): void;
+}
+
+/**
+ * Open one consumer channel of the app's retained connection to a host, for
+ * a background round of questions (`data/chat-titles.ts`): null without a
+ * ready connection, or when the channel does not open in time. Like
+ * `askWindowHost`, it never takes the connection's worker seat.
+ */
+export async function openHostQuestionChannel(
+  host: InspectedHost,
+  openTimeoutMs: number = INSPECT_OPEN_TIMEOUT_MS,
+): Promise<HostQuestionChannel | null> {
+  const lease = retainHostTransport(
+    { hostId: host.hostId, hostIdentityPublicKey: host.hostIdentityPublicKey },
+    false,
+  );
+  if (lease.shared.transport.state !== "ready") {
+    lease.release();
+    return null;
+  }
+  const transport = createHostConsumerTransport(
+    { ...host, bridge: lease.shared.bridge },
+    lease.shared.transport,
+  );
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    transport.close();
+    lease.release();
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      transport.open(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("The host did not answer in time.")),
+          openTimeoutMs,
+        );
+      }),
+    ]);
+  } catch {
+    close();
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+  return { transport, close };
+}
+
 /** What a restart asks a window's host (`restartSessionAgent`'s hooks). */
 export interface WindowHostQuestions {
   /** Which conversation the window is in (`conv.inspect`). */

@@ -42,6 +42,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
 import { WorkspaceIconDialog } from "@/components/workspace/workspace-icon-dialog";
+import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import {
   ApiError,
   agents,
@@ -53,7 +54,7 @@ import {
 } from "@/lib/api";
 import type { Rect, Tile } from "@/lib/grid";
 import { GRID_SIZE, isFilesWidget } from "@/lib/grid";
-import { sessionAgent } from "@/lib/sessions";
+import { isDefaultTabName, sessionAgent, tabDisplayName } from "@/lib/sessions";
 import { splitStore } from "@/lib/split-store";
 import {
   addTab,
@@ -283,6 +284,8 @@ export function WorkspaceTabs({
   onPreviewTilesRef.current = onPreviewTiles;
   const [contextTabId, setContextTabId] = useState<string | null>(null);
   const sessionsQ = useQuery({ queryKey: ["sessions"], queryFn: () => sessions.list() });
+  // Tabs named for their windows follow those windows' chat names.
+  useChatTitlesVersion();
   const agentsQ = useQuery({ queryKey: ["agents"], queryFn: agents.list, staleTime: 60_000 });
   // Where to look for the workspace's mark: the folder its first window runs in.
   const iconSource = workspaceFolder(workspace, sessionsQ.data ?? []);
@@ -1014,7 +1017,7 @@ export function WorkspaceTabs({
           layout,
           tabId,
           crypto.randomUUID(),
-          copyTabName(layout, tab.name),
+          isDefaultTabName(tab.name) ? nextTabName(layout) : copyTabName(layout, tab.name),
           copiedIds,
           index,
         );
@@ -1054,7 +1057,7 @@ export function WorkspaceTabs({
       : sessionIds.length;
     if (liveCount > 0) {
       const accepted = await confirm({
-        title: `Close ${tab.name}?`,
+        title: `Close ${tabDisplayName(tab, sessionsById)}?`,
         body: `${liveCount === 1 ? "Its session" : `Its ${liveCount} sessions`} will be closed and the running ${liveCount === 1 ? "process" : "processes"} killed.`,
         confirmLabel: "Close tab",
         destructive: true,
@@ -1176,7 +1179,10 @@ export function WorkspaceTabs({
     const name = draft.trim();
     const tab = workspace.layout.tabs.find((item) => item.id === tabId);
     setRenamingId(null);
-    if (!tab || !name || name === tab.name) return;
+    // A field left holding the name the tab was showing changes nothing: a
+    // tab named for its window keeps working that out, and a chat's name is
+    // never written into the stored layout just by clicking a tab.
+    if (!tab || !name || name === tab.name || name === tabDisplayName(tab, sessionsById)) return;
     patchM.mutate(renameTab(workspace.layout, tabId, name.slice(0, 64)));
   };
 
@@ -1268,6 +1274,7 @@ export function WorkspaceTabs({
       )}
       {orderedTabs.map((tab) => {
         const active = tab.id === activeTabId;
+        const label = tabDisplayName(tab, sessionsById);
         const attention = tabAttentionCount(tab, sessionsById);
         const attentionLevel = tabAttentionLevel(tab, sessionsById);
         // The tab's shape, shared by the tab and by its rename: renaming
@@ -1302,7 +1309,7 @@ export function WorkspaceTabs({
                 <input
                   // biome-ignore lint/a11y/noAutofocus: the field replaces the label of the tab that was just clicked to rename it — landing in it is the gesture, not a surprise.
                   autoFocus
-                  aria-label={`Rename ${tab.name}`}
+                  aria-label={`Rename ${label}`}
                   value={draft}
                   // The field is the label's own text with a rule under it —
                   // no box, no ring — and it is as wide as the name it holds:
@@ -1369,7 +1376,7 @@ export function WorkspaceTabs({
                   return;
                 }
                 if (active) {
-                  setDraft(tab.name);
+                  setDraft(label);
                   setRenamingId(tab.id);
                 } else {
                   onSwitch(tab.id);
@@ -1386,12 +1393,12 @@ export function WorkspaceTabs({
               {/* What is waiting behind this tab, the same rollup the sidebar
                   puts on a workspace row — read before the name. */}
               <AttentionBadge count={attention} level={attentionLevel} />
-              <span className="min-w-0 truncate">{tab.name}</span>
+              <span className="min-w-0 truncate">{label}</span>
             </button>
             {canClose && (
               <button
                 type="button"
-                aria-label={`Close ${tab.name}`}
+                aria-label={`Close ${label}`}
                 onClick={() => void close(tab.id)}
                 className={cn(
                   "absolute right-1.5 top-4 grid size-4.5 -translate-y-1/2 place-items-center rounded-sm transition-[color,background-color,opacity]",
@@ -1497,7 +1504,7 @@ export function WorkspaceTabs({
             const tab = contextTabId ? tabById(workspace.layout, contextTabId) : null;
             if (!tab) return;
             if (tab.id !== activeTabId) onSwitch(tab.id);
-            setDraft(tab.name);
+            setDraft(tabDisplayName(tab, sessionsById));
             setRenamingId(tab.id);
           }}
         >

@@ -20,6 +20,7 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
+import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import type { Session } from "@/lib/api";
 import {
   FILTER_PLACEHOLDER,
@@ -38,6 +39,7 @@ export function SessionFilesPanel({
   session: Session;
   className?: string;
 }) {
+  useChatTitlesVersion();
   const browserRef = useRef<FileBrowserHandle>(null);
   const { showHidden } = useFilePrefs("aside");
   const openHostFolder = useOpenHostFolder();
@@ -116,6 +118,7 @@ export function SessionFilesPanel({
 }
 
 export function SessionFilesAside({ session }: { session: Session }) {
+  useChatTitlesVersion();
   return (
     <aside
       aria-label={`Files for ${sessionTitle(session)}`}
