@@ -212,6 +212,35 @@ describe("overlay rendering and dismissal", () => {
     expect(screen.getAllByTestId("drawer-separator")).toHaveLength(1);
   });
 
+  test("a drawer longer than the sheet scrolls, and one that fits does not", async () => {
+    // Forty tabs to move a window to: more rows than any phone shows at once.
+    const tabs = Array.from({ length: 40 }, (_, index) => ({
+      id: `tab-${index + 1}`,
+      label: `Tab ${index + 1}`,
+      onPress: jest.fn(),
+    }));
+    const screen = await render(<ActionSheet actions={tabs} onDismiss={jest.fn()} visible />, {
+      wrapper: Providers,
+    });
+    await waitFor(() => expect(screen.getByText("Tab 40")).toBeTruthy());
+    const list = screen.getByTestId("action-sheet-actions");
+    // Before anything is measured it behaves as the plain list it replaced.
+    expect(list.props["scrollEnabled"]).toBe(false);
+
+    await act(async () => {
+      fireEvent(list, "layout", {
+        nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 600 } },
+      });
+      fireEvent(list, "contentSizeChange", 390, 2_200);
+    });
+    expect(screen.getByTestId("action-sheet-actions").props["scrollEnabled"]).toBe(true);
+
+    await act(async () => {
+      fireEvent(list, "contentSizeChange", 390, 600);
+    });
+    expect(screen.getByTestId("action-sheet-actions").props["scrollEnabled"]).toBe(false);
+  });
+
   test("Collapse keeps dynamic content mounted", async () => {
     const collapse = await render(
       <Collapse open>

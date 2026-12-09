@@ -47,7 +47,16 @@ export interface LayoutV3 {
   tabs: WorkspaceTab[];
 }
 
-export const MAX_TABS = 8;
+/**
+ * The most tabs a workspace holds: a ceiling no person reaches, kept so the
+ * stored layout stays a bounded document. The server's and the phone's are the
+ * same number. Every request tells the server this client reads this many
+ * (`X-Spawn-Max-Tabs`, `lib/api.ts`).
+ */
+export const MAX_TABS = 64;
+
+/** What the strip says when a workspace already holds MAX_TABS tabs. */
+export const TAB_LIMIT_MESSAGE = `A workspace holds at most ${MAX_TABS} tabs.`;
 
 /** The envelope's active tab, falling back to the first. */
 export function activeTab(layout: LayoutV3): WorkspaceTab {

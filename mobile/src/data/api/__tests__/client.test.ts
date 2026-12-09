@@ -33,8 +33,11 @@ jest.mock("@/data/api/config", () => ({
 
 import { authToken } from "@/data/api/auth-token";
 import { api, subscribeUnauthenticated } from "@/data/api/client";
+import { patchWorkspace } from "@/data/api/endpoints/workspaces";
+import { MAX_TABS } from "@/data/layout/tabs";
 
 const fetchMock = jest.fn();
+const UUID = "11111111-1111-4111-8111-111111111111";
 
 function mockResponse(
   status: number,
@@ -104,6 +107,31 @@ it("omits authorization when no token exists", async () => {
   await api("/healthz");
   const init = fetchMock.mock.calls[0]?.[1] as RequestInit;
   expect((init.headers as Headers).has("Authorization")).toBe(false);
+});
+
+it("says how many tabs this app reads on every request, layout writes included", async () => {
+  // The server refuses a write that shrinks a workspace of more tabs than the
+  // sender can read; a sender that says nothing is taken at eight.
+  fetchMock.mockResolvedValue(mockResponse(204));
+  await api("/api/me");
+  await patchWorkspace(UUID, { name: "renamed" }).catch(() => undefined);
+  await patchWorkspace(UUID, {
+    layout: {
+      version: 3,
+      active_tab: "tab-1",
+      tabs: [
+        { id: "tab-1", name: "Tab 1", layout: { version: 3, tiles: [] }, host_id: null, cwd: null },
+      ],
+    },
+  }).catch(() => undefined);
+
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  for (const [, init] of fetchMock.mock.calls as [string, RequestInit][]) {
+    expect((init.headers as Headers).get("X-Spawn-Max-Tabs")).toBe(String(MAX_TABS));
+  }
+  const [url, init] = fetchMock.mock.calls[2] as [string, RequestInit];
+  expect(url).toBe(`https://api.spawn.test/api/workspaces/${UUID}`);
+  expect(init.method).toBe("PATCH");
 });
 
 it("honors caller header overrides", async () => {

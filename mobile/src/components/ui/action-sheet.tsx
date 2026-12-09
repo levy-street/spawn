@@ -1,9 +1,9 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { ActionSheetIOS, Platform, View } from "react-native";
 
 import { DrawerRow, DrawerSeparator } from "@/components/ui/drawer-row";
 import { Icon } from "@/components/ui/icon";
-import { Sheet } from "@/components/ui/sheet";
+import { Sheet, SheetScrollView } from "@/components/ui/sheet";
 import { Text } from "@/components/ui/text";
 import { haptics } from "@/lib/haptics";
 import { useTheme } from "@/theme";
@@ -88,6 +88,12 @@ export function ActionSheet({
   message,
 }: ActionSheetProps): React.JSX.Element {
   const theme = useTheme();
+  // A list taller than the sheet can be — every tab of a big workspace, say —
+  // scrolls inside it, as a long Select does. Only then: a list that fits
+  // leaves the drag that closes the sheet working on its rows too.
+  const [frameHeight, setFrameHeight] = useState(0);
+  const [contentHeight, setContentHeight] = useState(0);
+  const overflows = frameHeight > 0 && Math.ceil(contentHeight) > Math.ceil(frameHeight);
 
   const handleAction = (action: ActionSheetAction) => {
     if (action.destructive) haptics.warning();
@@ -107,7 +113,14 @@ export function ActionSheet({
           {message}
         </Text>
       ) : null}
-      <View>
+      <SheetScrollView
+        bounces={false}
+        onContentSizeChange={(_width, height) => setContentHeight(height)}
+        onLayout={(event) => setFrameHeight(event.nativeEvent.layout.height)}
+        scrollEnabled={overflows}
+        showsVerticalScrollIndicator={overflows}
+        testID="action-sheet-actions"
+      >
         {actions.map((action, index) => (
           <View key={action.id}>
             {/* A drawer's actions read as one group; only the destructive one is
@@ -137,7 +150,7 @@ export function ActionSheet({
             />
           </View>
         ))}
-      </View>
+      </SheetScrollView>
     </Sheet>
   );
 }

@@ -319,6 +319,57 @@ it("round-trips workspace-template response JSON", () => {
   expect(WorkspaceTemplateOutSchema.parse(fixture)).toEqual(fixture);
 });
 
+it("reads and saves a workspace or template of more than eight tabs, up to sixty-four", () => {
+  const workspace = (count: number) => ({
+    id: UUID_A,
+    name: "Many tabs",
+    host_id: null,
+    cwd: null,
+    layout: {
+      version: 3,
+      active_tab: "tab-0",
+      tabs: Array.from({ length: count }, (_, index) => ({
+        id: `tab-${index}`,
+        name: `Tab ${index + 1}`,
+        layout: { version: 3, tiles: [] },
+        host_id: null,
+        cwd: null,
+      })),
+    },
+    position: 0,
+    icon: null,
+    icon_source: null,
+    archived_at: null,
+    created_at: NOW,
+    updated_at: NOW,
+  });
+  const template = (count: number) => ({
+    id: UUID_A,
+    name: "Many tabs",
+    host_id: null,
+    cwd: null,
+    spec: {
+      version: 2,
+      tabs: Array.from({ length: count }, (_, index) => ({ name: `Tab ${index + 1}` })),
+    },
+    icon: null,
+    icon_source: null,
+    created_at: NOW,
+    updated_at: NOW,
+  });
+
+  for (const count of [9, 64]) {
+    expect(WorkspaceOutSchema.parse(workspace(count)).layout.tabs).toHaveLength(count);
+    expect(
+      WorkspacePatchSchema.parse({ layout: workspace(count).layout }).layout?.tabs,
+    ).toHaveLength(count);
+    expect(WorkspaceTemplateOutSchema.parse(template(count)).spec.tabs).toHaveLength(count);
+  }
+  expect(WorkspaceOutSchema.safeParse(workspace(65)).success).toBe(false);
+  expect(WorkspacePatchSchema.safeParse({ layout: workspace(65).layout }).success).toBe(false);
+  expect(WorkspaceTemplateOutSchema.safeParse(template(65)).success).toBe(false);
+});
+
 it("round-trips trust response JSON", () => {
   const bundle = { sealed: "opaque", revision: 2, updated_at: NOW };
   expect(TrustBundleOutSchema.parse(bundle)).toEqual(bundle);

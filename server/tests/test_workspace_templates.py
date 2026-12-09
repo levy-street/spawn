@@ -101,6 +101,28 @@ async def test_template_spec_validation(client):
     assert r.status_code == 422
 
 
+async def test_a_template_holds_as_many_tabs_as_a_workspace(client):
+    """A workspace of more than eight tabs can be saved as a template, up to
+    the same limit a workspace has."""
+    token = await _signup(client, "templates-tabs@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+
+    def spec(count: int) -> dict:
+        return {"version": 2, "tabs": [{"name": f"Tab {n}", "tiles": []} for n in range(count)]}
+
+    for count in (9, 64):
+        r = await client.post(
+            "/api/workspace-templates", json={"name": f"{count} tabs", "spec": spec(count)}, headers=auth
+        )
+        assert r.status_code == 201, r.text
+        assert len(r.json()["spec"]["tabs"]) == count
+
+    r = await client.post(
+        "/api/workspace-templates", json={"name": "65 tabs", "spec": spec(65)}, headers=auth
+    )
+    assert r.status_code == 422
+
+
 async def test_template_remembers_its_folder(client):
     token = await _signup(client, "templates-home@example.com")
     auth = {"Authorization": f"Bearer {token}"}

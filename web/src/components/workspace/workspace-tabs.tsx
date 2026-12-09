@@ -66,6 +66,7 @@ import {
   removeTab,
   renameTab,
   reorderTab,
+  TAB_LIMIT_MESSAGE,
   tabById,
   tabTiles,
   type WorkspaceTab,
@@ -85,10 +86,15 @@ import { queryInPane, useOptionalPaneScope } from "./pane-scope";
 import { pendingLaunch } from "./pending-launch";
 import { RemoveFromSplitButton, type SplitChrome, SplitWorkspaceMenu } from "./split-chrome";
 import { type MergeDrop, type MergeRefusal, planMerge, WHOLE_CANVAS } from "./tab-merge";
+import { revealScrollLeft } from "./tab-strip-reveal";
 import { dockZoneAt, freeRects, wantsDuplicate } from "./workspace-grid-helpers";
 
 /** Travel that tells a reorder drag apart from a click, as in the grid. */
 const DRAG_THRESHOLD_PX = 4;
+
+/** How far the strip fades out at either end (its mask-image), which a tab
+ *  brought into view is kept clear of. */
+const STRIP_FADE_PX = 12;
 
 /**
  * How far below the strip a tab has to be carried before the drag stops being
@@ -364,6 +370,29 @@ export function WorkspaceTabs({
       .filter((tab): tab is WorkspaceTab => Boolean(tab));
     return held.length === list.length ? held : list;
   }, [droppedOrder, workspace.layout.tabs]);
+
+  // With more tabs than the strip has room for, the tab in front is kept in
+  // sight: one made active from anywhere — a new tab, a window opened into it,
+  // a neighbour closed — brings the strip round to it, no further than needed,
+  // so a strip already showing it does not move. Only when the active tab or
+  // the number of tabs changes; a strip scrolled away by hand stays put.
+  const tabCount = workspace.layout.tabs.length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tabCount is the trigger: a tab added or closed moves the active one along the strip.
+  useEffect(() => {
+    const strip = stripRef.current;
+    const tab = tabElementsRef.current.get(activeTabId);
+    if (!strip || !tab) return;
+    const stripRect = strip.getBoundingClientRect();
+    const tabRect = tab.getBoundingClientRect();
+    const left = revealScrollLeft(
+      { scrollLeft: strip.scrollLeft, width: strip.clientWidth },
+      { left: tabRect.left - stripRect.left + strip.scrollLeft, width: tabRect.width },
+      STRIP_FADE_PX,
+    );
+    if (left === null) return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    strip.scrollTo({ left, behavior: reduced ? "auto" : "smooth" });
+  }, [activeTabId, tabCount]);
 
   const disarmDrag = () => {
     const armed = armedDragRef.current;
@@ -888,7 +917,7 @@ export function WorkspaceTabs({
     const layout = layoutRef.current;
     const id = crypto.randomUUID();
     const next = addTab(layout, id, nextTabName(layout));
-    if (!next) throw new Error(`A workspace holds at most ${MAX_TABS} tabs.`);
+    if (!next) throw new Error(TAB_LIMIT_MESSAGE);
     const wasActive = activeTabId;
     writeCaches(await workspaces.update(workspace.id, { layout: next }));
     onSwitch(id);
@@ -941,7 +970,7 @@ export function WorkspaceTabs({
       const tab = tabById(layout, tabId);
       if (!tab) throw new Error("That tab is gone.");
       if (layout.tabs.length >= MAX_TABS) {
-        throw new Error(`A workspace holds at most ${MAX_TABS} tabs.`);
+        throw new Error(TAB_LIMIT_MESSAGE);
       }
       const sessionsById = new Map((sessionsQ.data ?? []).map((item) => [item.id, item]));
       // Awaited rather than read from the hook: a duplicate fired before the
@@ -1444,7 +1473,7 @@ export function WorkspaceTabs({
       />
 
       {/* Right-click on any tab. Rendered once for the whole strip and opened
-          at the cursor, so it is not eight menus deep in the DOM. */}
+          at the cursor, so it is not one menu per tab deep in the DOM. */}
       <DropdownMenu ref={tabMenuRef} align="start" className="hidden" renderTrigger={() => null}>
         <DropdownMenuItem
           disabled={

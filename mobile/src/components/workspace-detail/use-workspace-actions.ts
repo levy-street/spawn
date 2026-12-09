@@ -22,6 +22,7 @@ import {
   removeTab,
   renameTab,
   reorderTab,
+  TAB_LIMIT_MESSAGE,
 } from "@/data/layout/tabs";
 import { addTile } from "@/data/layout/tiles";
 import { restartConversationHooks } from "@/data/queries/conversation";
@@ -95,7 +96,7 @@ export function useWorkspaceActions(onReorderError: (error: unknown) => void) {
   return {
     createTab: async (workspace: Workspace) => {
       const layout = addTab(workspace.layout, randomUUID());
-      if (!layout) throw new Error("A workspace can have up to 8 tabs.");
+      if (!layout) throw new Error(`${TAB_LIMIT_MESSAGE}.`);
       return commit(workspace, layout);
     },
     renameWorkspace: async (workspace: Workspace, name: string) => {

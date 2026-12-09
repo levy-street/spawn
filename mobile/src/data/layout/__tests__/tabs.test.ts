@@ -3,12 +3,28 @@ import {
   canAddTab,
   canMovePaneToTab,
   getActiveTab,
+  MAX_TABS,
   movePaneToTab,
   removeTab,
   renameTab,
   reorderTab,
+  TAB_LIMIT_MESSAGE,
 } from "@/data/layout/tabs";
 import type { WorkspaceLayoutV3 } from "@/data/types/layout";
+
+function withTabs(count: number): WorkspaceLayoutV3 {
+  return {
+    version: 3,
+    active_tab: "tab-0",
+    tabs: Array.from({ length: count }, (_, index) => ({
+      id: `tab-${index}`,
+      name: `Tab ${index}`,
+      host_id: null,
+      cwd: null,
+      layout: { version: 3, tiles: [] },
+    })),
+  };
+}
 
 function layout(): WorkspaceLayoutV3 {
   return {
@@ -56,21 +72,25 @@ describe("tab algebra", () => {
     expect(original.tabs).toHaveLength(2);
   });
 
-  it("enforces the eight-tab ceiling and unique IDs", () => {
-    const full: WorkspaceLayoutV3 = {
-      ...layout(),
-      tabs: Array.from({ length: 8 }, (_, index) => ({
-        id: `tab-${index}`,
-        name: `Tab ${index}`,
-        host_id: null,
-        cwd: null,
-        layout: { version: 3, tiles: [] },
-      })),
-    };
+  it("enforces the tab ceiling and unique IDs", () => {
+    const full = withTabs(MAX_TABS);
 
     expect(canAddTab(full)).toBe(false);
-    expect(addTab(full, "ninth")).toBeNull();
+    expect(addTab(full, "one-too-many")).toBeNull();
     expect(addTab(layout(), "one")).toBeNull();
+  });
+
+  it("takes a ninth tab and stops at sixty-four, saying so", () => {
+    const ninth = addTab(withTabs(8), "ninth");
+    expect(ninth?.tabs).toHaveLength(9);
+    expect(ninth?.active_tab).toBe("ninth");
+
+    const sixtyFourth = addTab(withTabs(63), "sixty-fourth");
+    expect(sixtyFourth?.tabs).toHaveLength(64);
+    expect(canAddTab(sixtyFourth as WorkspaceLayoutV3)).toBe(false);
+    expect(addTab(sixtyFourth as WorkspaceLayoutV3, "sixty-fifth")).toBeNull();
+    expect(MAX_TABS).toBe(64);
+    expect(TAB_LIMIT_MESSAGE).toBe("A workspace can have up to 64 tabs");
   });
 
   it("does not remove the final tab and chooses the previous survivor when active", () => {

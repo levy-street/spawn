@@ -30,6 +30,7 @@ import {
 } from "@/components/workspace-detail/draggable-tab";
 import { type PaneDragValues, tabIndexAtPoint } from "@/components/workspace-detail/pane-drag";
 import { tabDestinationIndex, tabInsertionX } from "@/components/workspace-detail/tab-reorder";
+import { TAB_LIMIT_MESSAGE } from "@/data/layout/tabs";
 import { tabAttentionSummary } from "@/data/queries/alerts";
 import type { Session } from "@/data/types/domain";
 import type { WorkspaceTab } from "@/data/types/layout";
@@ -391,7 +392,7 @@ export function TabStrip({
           ) : null}
         </View>
         <Pressable
-          accessibilityHint={canAdd ? undefined : "A workspace can have up to 8 tabs"}
+          accessibilityHint={canAdd ? undefined : TAB_LIMIT_MESSAGE}
           accessibilityLabel="New tab"
           accessibilityRole="button"
           accessibilityState={{ busy: addBusy, disabled: !canAdd || addBusy }}

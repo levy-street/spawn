@@ -2,6 +2,7 @@ import { z } from "zod";
 import { IsoDateTimeSchema, UUIDSchema } from "@/data/api/schemas/common";
 import { TilePlacementSchema } from "@/data/api/schemas/sessions";
 import { WorkspaceIconFieldsSchema, WorkspaceIconPatchSchema } from "@/data/api/schemas/workspaces";
+import { MAX_TABS } from "@/data/layout/tabs";
 
 export const TemplateRunSchema = z.object({
   kind: z.enum(["shell", "agent", "files"]),
@@ -14,7 +15,7 @@ export const TemplateTabSchema = z.object({
 });
 export const WorkspaceTemplateSpecSchema = z.object({
   version: z.literal(2),
-  tabs: z.array(TemplateTabSchema).min(1).max(8),
+  tabs: z.array(TemplateTabSchema).min(1).max(MAX_TABS),
 });
 export const WorkspaceTemplateCreateSchema = WorkspaceIconPatchSchema.extend({
   name: z.string(),
