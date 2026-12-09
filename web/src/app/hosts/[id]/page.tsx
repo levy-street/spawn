@@ -27,6 +27,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionStatusDot } from "@/components/ui/status";
+import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import { ApiError, hosts, sessions } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import {
@@ -66,6 +67,7 @@ export default function HostDetailPage() {
 }
 
 function HostDetail() {
+  useChatTitlesVersion();
   const { user } = useAuth();
   const params = useParams<{ id: string }>();
   const id = params?.id;

@@ -120,6 +120,17 @@ scripts/, docs/   build helpers and app-specific notes
   foregrounded app, every three seconds (`components/hosts/hosts-screen.tsx`).
   A card scrolled away, a card pushed over the tab, or a backgrounded app asks
   nothing and holds no channel open; there is no opt-in switch.
+- Chat names (`data/chat-titles.ts`) — a Claude Code window's `/rename` name,
+  else its written title — are read from the conversation file on the host
+  and never go to the server: never into a session's `name`, a tab name, a
+  layout or any request. They live in `data/stores/chat-titles.ts`
+  (AsyncStorage, cleared by every sign-out). `terminal/chat-title-sync.ts`,
+  mounted by `DaemonConnections`, refreshes them in the foreground from the
+  sessions already in the query cache, one short consumer channel per ready
+  host per round, no window more often than every 15 seconds. Titles order:
+  own name, chat name, then the old fallback; an unnamed "Tab N" shows its
+  first window's title (`tabDisplayName`, display only). A rename field that
+  starts with a displayed chat name saves nothing when submitted untouched.
 - The fleet is "Hosts" in copy and identifiers. The retired `/legion` address
   survives only as the `(drawer)/legion.tsx` redirect stub (one OTA cycle) and
   the `lib/linking.ts` alias; the profile client is `data/api/*/profile.ts`.

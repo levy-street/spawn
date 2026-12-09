@@ -5,6 +5,7 @@ import { useState } from "react";
 import { closeAlertSocket } from "@/lib/alert-socket";
 import { ApiError, type AuthConfig, AuthConfigSchema, auth, type User } from "@/lib/api";
 import { readSignedInHint, writeSignedInHint } from "@/lib/auth-hint";
+import { chatTitles } from "@/lib/chat-titles";
 import { DESKTOP_SIGNED_OUT_MARKER, isDesktopShell } from "@/lib/platform";
 
 /**
@@ -111,6 +112,9 @@ export async function logout() {
   // would otherwise sit in a reconnect loop against a 1008 until the redirect
   // tears the page down.
   closeAlertSocket();
+  // Chat names are this account's conversations; the next person to sign in
+  // on this browser has no business seeing them.
+  chatTitles.clear();
   try {
     await auth.logout();
   } catch {

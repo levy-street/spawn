@@ -35,6 +35,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { SessionStatusDot } from "@/components/ui/status";
 import { restartSessionAgent } from "@/components/workspace/agent-restart";
 import { AgentSwitcher } from "@/components/workspace/agent-switcher";
+import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import { useLostSessionRestart } from "@/hooks/useLostSessionRestart";
 import { useMarkSessionsSeen } from "@/hooks/useMarkSessionsSeen";
 import { usePendingLaunchDrain } from "@/hooks/usePendingLaunchDrain";
@@ -73,6 +74,7 @@ function updateSessionCaches(
 }
 
 export function SessionView({ sessionId }: { sessionId: string }) {
+  useChatTitlesVersion();
   const router = useRouter();
   const queryClient = useQueryClient();
   const [editingName, setEditingName] = useState(false);
@@ -268,7 +270,9 @@ export function SessionView({ sessionId }: { sessionId: string }) {
   const submitRename = () => {
     if (!session) return;
     const next = draftName.trim() || null;
-    if (next === session.name) {
+    // Leaving the field holding the title it showed changes nothing, so a
+    // chat's name (`lib/chat-titles.ts`) never reaches the server by a click.
+    if (next === session.name || next === title) {
       setEditingName(false);
       return;
     }

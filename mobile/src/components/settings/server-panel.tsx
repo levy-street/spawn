@@ -19,6 +19,7 @@ import {
   setBaseUrl,
 } from "@/data/api/config";
 import { testServerConnection } from "@/data/api/health";
+import { clearChatTitles } from "@/data/stores/chat-titles";
 import { useConnectionStore } from "@/data/stores/connection";
 import { haptics } from "@/lib/haptics";
 import { spacing, useTheme } from "@/theme";
@@ -107,6 +108,7 @@ export function ServerPanel(): React.JSX.Element {
       await authToken.clear();
       await setBaseUrl(normalized);
       setResolution({ url: normalized, source: "runtime override" });
+      clearChatTitles();
       useConnectionStore.getState().reset();
       queryClient.clear();
       haptics.success();

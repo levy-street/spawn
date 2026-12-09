@@ -11,7 +11,9 @@ import {
   sessionUnseenAttention,
   terminalHasNewOutput,
   worstFlag,
+  terminalScreenTitle,
 } from "@/data/selectors/session";
+import { chatTitles } from "@/data/stores/chat-titles";
 import type { Host, Session, TransportState } from "@/data/types/domain";
 
 const NOW = Date.parse("2026-08-22T12:00:10.000Z");
@@ -255,5 +257,38 @@ describe("worstFlag", () => {
     expect(
       worstFlag([session({ flag: "attention" }), session({ flag: "urgent" }), session()]),
     ).toBe("urgent");
+  });
+});
+
+describe("chat names in titles", () => {
+  const claude = (overrides: Partial<Session> = {}) =>
+    session({ foreground_command: "claude", ...overrides });
+
+  beforeEach(() => {
+    chatTitles.set("session-id", {
+      conversationId: "4e0b4642-0972-40ac-9a18-61d542276b76",
+      path: "/home/ada/.claude/projects/x/4e0b4642-0972-40ac-9a18-61d542276b76.jsonl",
+      scannedTo: 1,
+      custom: null,
+      ai: "Fix the login flow",
+      checkedAt: 1,
+    });
+  });
+  afterEach(() => chatTitles.clear());
+
+  it("puts the window's own name first, then the chat's, then folder and agent", () => {
+    expect(sessionTitle(claude({ name: "Build" }))).toBe("Build");
+    expect(sessionTitle(claude())).toBe("Fix the login flow");
+    // A server-made "<host> - <folder>" name is no name.
+    expect(sessionTitle(claude({ name: "Mac - project" }))).toBe("Fix the login flow");
+    // Only while Claude Code is what runs there.
+    expect(sessionTitle(claude({ foreground_command: "zsh" }))).toBe("project · Shell");
+  });
+
+  it("titles the terminal screen own name, chat name, terminal title, then Terminal", () => {
+    expect(terminalScreenTitle(claude({ name: "Build" }), "vim")).toBe("Build");
+    expect(terminalScreenTitle(claude(), "vim")).toBe("Fix the login flow");
+    expect(terminalScreenTitle(claude({ foreground_command: "zsh" }), "vim")).toBe("vim");
+    expect(terminalScreenTitle(claude({ foreground_command: "zsh" }), null)).toBe("Terminal");
   });
 });
