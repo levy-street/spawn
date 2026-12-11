@@ -370,7 +370,10 @@ test("the + asks what goes in the tab and where, then makes the tab and the wind
   const added = layoutPatches(store.requests.workspacePatches)[0] as LayoutV3;
   expect(added.tabs.map((tab) => tab.name)).toEqual(["Alpha", "Beta", "Gamma", "Tab 4"]);
   expect(added.active_tab).toBe(added.tabs[3]?.id);
-  await expect(strip.getByRole("tab", { name: "Tab 4" })).toHaveAttribute("aria-selected", "true");
+  // Stored as "Tab 4", it is drawn with its window's title (`tabDisplayName`),
+  // so it is found by place rather than by label.
+  await expect(strip.getByRole("tab").nth(3)).toHaveAttribute("aria-selected", "true");
+  await expect(strip.getByRole("tab", { name: "Tab 4" })).toHaveCount(0);
 });
 
 test("dragging a tab down onto the canvas folds its windows into the open one", async ({
