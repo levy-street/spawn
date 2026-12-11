@@ -1,0 +1,207 @@
+{
+  "description": "Which file paths a line of terminal output holds, as both frontends' terminals find them (web/src/lib/terminal-paths.ts, mobile/src/terminal/worker/worker-paths.js). Each case lists every match in order: the printed path without its location suffix, the location when there is one, and the printed range [start, end) in UTF-16 code units, suffix included.",
+  "cases": [
+    {
+      "text": "edited /home/user/project/web/src/lib/paths.ts",
+      "matches": [
+        {
+          "path": "/home/user/project/web/src/lib/paths.ts",
+          "start": 7,
+          "end": 46
+        }
+      ]
+    },
+    {
+      "text": "see ~/notes/todo.md and ./build/out",
+      "matches": [
+        {
+          "path": "~/notes/todo.md",
+          "start": 4,
+          "end": 19
+        },
+        {
+          "path": "./build/out",
+          "start": 24,
+          "end": 35
+        }
+      ]
+    },
+    {
+      "text": "cd ../daemon/src",
+      "matches": [
+        {
+          "path": "../daemon/src",
+          "start": 3,
+          "end": 16
+        }
+      ]
+    },
+    {
+      "text": "wrote C:\\Users\\user\\Code\\a.txt",
+      "matches": [
+        {
+          "path": "C:\\Users\\user\\Code\\a.txt",
+          "start": 6,
+          "end": 30
+        }
+      ]
+    },
+    {
+      "text": "M  web/src/lib/terminal-paths.ts",
+      "matches": [
+        {
+          "path": "web/src/lib/terminal-paths.ts",
+          "start": 3,
+          "end": 32
+        }
+      ]
+    },
+    {
+      "text": "Update(daemon/src/host_files.rs)",
+      "matches": [
+        {
+          "path": "daemon/src/host_files.rs",
+          "start": 7,
+          "end": 31
+        }
+      ]
+    },
+    {
+      "text": "error at src/app/page.tsx:42:7: oops",
+      "matches": [
+        {
+          "path": "src/app/page.tsx",
+          "line": 42,
+          "column": 7,
+          "start": 9,
+          "end": 30
+        }
+      ]
+    },
+    {
+      "text": "paths.ts:12",
+      "matches": [
+        {
+          "path": "paths.ts",
+          "line": 12,
+          "start": 0,
+          "end": 11
+        }
+      ]
+    },
+    {
+      "text": "C:\\x\\a.cs(10,4): error",
+      "matches": [
+        {
+          "path": "C:\\x\\a.cs",
+          "line": 10,
+          "column": 4,
+          "start": 0,
+          "end": 15
+        }
+      ]
+    },
+    {
+      "text": "Saved to /tmp/out/report.pdf.",
+      "matches": [
+        {
+          "path": "/tmp/out/report.pdf",
+          "start": 9,
+          "end": 28
+        }
+      ]
+    },
+    {
+      "text": "user@devbox:~/project$ ls",
+      "matches": [
+        {
+          "path": "~/project",
+          "start": 12,
+          "end": 21
+        }
+      ]
+    },
+    {
+      "text": "space in a name:    ./sub folder/inside.txt",
+      "matches": [
+        {
+          "path": "./sub",
+          "start": 20,
+          "end": 25
+        },
+        {
+          "path": "folder/inside.txt",
+          "start": 26,
+          "end": 43
+        }
+      ]
+    },
+    {
+      "text": "and/or 24/7 1/2 open 12/06/2026",
+      "matches": []
+    },
+    {
+      "text": "run with /s or /dev flag, or a / alone",
+      "matches": []
+    },
+    {
+      "text": "version 1.2.3 and README.md mentioned",
+      "matches": []
+    },
+    {
+      "text": "visit https://spawnd.dev/docs/a.md now",
+      "matches": []
+    },
+    {
+      "text": "--out=dist/app.js PATH=/usr/local/bin:/home/user/bin",
+      "matches": [
+        {
+          "path": "dist/app.js",
+          "start": 6,
+          "end": 17
+        },
+        {
+          "path": "/usr/local/bin:/home/user/bin",
+          "start": 23,
+          "end": 52
+        }
+      ]
+    },
+    {
+      "text": "#src/a.ts and @/lib/x.ts",
+      "matches": [
+        {
+          "path": "src/a.ts",
+          "start": 1,
+          "end": 9
+        },
+        {
+          "path": "@/lib/x.ts",
+          "start": 14,
+          "end": 24
+        }
+      ]
+    },
+    {
+      "text": "see (src/a.ts:3) and ./b.md, then ../c/d.py!",
+      "matches": [
+        {
+          "path": "src/a.ts",
+          "line": 3,
+          "start": 5,
+          "end": 15
+        },
+        {
+          "path": "./b.md",
+          "start": 21,
+          "end": 27
+        },
+        {
+          "path": "../c/d.py",
+          "start": 34,
+          "end": 43
+        }
+      ]
+    }
+  ]
+}

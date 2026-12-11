@@ -42,8 +42,10 @@ import {
 import { sessionSocketEnabled } from "@/components/terminal/session-socket-enabled";
 import { socketAcceptingInput } from "@/components/terminal/terminal-input";
 import { openTerminalLink } from "@/components/terminal/terminal-link";
+import { registerPathLinks } from "@/components/terminal/terminal-path-links";
 import { type UploadTrack, uploadRatio } from "@/components/terminal/upload-progress";
 import { UploadProgressBar } from "@/components/terminal/upload-progress-bar";
+import { useTerminalPathLinks } from "@/components/terminal/use-terminal-path-links";
 import { type SocketState, useSessionSocket } from "@/components/terminal/useSessionSocket";
 // Terminal configuration shared with the conformance harness
 // (tools/term-conformance/); see xterm-config.mjs before changing options.
@@ -1248,6 +1250,17 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     ...cachedListItem<Host>(queryClient, ["hosts"], signalingHostId ?? ""),
   });
 
+  // Paths printed in the output open on this terminal's host (⌘/Ctrl-click).
+  // The provider is registered once per xterm, so it goes through a ref.
+  const { links: pathLinks, viewer: pathViewer } = useTerminalPathLinks({
+    hostId: signalingHostId,
+    cwd: sessionIdentityQuery.data?.cwd ?? null,
+    os: hostIdentityQuery.data?.os ?? null,
+    online: hostIdentityQuery.data?.status === "online",
+  });
+  const pathLinksRef = useRef(pathLinks);
+  pathLinksRef.current = pathLinks;
+
   /*
    * The screen is scanned for an agent's own status-bar notice a beat after
    * output settles, never per byte: the notice is a stable line the agent
@@ -1946,6 +1959,12 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
     const serialize = new SerializeAddon();
     term.loadAddon(fit);
     term.loadAddon(links);
+    const pathLinkProvider = registerPathLinks(term, {
+      resolve: (path) => pathLinksRef.current.resolve(path),
+      exists: (path) => pathLinksRef.current.exists(path),
+      onOpen: (target) => pathLinksRef.current.open(target.resolved),
+      appleModifiers,
+    });
     term.loadAddon(clipboard);
     term.loadAddon(serialize);
     serializeAddonRef.current = serialize;
@@ -3073,6 +3092,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
         target.removeEventListener("touchcancel", onTouchEnd, { capture: true });
       }
       stopTouchMomentum();
+      pathLinkProvider.dispose();
       if (resizeTimer) clearTimeout(resizeTimer);
       onDataDisposableRef.current?.dispose();
       if (uploadStatusTimerRef.current) clearTimeout(uploadStatusTimerRef.current);
@@ -3948,6 +3968,8 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
           flight are only ever this bar: a thumbnail for something that is
           about to disappear on its own just flashes. */}
       <UploadProgressBar ratio={uploadRatio(Object.values(uploadTracks))} />
+      {/* A file path clicked in the output opens here, over the session. */}
+      {pathViewer}
       {/* What survives the upload does get a chip — a queued attachment (the
           deferred paste mode) needs somewhere to be seen and removed, and a
           failed one needs to say so. */}

@@ -42,6 +42,7 @@ import {
 import { TerminalNotice } from "@/components/terminal-ui/terminal-notice";
 import { TranscriptsSheet } from "@/components/terminal-ui/transcripts-sheet";
 import { UploadProgressBar } from "@/components/terminal-ui/upload-progress-bar";
+import { useTerminalPathLinks } from "@/components/terminal-ui/use-terminal-path-links";
 import { useTerminalTransfers } from "@/components/terminal-ui/use-terminal-transfers";
 import { DeviceApprovalOverlay } from "@/components/trust/device-approval-overlay";
 import { Confirm } from "@/components/ui/confirm";
@@ -61,6 +62,7 @@ import { haptics } from "@/lib/haptics";
 import { HostTransportSurface } from "@/terminal/HostTransportSurface";
 import { encodeKey } from "@/terminal/key-encoder";
 import { TerminalSurface, type TerminalSurfaceHandle } from "@/terminal/TerminalSurface";
+import { TERMINAL_PATH_TAPS } from "@/terminal/transport/bridge";
 import type {
   AgentNotice,
   ConnectionInfo,
@@ -561,6 +563,18 @@ export function TerminalOverlay({
     [updateFollow],
   );
 
+  // A tapped path printed in the output is offered, then opened on the host:
+  // a file in the viewer over this screen, a folder in the host's Files screen.
+  // Off (`TERMINAL_PATH_TAPS`) until it has been run on a real phone, so no
+  // tap reaches it and none of its UI can appear.
+  const pathLinks = useTerminalPathLinks({
+    hostId: host.id,
+    hostIdentityPublicKey: host.host_public_key ?? null,
+    hostOS: host.os ?? null,
+    online: host.status === "online",
+    cwd: session.cwd ?? null,
+  });
+
   const title = session.name ?? lastKnownTitle ?? "Terminal";
   const hostKey = host.host_public_key;
 
@@ -627,6 +641,7 @@ export function TerminalOverlay({
                 if (safeTerminalLink(url)) void Linking.openURL(url);
                 else transfers.setNotice("The terminal link uses an unsupported URL scheme.");
               }}
+              {...(TERMINAL_PATH_TAPS ? { onPathTap: pathLinks.onPathTap } : {})}
               onAgentNotice={setAgentNotice}
               onNativeSelection={onNativeSelection}
               onStateChange={handleConnectionState}
@@ -736,6 +751,8 @@ export function TerminalOverlay({
         state={connectionState}
         visible={diagnosticsVisible}
       />
+      {pathLinks.surface}
+      {pathLinks.overlays}
       {transcriptsVisible && hostKey ? (
         <HostTransportSurface
           hostId={host.id}

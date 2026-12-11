@@ -15,6 +15,14 @@ export const BRIDGE_EVENT_BATCH_BYTES = 32 * 1024;
 export const BRIDGE_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
 /** What a send to a worker whose document has not loaded yet is told. */
 export const WORKER_NOT_READY_MESSAGE = "Terminal worker document is not ready.";
+/**
+ * Whether a tap on a path printed in the output offers to open it on the host
+ * (`worker-paths.js`, `useTerminalPathLinks`). Off until it has been run on a
+ * real phone: a tap is also how the terminal is focused, so a path under it
+ * (the prompt's own folder, an `ls` listing) would raise the sheet over the
+ * keyboard. The worker installs its tap listener only when `init` says true.
+ */
+export const TERMINAL_PATH_TAPS = false;
 
 export interface SignalTranscriptRequest {
   signalKind: "offer" | "answer";
@@ -69,6 +77,8 @@ export type NativeToWorkerMessage =
       fontSize: number;
       cachedLoopback?: boolean;
       skipLoopbackProbe?: boolean;
+      /** Install the path-tap listener (`TERMINAL_PATH_TAPS`); absent means off. */
+      pathTaps?: boolean;
     })
   | (NativeMessage & {
       type: "connect";
@@ -176,6 +186,8 @@ export type WorkerToNativeMessage =
   | (WorkerMessage & { type: "selection"; text: string; requestId?: string })
   | (WorkerMessage & { type: "native-selection"; active: boolean })
   | (WorkerMessage & { type: "link"; url: string })
+  /** A path printed in the output was tapped, as printed (`worker-paths.js`). */
+  | (WorkerMessage & { type: "path-tap"; path: string })
   | (WorkerMessage & { type: "clipboard-read"; requestId: string })
   | (WorkerMessage & { type: "clipboard-write"; requestId: string; text: string })
   | (WorkerMessage & { type: "diagnostic"; diagnostic: WorkerDiagnostic })
@@ -352,6 +364,7 @@ const WORKER_MESSAGE_TYPES = new Set([
   "selection",
   "native-selection",
   "link",
+  "path-tap",
   "clipboard-read",
   "clipboard-write",
   "diagnostic",

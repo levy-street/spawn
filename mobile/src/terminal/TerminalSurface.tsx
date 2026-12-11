@@ -82,10 +82,15 @@ export interface TerminalSurfaceProps
   /** The agent's own status bar notice, read off the rendered screen. */
   onAgentNotice?(notice: AgentNotice | null): void;
   onLink?(url: string): void;
+  /** A path printed in the output was tapped, as printed. */
+  onPathTap?(path: string): void;
   /** The system has, or no longer has, text selected in the terminal. */
   onNativeSelection?(active: boolean): void;
   onContentProcessTerminated?(): void;
 }
+
+/** Longest path a tap may name; the worker never scans a longer token. */
+const MAX_TAPPED_PATH = 1024;
 
 interface SelectionWaiter {
   resolve(value: string | null): void;
@@ -124,6 +129,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
       onConnectionInfo,
       onBell,
       onLink,
+      onPathTap,
       onNativeSelection,
       onAgentNotice,
       onContentProcessTerminated,
@@ -152,6 +158,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
       onConnectionInfo,
       onBell,
       onLink,
+      onPathTap,
       onNativeSelection,
       onAgentNotice,
       onContentProcessTerminated,
@@ -167,6 +174,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
       onConnectionInfo,
       onBell,
       onLink,
+      onPathTap,
       onNativeSelection,
       onAgentNotice,
       onContentProcessTerminated,
@@ -353,6 +361,12 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
           callbacks.current.onNativeSelection?.(message.active);
         } else if (message.type === "link") {
           callbacks.current.onLink?.(message.url);
+        } else if (message.type === "path-tap") {
+          // From the page, so checked here: a bounded string, or nothing.
+          const path: unknown = message.path;
+          if (typeof path === "string" && path.length > 0 && path.length <= MAX_TAPPED_PATH) {
+            callbacks.current.onPathTap?.(path);
+          }
         } else if (message.type === "clipboard-read") {
           send({
             v: TERMINAL_BRIDGE_VERSION,
