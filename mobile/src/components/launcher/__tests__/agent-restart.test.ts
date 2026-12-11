@@ -58,6 +58,7 @@ function session(overrides: Partial<Session> = {}): Session {
     foreground_command: "claude",
     agent_id: claude.id,
     agent_session_id: "3f1c9b6e-2c7e-4f39-9a55-0d5b7d2f1a10",
+    attention_seen_at: null,
     ...overrides,
   };
 }

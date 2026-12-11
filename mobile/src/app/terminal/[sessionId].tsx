@@ -14,12 +14,14 @@ import { useToast } from "@/components/ui/toast";
 import { ApiError } from "@/data/api/client";
 import {
   useKillTerminalSession,
+  useMarkSessionSeen,
   useRenameTerminalSession,
   useRestartTerminalSession,
   useSessionRecheck,
   useTerminalData,
 } from "@/data/queries/terminal";
 import { restartDetail } from "@/data/selectors/agent";
+import { useAppActive } from "@/lib/app-active";
 import { useTheme } from "@/theme";
 import { bottomNavHeight } from "@/theme/sizing";
 
@@ -56,6 +58,8 @@ export default function TerminalScreen(): React.JSX.Element {
   const recheck = useSessionRecheck(sessionId);
   const kill = useKillTerminalSession(sessionId);
   const toast = useToast();
+  const appActive = useAppActive();
+  useMarkSessionSeen(sessionId, focused && appActive && data.session !== undefined);
 
   /**
    * The kill runs on after the terminal has closed over it, so the answer has

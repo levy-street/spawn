@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -289,6 +289,60 @@ async def patch_session(
     await db.refresh(session_row)
     host = await db.get(Host, session_row.host_id)
     return _to_out(session_row, host.name if host is not None else None)
+
+
+@router.post("/{session_id}/seen", response_model=schemas.SessionOut)
+async def mark_session_seen(
+    session_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_session),
+    user: User = Depends(auth.current_user),
+) -> schemas.SessionOut:
+    """The owner has this window in front of them now.
+
+    Clears its attention badge on every device: a window only asks for
+    attention when it went quiet or stopped after the last time it was seen.
+    The mutation fans out as a `sessions` data frame, so the other devices
+    re-read and drop the badge too.
+
+    A window already seen since it last did anything is answered as it is,
+    with no write and no frame. The phone says "seen" on every terminal open
+    and close, and a client that keeps asking (a stamp its clock reads as
+    stale) must cost one read, never a commit and a fan-out to every device;
+    a client already shipped can only be stopped here.
+    """
+    session_row = await db.get(Session, session_id)
+    if session_row is None or session_row.owner_user_id != user.id:
+        raise HTTPException(status_code=404, detail="session not found")
+    host = await db.get(Host, session_row.host_id)
+    host_name = host.name if host is not None else None
+    if _seen_since_last_change(session_row):
+        request.state.data_event_user_id = None
+        return _to_out(session_row, host_name)
+    session_row.attention_seen_at = _utcnow()
+    await db.commit()
+    await db.refresh(session_row)
+    return _to_out(session_row, host_name)
+
+
+def _seen_since_last_change(session_row: Session) -> bool:
+    """Whether the seen stamp is at or after everything the badge rule reads.
+
+    SQLite hands every one of these back without an offset; they were all
+    written as UTC, so `_aware` reads them as such before comparing.
+    """
+    seen = _aware(session_row.attention_seen_at)
+    if seen is None:
+        return False
+    moments = [
+        _aware(moment)
+        for moment in (
+            session_row.last_output_at,
+            session_row.exited_at,
+            session_row.started_at,
+        )
+    ]
+    return all(moment is None or seen >= moment for moment in moments)
 
 
 @router.post("", response_model=schemas.SessionOut, status_code=status.HTTP_201_CREATED)

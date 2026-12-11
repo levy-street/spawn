@@ -35,6 +35,7 @@ import { SessionStatusDot } from "@/components/ui/status";
 import { restartSessionAgent } from "@/components/workspace/agent-restart";
 import { AgentSwitcher } from "@/components/workspace/agent-switcher";
 import { useLostSessionRestart } from "@/hooks/useLostSessionRestart";
+import { useMarkSessionsSeen } from "@/hooks/useMarkSessionsSeen";
 import { usePendingLaunchDrain } from "@/hooks/usePendingLaunchDrain";
 import {
   ApiError,
@@ -100,6 +101,8 @@ export function SessionView({ sessionId }: { sessionId: string }) {
   );
   const session = sessionQ.data;
   const daemonConnection = useDaemonConnection(session?.host_id ?? null);
+  const onScreenSessions = useMemo(() => [session], [session]);
+  useMarkSessionsSeen(onScreenSessions);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {

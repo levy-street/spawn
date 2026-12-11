@@ -13,6 +13,7 @@ import {
   sessionHref,
   sessionNeedsAttention,
   sessionOwnName,
+  sessionsToMarkSeen,
   sessionTitle,
   sessionTitleDetail,
 } from "./sessions";
@@ -36,6 +37,7 @@ function makeSession(overrides: Partial<Session> = {}): Session {
     foreground_command: null,
     agent_id: null,
     agent_session_id: null,
+    attention_seen_at: null,
     ...overrides,
   };
 }
@@ -113,6 +115,111 @@ describe("sessionNeedsAttention", () => {
       sessionNeedsAttention(makeSession({ status: "exited", activity_state: "waiting" })),
     ).toBe("dead");
     expect(sessionNeedsAttention(makeSession({ activity_state: "quiet" }))).toBeNull();
+  });
+
+  test("a window seen after it went quiet or stopped needs nothing", () => {
+    expect(
+      sessionNeedsAttention(
+        makeSession({
+          activity_state: "waiting",
+          last_output_at: "2026-08-19T01:00:00Z",
+          attention_seen_at: "2026-08-19T01:00:05Z",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      sessionNeedsAttention(
+        makeSession({
+          status: "exited",
+          exited_at: "2026-08-19T02:00:00Z",
+          attention_seen_at: "2026-08-19T02:00:01Z",
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  test("a window that went quiet or stopped after it was last seen asks again", () => {
+    expect(
+      sessionNeedsAttention(
+        makeSession({
+          activity_state: "waiting",
+          last_output_at: "2026-08-19T01:00:00Z",
+          attention_seen_at: "2026-08-19T00:59:00Z",
+        }),
+      ),
+    ).toBe("waiting");
+    expect(
+      sessionNeedsAttention(
+        makeSession({
+          status: "exited",
+          exited_at: "2026-08-19T02:00:00Z",
+          attention_seen_at: "2026-08-19T01:00:00Z",
+        }),
+      ),
+    ).toBe("dead");
+    // A kill with no recorded exit time falls back to when the run started.
+    expect(
+      sessionNeedsAttention(
+        makeSession({ status: "killed", attention_seen_at: "2026-08-18T00:00:00Z" }),
+      ),
+    ).toBe("dead");
+  });
+});
+
+describe("sessionsToMarkSeen", () => {
+  const quiet = (overrides: Partial<Session> = {}) =>
+    makeSession({
+      activity_state: "waiting",
+      last_output_at: "2026-08-19T00:10:00Z",
+      ...overrides,
+    });
+
+  test("asks once for a window that needs attention, and never for one that does not", () => {
+    const asked = new Map<string, string>();
+    const waiting = quiet();
+    const busy = makeSession({ id: "busy", activity_state: "active" });
+    expect(sessionsToMarkSeen([waiting, busy, undefined], asked)).toEqual([waiting]);
+    expect(sessionsToMarkSeen([waiting, busy], asked)).toEqual([]);
+  });
+
+  test("a refetch that changes nothing asks nothing", () => {
+    const asked = new Map<string, string>();
+    expect(sessionsToMarkSeen([quiet()], asked)).toHaveLength(1);
+    // New objects, same state: what a poll or a data frame's refetch hands back.
+    expect(sessionsToMarkSeen([quiet()], asked)).toEqual([]);
+    expect(sessionsToMarkSeen([{ ...quiet(), activity_label: "Waiting" }], asked)).toEqual([]);
+  });
+
+  test("a stamp that fails to clear the badge does not ask again", () => {
+    const asked = new Map<string, string>();
+    expect(sessionsToMarkSeen([quiet()], asked)).toHaveLength(1);
+    // The answer's stamp reads as earlier than the last output (a clock that
+    // stepped back, an offset-less time across a DST change): still a badge.
+    const answered = quiet({ attention_seen_at: "2026-08-19T00:09:00Z" });
+    expect(sessionNeedsAttention(answered)).toBe("waiting");
+    expect(sessionsToMarkSeen([answered], asked)).toEqual([]);
+    expect(
+      sessionsToMarkSeen([quiet({ attention_seen_at: "2026-08-19T00:09:30Z" })], asked),
+    ).toEqual([]);
+  });
+
+  test("asks again once the window does something new", () => {
+    const asked = new Map<string, string>();
+    expect(sessionsToMarkSeen([quiet()], asked)).toHaveLength(1);
+    expect(
+      sessionsToMarkSeen([quiet({ last_output_at: "2026-08-19T00:20:00Z" })], asked),
+    ).toHaveLength(1);
+    const ended = quiet({ status: "exited", exited_at: "2026-08-19T00:30:00Z" });
+    expect(sessionsToMarkSeen([ended], asked)).toEqual([ended]);
+    expect(sessionsToMarkSeen([ended], asked)).toEqual([]);
+  });
+
+  test("each window keeps its own ask", () => {
+    const asked = new Map<string, string>();
+    const a = quiet({ id: "a" });
+    const b = quiet({ id: "b" });
+    expect(sessionsToMarkSeen([a], asked)).toEqual([a]);
+    expect(sessionsToMarkSeen([a, b], asked)).toEqual([b]);
   });
 });
 

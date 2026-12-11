@@ -463,6 +463,133 @@ async def test_session_activity_fields(client):
     assert body["last_activity_at"] is not None
 
 
+async def test_session_seen_is_recorded_once_per_look_and_scoped_to_its_owner(client):
+    """Seeing a window stamps it with the server's clock, so every device can
+    tell a window that went quiet after it was last looked at from one that has
+    already been read. Nobody else can mark someone's window seen."""
+    token = await _signup(client, "session-seen@example.com")
+    auth = {"Authorization": f"Bearer {token}"}
+    host_id = await _create_host("session-seen@example.com")
+    session_id = await _create_session_row(
+        "session-seen@example.com",
+        host_id,
+        last_output_at=datetime.now(UTC) - timedelta(seconds=30),
+    )
+
+    r = await client.get(f"/api/sessions/{session_id}", headers=auth)
+    assert r.json()["attention_seen_at"] is None
+
+    before = datetime.now(UTC)
+    r = await client.post(f"/api/sessions/{session_id}/seen", headers=auth)
+    assert r.status_code == 200, r.text
+    seen = datetime.fromisoformat(r.json()["attention_seen_at"])
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=UTC)
+    assert seen >= before
+    # Seeing a window says nothing about what it is doing.
+    assert r.json()["activity_state"] == "waiting"
+    r = await client.get("/api/sessions", headers=auth)
+    assert r.json()[0]["attention_seen_at"] is not None
+
+    other_token = await _signup(client, "session-seen-other@example.com")
+    other = {"Authorization": f"Bearer {other_token}"}
+    r = await client.post(f"/api/sessions/{session_id}/seen", headers=other)
+    assert r.status_code == 404
+    r = await client.post("/api/sessions/no-such-session/seen", headers=auth)
+    assert r.status_code == 404
+
+
+async def _seen_stamp(session_id: str) -> datetime | None:
+    from spawn_server.db import get_sessionmaker
+    from spawn_server.models import Session
+
+    async with get_sessionmaker()() as session:
+        row = await session.get(Session, session_id)
+        assert row is not None
+        return row.attention_seen_at
+
+
+async def test_session_seen_again_with_nothing_new_neither_writes_nor_publishes(client):
+    """A second "seen" for a window that has done nothing since is answered
+    from the row: no commit, and no `sessions` frame to the owner's other
+    devices. The phone asks on every terminal open and close, and a client that
+    keeps asking must not turn into a write and a fan-out per request. New
+    output earns a fresh stamp and a frame again."""
+    from spawn_server.db import get_sessionmaker
+    from spawn_server.models import Session
+    from spawn_server.redis import user_alert_channel
+    from tests.test_data_events import _ChannelTap, _user_id
+
+    email = "session-seen-twice@example.com"
+    token = await _signup(client, email)
+    auth = {"Authorization": f"Bearer {token}"}
+    host_id = await _create_host(email)
+    session_id = await _create_session_row(
+        email, host_id, last_output_at=datetime.now(UTC) - timedelta(seconds=30)
+    )
+
+    async with _ChannelTap(user_alert_channel(await _user_id(email))) as tap:
+        r = await client.post(f"/api/sessions/{session_id}/seen", headers=auth)
+        assert r.status_code == 200, r.text
+        frames = await tap.settled()
+        assert [f.get("resource") for f in frames] == ["sessions"]
+        first = await _seen_stamp(session_id)
+        assert first is not None
+
+        r = await client.post(f"/api/sessions/{session_id}/seen", headers=auth)
+        assert r.status_code == 200, r.text
+        assert r.json()["attention_seen_at"] is not None
+        assert len(await tap.settled()) == 1, "nothing new to see publishes nothing"
+        assert await _seen_stamp(session_id) == first, "nothing new to see writes nothing"
+
+        # The window prints again: it is news, so the next look stamps anew.
+        async with get_sessionmaker()() as session:
+            row = await session.get(Session, session_id)
+            assert row is not None
+            row.last_output_at = datetime.now(UTC) + timedelta(seconds=5)
+            await session.commit()
+        r = await client.post(f"/api/sessions/{session_id}/seen", headers=auth)
+        assert r.status_code == 200, r.text
+        assert len(await tap.settled()) == 2
+        assert await _seen_stamp(session_id) != first
+
+
+async def test_marking_an_ended_session_seen(client):
+    """An ended window can be seen: the stamp lands after its exit, so its
+    badge clears, and seeing it again changes nothing."""
+    email = "session-seen-ended@example.com"
+    token = await _signup(client, email)
+    auth = {"Authorization": f"Bearer {token}"}
+    host_id = await _create_host(email)
+    now = datetime.now(UTC)
+    session_id = await _create_session_row(
+        email,
+        host_id,
+        status="exited",
+        started_at=now - timedelta(minutes=10),
+        exited_at=now - timedelta(seconds=20),
+        exit_code=0,
+        last_output_at=now - timedelta(seconds=25),
+    )
+
+    r = await client.post(f"/api/sessions/{session_id}/seen", headers=auth)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "exited"
+    seen = datetime.fromisoformat(body["attention_seen_at"])
+    exited = datetime.fromisoformat(body["exited_at"])
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=UTC)
+    if exited.tzinfo is None:
+        exited = exited.replace(tzinfo=UTC)
+    assert seen >= exited
+
+    stamp = await _seen_stamp(session_id)
+    r = await client.post(f"/api/sessions/{session_id}/seen", headers=auth)
+    assert r.status_code == 200, r.text
+    assert await _seen_stamp(session_id) == stamp
+
+
 async def test_session_restart_dispatches_shell_respawn(client):
     token = await _signup(client, "session-restart@example.com")
     auth = {"Authorization": f"Bearer {token}"}

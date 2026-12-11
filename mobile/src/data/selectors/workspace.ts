@@ -6,6 +6,7 @@ import {
   sessionAttention,
   sessionTitle,
   sessionTitleDetail,
+  sessionUnseenAttention,
 } from "@/data/selectors/session";
 import type {
   DomainSnapshot,
@@ -46,9 +47,11 @@ export function tabStats(tab: WorkspaceTab, sessionsById: ReadonlyMap<string, Se
     if (!session) continue;
     terminals += 1;
     if (live(session)) running += 1;
-    if (live(session) && session.activity_state === "waiting") waiting += 1;
-    if (!live(session)) dead += 1;
-    if (sessionAttention(session) !== null) attention += 1;
+    // Badges count news since the owner last looked, not every idle window.
+    const unseen = sessionUnseenAttention(session);
+    if (unseen === "waiting") waiting += 1;
+    if (unseen === "dead") dead += 1;
+    if (unseen !== null) attention += 1;
   }
 
   return {

@@ -90,6 +90,7 @@ const mockKill = jest.fn<Promise<KillTerminalSessionResult>, []>(async () => ({
 jest.mock("@/data/queries/terminal", () => ({
   useTerminalData: () => mockTerminalData,
   useKillTerminalSession: () => ({ mutateAsync: mockKill }),
+  useMarkSessionSeen: () => undefined,
   useRenameTerminalSession: () => ({ mutateAsync: jest.fn(async () => undefined) }),
   useRestartTerminalSession: () => ({ mutateAsync: jest.fn(async () => undefined) }),
   useSessionRecheck: () => jest.fn(async () => null),

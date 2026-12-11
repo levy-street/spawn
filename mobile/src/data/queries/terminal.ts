@@ -9,6 +9,7 @@ import { getHost } from "@/data/api/endpoints/hosts";
 import {
   getSession,
   listSessions,
+  markSessionSeen,
   patchSession,
   restartSession,
 } from "@/data/api/endpoints/sessions";
@@ -162,6 +163,45 @@ export function useRenameTerminalSession(sessionId: string) {
  * server answers that it does not have the session; any other failure
  * rejects.
  */
+/**
+ * Tell the server the owner has this window in front of them, so its
+ * attention badge clears here and on every other device. Asked when the
+ * terminal comes on screen and again when it leaves: nothing polls the row
+ * while it is open, so a window that went quiet while you watched it is only
+ * known to have been seen by saying so on the way out.
+ */
+export function useMarkSessionSeen(sessionId: string, onScreen: boolean): void {
+  const queryClient = useQueryClient();
+  const wasOnScreen = useRef(false);
+
+  useEffect(() => {
+    if (!sessionId || onScreen === wasOnScreen.current) return;
+    wasOnScreen.current = onScreen;
+    markSessionSeen(sessionId)
+      .then((fresh) => {
+        // Only the stamp: the rest of the answer may be older than a poll
+        // that landed while it was in flight.
+        const stamp = (item: SessionOut): SessionOut =>
+          item.id === fresh.id ? { ...item, attention_seen_at: fresh.attention_seen_at } : item;
+        queryClient.setQueryData<SessionOut[]>(qk.sessions(), (list) => list?.map(stamp));
+        queryClient.setQueryData<SessionOut>(qk.session(sessionId), (item) =>
+          item ? stamp(item) : item,
+        );
+      })
+      .catch(() => {
+        // Nothing to show: the badge simply stays until the next look.
+      });
+  }, [onScreen, queryClient, sessionId]);
+
+  // Leaving the screen unmounts it as often as it blurs it.
+  useEffect(
+    () => () => {
+      if (sessionId && wasOnScreen.current) void markSessionSeen(sessionId).catch(() => {});
+    },
+    [sessionId],
+  );
+}
+
 export function useSessionRecheck(sessionId: string): () => Promise<SessionOut | null> {
   const queryClient = useQueryClient();
   return useCallback(

@@ -8,6 +8,7 @@ import {
   sessionAttention,
   sessionOwnName,
   sessionTitle,
+  sessionUnseenAttention,
   terminalHasNewOutput,
 } from "@/data/selectors/session";
 import type { Host, Session, TransportState } from "@/data/types/domain";
@@ -37,6 +38,7 @@ function session(overrides: Partial<Session> = {}): Session {
     foreground_command: "codex",
     agent_id: null,
     agent_session_id: null,
+    attention_seen_at: null,
     ...overrides,
   };
 }
@@ -206,5 +208,38 @@ describe("a session status this app has never seen", () => {
       label: "MOVING",
       attention: null,
     });
+  });
+});
+
+describe("sessionUnseenAttention", () => {
+  it("badges a window that went quiet or stopped after it was last seen", () => {
+    const waiting = { activity_state: "waiting" as const, last_output_at: iso(10_000) };
+    expect(sessionUnseenAttention(session(waiting))).toBe("waiting");
+    expect(sessionUnseenAttention(session({ ...waiting, attention_seen_at: iso(60_000) }))).toBe(
+      "waiting",
+    );
+    const dead = { status: "exited", exited_at: iso(10_000) };
+    expect(sessionUnseenAttention(session({ ...dead, attention_seen_at: iso(60_000) }))).toBe(
+      "dead",
+    );
+  });
+
+  it("leaves a window seen since it went quiet or stopped alone", () => {
+    expect(
+      sessionUnseenAttention(
+        session({
+          activity_state: "waiting",
+          last_output_at: iso(10_000),
+          attention_seen_at: iso(5_000),
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      sessionUnseenAttention(
+        session({ status: "killed", exited_at: iso(10_000), attention_seen_at: iso(5_000) }),
+      ),
+    ).toBeNull();
+    // Seeing a window never invents attention it does not have.
+    expect(sessionUnseenAttention(session({ attention_seen_at: iso(5_000) }))).toBeNull();
   });
 });

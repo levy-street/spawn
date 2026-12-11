@@ -74,6 +74,13 @@ export const SessionOutSchema = z.object({
    * agent was started by hand, or before this was recorded.
    */
   agent_session_id: z.string().nullable().default(null),
+  /**
+   * When the owner last had this window in front of them, on any device, by
+   * the server's clock. A window that went quiet or stopped after this wants
+   * attention; one that did so before has already been seen. Null when never
+   * seen, or from a server that predates it.
+   */
+  attention_seen_at: z.string().nullable().default(null),
 });
 
 export type TilePlacement = z.infer<typeof TilePlacementSchema>;

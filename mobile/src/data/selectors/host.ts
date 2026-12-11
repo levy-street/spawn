@@ -1,5 +1,5 @@
 import { runningAgent } from "@/data/selectors/agent";
-import { sessionAttention } from "@/data/selectors/session";
+import { sessionUnseenAttention } from "@/data/selectors/session";
 import type {
   AgentDef,
   FleetRollup,
@@ -75,6 +75,6 @@ export function fleetRollup(
     runningAgents: liveSessions.filter(
       (session) => runningAgent(session.foreground_command, agents) !== null,
     ).length,
-    attention: fleetSessions.filter((session) => sessionAttention(session) !== null).length,
+    attention: fleetSessions.filter((session) => sessionUnseenAttention(session) !== null).length,
   };
 }

@@ -19,6 +19,7 @@ import { ModifierBar } from "@/components/terminal/ModifierBar";
 import type { TerminalHandle } from "@/components/terminal/Terminal";
 import { confirm } from "@/components/ui/confirm";
 import { EmptyState } from "@/components/ui/empty-state";
+import { useMarkSessionsSeen } from "@/hooks/useMarkSessionsSeen";
 import {
   agents as agentsApi,
   type Host,
@@ -482,6 +483,12 @@ export function WorkspaceGrid({
    */
   const openingsLit = tiles.length === 1;
   const sessionTileIds = useMemo(() => readingOrder(tiles.filter((tile) => !tile.widget)), [tiles]);
+  // Every window on this tab is in front of the owner, whichever has focus.
+  const onScreenSessions = useMemo(
+    () => sessionTileIds.map((id) => sessionsById.get(id)),
+    [sessionTileIds, sessionsById],
+  );
+  useMarkSessionsSeen(onScreenSessions);
   const allWorkspacesQ = useQuery({
     queryKey: ["workspaces"],
     queryFn: () => workspaces.list(),

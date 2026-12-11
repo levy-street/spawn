@@ -34,6 +34,7 @@ jest.mock("@/data/api/endpoints/sessions", () => ({
   getSession: jest.fn(),
   listSessions: jest.fn(),
   deleteSession: jest.fn(),
+  markSessionSeen: jest.fn(() => new Promise(() => {})),
   restartSession: jest.fn(),
 }));
 jest.mock("@/data/api/endpoints/hosts", () => ({ getHost: jest.fn() }));
