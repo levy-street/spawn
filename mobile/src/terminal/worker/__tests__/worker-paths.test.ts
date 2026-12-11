@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { TERMINAL_PATH_TAPS } from "@/terminal/transport/bridge";
 import { TERMINAL_WORKER_HTML } from "@/terminal/worker/worker-html";
 // The same cases the browser's terminal is held to (web/src/lib/terminal-paths.ts).
 import vectors from "../../../../../proto/terminal-paths-vectors.json";
@@ -97,6 +98,15 @@ describe("worker paths", () => {
     expect(used).toBeGreaterThan(at);
     // A lookbehind is a syntax error on the oldest supported iOS and would kill the worker.
     expect(source).not.toMatch(/\(\?<[=!]/u);
+  });
+
+  test("the tap is installed only when init asks for it, and native does not yet", () => {
+    const used = TERMINAL_WORKER_HTML.indexOf("globalThis.spawnTerminalPaths?.installPathTaps");
+    const gate = TERMINAL_WORKER_HTML.lastIndexOf("if (message.pathTaps === true) {", used);
+    expect(gate).toBeGreaterThan(-1);
+    expect(TERMINAL_WORKER_HTML.slice(gate, used)).not.toContain("}");
+    // Off until it has been run on a real phone.
+    expect(TERMINAL_PATH_TAPS).toBe(false);
   });
 
   test("long lines are skipped or scanned in linear time", () => {

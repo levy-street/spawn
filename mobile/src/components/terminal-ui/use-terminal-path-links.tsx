@@ -49,6 +49,10 @@ interface HostStat {
  * tap is looked into at a time; another while it runs is ignored.
  *
  * `surface`, `viewer` and `confirm` are rendered by the terminal screen.
+ *
+ * Off for now (`TERMINAL_PATH_TAPS`): the worker installs no tap listener and
+ * the terminal screen passes no `onPathTap`, until this has been run on a
+ * real phone.
  */
 export function useTerminalPathLinks({
   hostId,
@@ -127,6 +131,9 @@ export function useTerminalPathLinks({
     const onPathTap = (printed: string) => {
       if (busy.current || !live.current.online) return;
       busy.current = true;
+      // A host change while this runs clears the cache; its answer is then
+      // about the previous host and is not offered.
+      const generation = stats.generation;
       void (async () => {
         try {
           const { cwd: dir, hostOS: os } = live.current;
@@ -135,7 +142,7 @@ export function useTerminalPathLinks({
           const resolved = resolveTerminalPath(printed, dir, pathFlavorForHostOS(os), homePath);
           if (!resolved) return;
           const { stat, ok } = await stats.get(resolved);
-          if (ok && stat) setOffered(stat);
+          if (ok && stat && stats.generation === generation) setOffered(stat);
         } finally {
           busy.current = false;
         }
@@ -152,6 +159,9 @@ export function useTerminalPathLinks({
     setOffered(null);
     setViewing(null);
   }, [hostId, stats]);
+
+  // Nothing still queued runs after the terminal has gone.
+  useEffect(() => () => stats.clear(), [stats]);
 
   const open = useCallback(() => {
     const target = offered;

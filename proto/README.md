@@ -48,11 +48,13 @@ exists yet, so sharing remains off. The spec defines null versus absent,
 account/device authorization, NDJSON body limits, local receipts and POST headers.
 Since that daemon release, web and phone sign the choice in Account and check the wording against `support-log-copy.json`.
 
-Which file paths a line of terminal output holds — the paths both frontends'
-terminals underline and open on the session's host — is pinned by
+Which file paths a line of terminal output holds is pinned by
 [`terminal-paths-vectors.json`](terminal-paths-vectors.json). The browser
-(`web/src/lib/terminal-paths.ts`) and the phone's terminal worker
-(`mobile/src/terminal/worker/worker-paths.js`) are both tested against it. It
+(`web/src/lib/terminal-paths.ts`) underlines the ones its host confirms and
+opens them on ⌘-click or Ctrl+click. The phone's terminal worker
+(`mobile/src/terminal/worker/worker-paths.js`) underlines nothing; it would
+name the path under a tap, but that tap is off (`TERMINAL_PATH_TAPS`) until it
+has been run on a real phone. Both scanners are tested against the vectors. It
 is a client heuristic, not wire format: nothing about it crosses the server.
 
 ## Identifiers

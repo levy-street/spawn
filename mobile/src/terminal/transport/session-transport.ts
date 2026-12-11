@@ -4,6 +4,7 @@ import { activeDeviceIdentityAccount } from "@/lib/crypto/identity";
 import {
   encodeBridgeBytes,
   TERMINAL_BRIDGE_VERSION,
+  TERMINAL_PATH_TAPS,
   type WorkerToNativeMessage,
 } from "@/terminal/transport/bridge";
 import { chunkPtyInput } from "@/terminal/transport/ctl-codec";
@@ -241,6 +242,7 @@ class WebViewSessionTransport implements SessionTransport {
         theme: this.options.theme,
         fontSize: this.options.fontSize ?? terminalMetrics.fontSize,
         skipLoopbackProbe: true,
+        pathTaps: TERMINAL_PATH_TAPS,
       });
       if (this.#attachmentId) this.#startView();
       else this.#syncConnection();

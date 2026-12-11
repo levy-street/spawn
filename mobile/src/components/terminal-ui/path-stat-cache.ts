@@ -81,10 +81,24 @@ export class PathStatCache<T> {
     return answer;
   }
 
-  /** Forgets everything: a different host is a different filesystem. */
+  /**
+   * Counts `clear()` calls: an answer asked for under one generation and
+   * settled under another is about a filesystem no longer in front of anyone.
+   */
+  get generation(): number {
+    return this.#generation;
+  }
+
+  /**
+   * Forgets everything: a different host is a different filesystem. Lookups
+   * still waiting for a slot are dropped ("cannot tell") rather than run
+   * against whatever host comes next; ones already running finish but are
+   * not kept.
+   */
   clear(): void {
     this.#generation++;
     this.#entries.clear();
+    for (const waiter of this.#queue.splice(0)) waiter.drop();
   }
 
   #schedule(path: string): Promise<PathAnswer<T>> {

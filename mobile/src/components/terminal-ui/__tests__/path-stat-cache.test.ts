@@ -106,4 +106,22 @@ describe("PathStatCache", () => {
     void cache.get("/a");
     expect(host.asked).toEqual(["/a", "/a"]);
   });
+
+  test("clear drops queued lookups, so none runs against the next host", async () => {
+    const host = heldLookup();
+    const cache = new PathStatCache(host.lookup, { maxInFlight: 1 });
+    const running = cache.get("/running");
+    const queued = cache.get("/queued");
+    const generation = cache.generation;
+    cache.clear();
+    expect(cache.generation).not.toBe(generation);
+    expect(await queued).toEqual({ stat: null, ok: null });
+    host.release(true);
+    await running;
+    await tick();
+    expect(host.asked).toEqual(["/running"]);
+    // The freed slot goes to what is asked after the clear.
+    void cache.get("/next");
+    expect(host.asked).toEqual(["/running", "/next"]);
+  });
 });

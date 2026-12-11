@@ -62,6 +62,7 @@ import { haptics } from "@/lib/haptics";
 import { HostTransportSurface } from "@/terminal/HostTransportSurface";
 import { encodeKey } from "@/terminal/key-encoder";
 import { TerminalSurface, type TerminalSurfaceHandle } from "@/terminal/TerminalSurface";
+import { TERMINAL_PATH_TAPS } from "@/terminal/transport/bridge";
 import type {
   AgentNotice,
   ConnectionInfo,
@@ -564,6 +565,8 @@ export function TerminalOverlay({
 
   // A tapped path printed in the output is offered, then opened on the host:
   // a file in the viewer over this screen, a folder in the host's Files screen.
+  // Off (`TERMINAL_PATH_TAPS`) until it has been run on a real phone, so no
+  // tap reaches it and none of its UI can appear.
   const pathLinks = useTerminalPathLinks({
     hostId: host.id,
     hostIdentityPublicKey: host.host_public_key ?? null,
@@ -638,7 +641,7 @@ export function TerminalOverlay({
                 if (safeTerminalLink(url)) void Linking.openURL(url);
                 else transfers.setNotice("The terminal link uses an unsupported URL scheme.");
               }}
-              onPathTap={pathLinks.onPathTap}
+              {...(TERMINAL_PATH_TAPS ? { onPathTap: pathLinks.onPathTap } : {})}
               onAgentNotice={setAgentNotice}
               onNativeSelection={onNativeSelection}
               onStateChange={handleConnectionState}

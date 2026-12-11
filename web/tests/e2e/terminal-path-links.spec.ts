@@ -280,6 +280,11 @@ test("a plain click, a right-click and a drag-select never open a path", async (
 
 test("a path the host does not have is not a link", async ({ page }) => {
   const { stats, requests } = await openSession(page);
+  // The first hover on a fresh page opens the host's file channel; on a
+  // loaded runner that can outlast the wait, and the answer is then "cannot
+  // tell" with nothing sent. Settle the channel on a real path first.
+  await hoverLink(page, NOTES);
+  await expect.poll(() => stats).toContain(NOTES);
 
   const point = await pointAt(page, GONE);
   await page.mouse.move(point.x, point.y);

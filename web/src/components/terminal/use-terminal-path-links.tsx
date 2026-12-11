@@ -142,7 +142,11 @@ export function useTerminalPathLinks({
       },
 
       open(path) {
+        // A host change before the answer clears the cache; the path was the
+        // previous host's, so it is not opened on the next one.
+        const generation = stats.generation;
         void stats.get(path).then(({ stat }) => {
+          if (stats.generation !== generation) return;
           if (stat && stat.kind !== "directory") {
             setViewing({
               name: stat.name,
@@ -169,6 +173,9 @@ export function useTerminalPathLinks({
     home.current = null;
     setViewing(null);
   }, [hostId]);
+
+  // Nothing still queued runs after the terminal has gone.
+  useEffect(() => () => stats.clear(), [stats]);
 
   const viewer =
     hostId && viewing ? (
