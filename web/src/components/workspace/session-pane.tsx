@@ -427,7 +427,10 @@ export function SessionPane({
         ) : (
           <span
             className={cn(
-              "flex min-w-0 flex-1 items-center gap-1.5 truncate text-xs font-medium",
+              // Sized from its text, not from zero: when the bar runs short the
+              // shortfall is shared with the where chip by width, so a narrow
+              // pane keeps its name instead of losing it to the controls.
+              "flex min-w-0 flex-auto items-center gap-1.5 truncate text-xs font-medium",
               // Dimmed rather than badged: a muted pane should read as turned
               // down, and the whole label carrying the state says that with
               // less furniture than a chip would.
