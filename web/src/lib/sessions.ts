@@ -124,6 +124,33 @@ export function sessionNeedsAttention(session: Session): "waiting" | "dead" | nu
   return since > seen ? level : null;
 }
 
+/**
+ * Which on-screen windows to tell the server you have seen, recording each ask
+ * in `asked` (window id to the state it was asked for).
+ *
+ * One ask per state of a window: its status, when it ended and when it last
+ * printed. The seen stamp itself is not part of that state, so an answer
+ * never earns another ask. A stamp that fails to clear the badge here (a
+ * server clock that stepped back, or an offset-less SQLite time read across a
+ * daylight-saving change) waits for the window to do something new instead
+ * of asking again on every answer. A refetch that changes nothing asks
+ * nothing.
+ */
+export function sessionsToMarkSeen(
+  onScreen: readonly (Session | undefined)[],
+  asked: Map<string, string>,
+): Session[] {
+  const due: Session[] = [];
+  for (const session of onScreen) {
+    if (!session || sessionNeedsAttention(session) === null) continue;
+    const key = [session.status, session.exited_at, session.last_output_at].join("|");
+    if (asked.get(session.id) === key) continue;
+    asked.set(session.id, key);
+    due.push(session);
+  }
+  return due;
+}
+
 /** What the window is doing, seen or not: stopped, or quiet waiting on you. */
 export function sessionAttentionState(session: Session): "waiting" | "dead" | null {
   if (session.status === "exited" || session.status === "killed") return "dead";

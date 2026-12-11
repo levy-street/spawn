@@ -3,36 +3,32 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 
-import { usePageVisible } from "@/hooks/useInView";
+import { usePageFocused, usePageVisible } from "@/hooks/useInView";
 import { type Session, sessions as sessionsApi } from "@/lib/api";
-import { sessionNeedsAttention } from "@/lib/sessions";
+import { sessionsToMarkSeen } from "@/lib/sessions";
 
 /**
  * Tell the server the owner has these windows in front of them, so their
  * attention badges clear here and on every other device.
  *
  * Asks only for a window that would wear a badge right now, and only while
- * the page is the tab in front: a window that goes quiet while you watch it is
- * not waiting on you. One ask per state of the window, so a failure is not
- * retried until the window does something new.
+ * the page is the tab in front *and* its browser window has focus: a tab left
+ * showing on a second screen while you work in another app is visible, not
+ * seen, and its badge is the only cue left (toasts and sounds are already
+ * held back for a pane on screen). A window that goes quiet while you watch
+ * it is not waiting on you. One ask per state of the window
+ * (`sessionsToMarkSeen`), so neither a failure nor an answer that leaves the
+ * badge up is retried until the window does something new.
  */
 export function useMarkSessionsSeen(onScreen: readonly (Session | undefined)[]): void {
   const queryClient = useQueryClient();
   const pageVisible = usePageVisible();
+  const pageFocused = usePageFocused();
   const askedRef = useRef(new Map<string, string>());
 
   useEffect(() => {
-    if (!pageVisible) return;
-    for (const session of onScreen) {
-      if (!session || sessionNeedsAttention(session) === null) continue;
-      const key = [
-        session.status,
-        session.exited_at,
-        session.last_output_at,
-        session.attention_seen_at,
-      ].join("|");
-      if (askedRef.current.get(session.id) === key) continue;
-      askedRef.current.set(session.id, key);
+    if (!pageVisible || !pageFocused) return;
+    for (const session of sessionsToMarkSeen(onScreen, askedRef.current)) {
       sessionsApi
         .seen(session.id)
         .then((fresh) => {
@@ -49,5 +45,5 @@ export function useMarkSessionsSeen(onScreen: readonly (Session | undefined)[]):
           // Nothing to show: the badge simply stays until the next look.
         });
     }
-  }, [onScreen, pageVisible, queryClient]);
+  }, [onScreen, pageFocused, pageVisible, queryClient]);
 }

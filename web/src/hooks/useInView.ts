@@ -55,3 +55,24 @@ export function usePageVisible(): boolean {
     () => false,
   );
 }
+
+function subscribeToFocus(onChange: () => void): () => void {
+  window.addEventListener("focus", onChange);
+  window.addEventListener("blur", onChange);
+  return () => {
+    window.removeEventListener("focus", onChange);
+    window.removeEventListener("blur", onChange);
+  };
+}
+
+/**
+ * The browser window has focus: the person is working in it, not in another
+ * app with this tab left in front on a second screen. False on the server.
+ */
+export function usePageFocused(): boolean {
+  return useSyncExternalStore(
+    subscribeToFocus,
+    () => document.hasFocus(),
+    () => false,
+  );
+}
