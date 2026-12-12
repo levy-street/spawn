@@ -11,6 +11,7 @@ import {
   TAB_LIMIT_MESSAGE,
   tabDisplayName,
   tabRenameChanges,
+  tabRenameDraft,
 } from "@/data/layout/tabs";
 import type { Tile, WorkspaceLayoutV3 } from "@/data/types/layout";
 import { makeSession } from "../../../../tests/factories";
@@ -169,11 +170,27 @@ describe("tabDisplayName", () => {
     expect(tabDisplayName(tab("Tab 4", [files]), sessions)).toBe("Tab 4");
   });
 
-  it("is only a label: an untouched rename saves nothing", () => {
+  it("is only a label: the rename field starts with the stored name", () => {
+    expect(tabRenameDraft(tab("Tab 1", [tile("a", 0, 0)]))).toBe("");
+    expect(tabRenameDraft(tab("Backend", [tile("a", 0, 0)]))).toBe("Backend");
     const unnamed = tab("Tab 1", [tile("a", 0, 0)]);
-    expect(tabRenameChanges(unnamed, " Window a ", sessions)).toBe(false);
-    expect(tabRenameChanges(unnamed, "Tab 1", sessions)).toBe(false);
-    expect(tabRenameChanges(unnamed, "  ", sessions)).toBe(false);
-    expect(tabRenameChanges(unnamed, "Frontend", sessions)).toBe(true);
+    expect(tabRenameChanges(unnamed, "Tab 1")).toBe(false);
+    expect(tabRenameChanges(unnamed, "  ")).toBe(false);
+    expect(tabRenameChanges(unnamed, "Frontend")).toBe(true);
+    // Typed on purpose, a window's title is a name like any other.
+    expect(tabRenameChanges(unnamed, "Window a")).toBe(true);
+  });
+
+  it("a field left alone saves nothing while the label changes", () => {
+    const named = new Map(sessions);
+    const unnamed = tab("Tab 1", [tile("a", 0, 0)]);
+    const draft = tabRenameDraft(unnamed);
+    expect(tabDisplayName(unnamed, named)).toBe("Window a");
+    // While the field is open, the window is renamed and the label follows.
+    named.set("a", makeSession({ id: "a", name: "Renamed", host_name: "Mac" }));
+    expect(tabDisplayName(unnamed, named)).toBe("Renamed");
+    expect(tabRenameChanges(unnamed, draft)).toBe(false);
+    const backend = tab("Backend", [tile("a", 0, 0)]);
+    expect(tabRenameChanges(backend, tabRenameDraft(backend))).toBe(false);
   });
 });

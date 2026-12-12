@@ -9,6 +9,7 @@ import { Icon, type IconName } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { Menu, type MenuEntry } from "@/components/ui/menu";
 import { commandBasename } from "@/data/selectors/agent";
+import { terminalRenameValue } from "@/data/selectors/session";
 import type { ConnectionInfo } from "@/terminal/transport/types";
 import { useTheme } from "@/theme";
 import { sizing } from "@/theme/sizing";
@@ -41,6 +42,8 @@ export function inferAgentPresentation(command: string | null): AgentPresentatio
 
 export interface TerminalHeaderProps {
   title: string;
+  /** The window's own name (`windowRenameDraft`): what its rename field starts with. */
+  ownName: string;
   hostName: string;
   /** The folder this window points at; shown on the control that re-points it. */
   cwd: string;
@@ -70,6 +73,7 @@ export interface TerminalHeaderProps {
 
 export function TerminalHeader({
   title,
+  ownName,
   hostName,
   cwd,
   foregroundCommand,
@@ -93,7 +97,7 @@ export function TerminalHeader({
   const theme = useTheme();
   const [menuVisible, setMenuVisible] = useState(false);
   const [renaming, setRenaming] = useState(false);
-  const [draftName, setDraftName] = useState(title);
+  const [draftName, setDraftName] = useState(ownName);
   const [saving, setSaving] = useState(false);
   const agent = inferAgentPresentation(foregroundCommand);
   const path = connectionInfo
@@ -106,17 +110,16 @@ export function TerminalHeader({
   };
 
   const beginRename = (): void => {
-    setDraftName(title);
+    // The window's own name, never the title shown, which may be the chat's
+    // name read from the host: that is only the placeholder.
+    setDraftName(ownName);
     setRenaming(true);
   };
 
   const saveRename = async (): Promise<void> => {
-    const name = draftName.trim();
-    if (name.length === 0 || saving) return;
-    // The field starts with the title shown, which may be the chat's name
-    // read from the host: saved untouched, it would go to the server as the
-    // window's name. Unchanged is no rename.
-    if (name === title.trim()) {
+    if (draftName.trim().length === 0 || saving) return;
+    const name = terminalRenameValue(draftName, ownName);
+    if (name === null) {
       setRenaming(false);
       return;
     }
@@ -249,6 +252,7 @@ export function TerminalHeader({
             editable={!saving}
             onChangeText={setDraftName}
             onSubmitEditing={() => void saveRename()}
+            placeholder={title}
             purpose="name"
             returnKeyType="done"
             selectTextOnFocus

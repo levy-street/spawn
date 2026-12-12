@@ -4,7 +4,10 @@ import {
 } from "@/terminal/transport/conversation-codec";
 import { AGENT_TRANSCRIPTS_OP } from "@/terminal/transport/host-ctl-codec";
 import { createHostConsumerTransport } from "@/terminal/transport/host-transport";
-import { retainHostTransport } from "@/terminal/transport/host-transport-registry";
+import {
+  peekHostTransport,
+  retainHostTransport,
+} from "@/terminal/transport/host-transport-registry";
 import type {
   AgentTranscriptQuery,
   AgentTranscriptReport,
@@ -24,7 +27,15 @@ export interface InspectedHost {
 /** A consumer channel opened for a round of questions; `close` lets it go. */
 export interface HostQuestionChannel {
   readonly transport: StreamingHostTransport;
+  /** The retained connection the channel rides on: the same object for as
+   *  long as that connection lives. */
+  readonly connection: object;
   close(): void;
+}
+
+/** The retained connection to a host, if there is one, to recognise it by. */
+export function currentHostConnection(host: InspectedHost): object | null {
+  return peekHostTransport(host);
 }
 
 /**
@@ -73,7 +84,7 @@ export async function openHostQuestionChannel(
   } finally {
     clearTimeout(timer);
   }
-  return { transport, close };
+  return { transport, connection: lease.shared.transport, close };
 }
 
 /** What a restart asks a window's host (`restartSessionAgent`'s hooks). */
