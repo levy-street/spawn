@@ -19,6 +19,7 @@ import { ApiError } from "@/data/api/client";
 import { logOut, requestEmailVerification } from "@/data/api/endpoints/auth";
 import { useSignOutEverywhereMutation } from "@/data/queries/auth";
 import { useDeleteAccountMutation, useMeSettingsQuery } from "@/data/queries/settings";
+import { clearChatTitles } from "@/data/stores/chat-titles";
 import { useConnectionStore } from "@/data/stores/connection";
 import { deviceIdentity, setDeviceIdentityAccount } from "@/lib/crypto/identity";
 import { borderWidth, spacing, THEME_STORAGE_KEY, useTheme } from "@/theme";
@@ -87,6 +88,7 @@ export function AccountPanel(): React.JSX.Element {
         detail: cause instanceof Error ? cause.message : "Local cleanup failed.",
       });
     }
+    clearChatTitles();
     useConnectionStore.getState().reset();
     queryClient.clear();
     router.replace("/login");

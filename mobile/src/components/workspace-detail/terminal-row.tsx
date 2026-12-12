@@ -9,6 +9,7 @@ import { AgentIcon } from "@/components/workspace-detail/agent-icon";
 import { paneRowStyles } from "@/components/workspace-detail/pane-row-styles";
 import { identifyAgent } from "@/data/selectors/agent";
 import { attentionRank, displayStatus, sessionTitle } from "@/data/selectors/session";
+import { useChatTitlesVersion } from "@/data/stores/chat-titles";
 import type { AgentDef, Host, Session, TransportState } from "@/data/types/domain";
 import { haptics } from "@/lib/haptics";
 import { sizing } from "@/theme/sizing";
@@ -30,6 +31,8 @@ export const TerminalRow = memo(function TerminalRow({
   onOpen,
   onActions,
 }: TerminalRowProps) {
+  // A chat name arriving from the host retitles the row.
+  useChatTitlesVersion();
   const identity = identifyAgent(session.foreground_command, agents);
   const status = displayStatus(session, host, transport);
   const rank = attentionRank(session);

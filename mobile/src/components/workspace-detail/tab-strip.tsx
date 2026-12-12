@@ -30,9 +30,10 @@ import {
 } from "@/components/workspace-detail/draggable-tab";
 import { type PaneDragValues, tabIndexAtPoint } from "@/components/workspace-detail/pane-drag";
 import { tabDestinationIndex, tabInsertionX } from "@/components/workspace-detail/tab-reorder";
-import { TAB_LIMIT_MESSAGE } from "@/data/layout/tabs";
+import { TAB_LIMIT_MESSAGE, tabDisplayName } from "@/data/layout/tabs";
 import { tabAttentionSummary } from "@/data/queries/alerts";
-import type { Session } from "@/data/types/domain";
+import { useChatTitlesVersion } from "@/data/stores/chat-titles";
+import type { AgentDef, Session } from "@/data/types/domain";
 import type { WorkspaceTab } from "@/data/types/layout";
 import { haptics } from "@/lib/haptics";
 import { useReducedMotion } from "@/lib/motion/reduced-motion";
@@ -46,10 +47,13 @@ const AUTO_SCROLL_MAX_POINTS_PER_SECOND = 720;
 /** Left inset of the first tab inside the scroller's content. */
 const TAB_CONTENT_INSET = sizing.tab.connectionRadius;
 const MILLISECONDS_PER_SECOND = 1_000;
+const NO_AGENTS: readonly AgentDef[] = [];
 
 export interface TabStripProps {
   tabs: readonly WorkspaceTab[];
   sessionsById: ReadonlyMap<string, Session>;
+  /** Names the windows of unnamed tabs (`tabDisplayName`). */
+  agents?: readonly AgentDef[];
   activeIndex: number;
   canAdd: boolean;
   addBusy?: boolean;
@@ -89,6 +93,7 @@ function endDragFeedback(name: string, index: number, count: number): void {
 export function TabStrip({
   tabs,
   sessionsById,
+  agents = NO_AGENTS,
   activeIndex,
   canAdd,
   addBusy = false,
@@ -107,6 +112,13 @@ export function TabStrip({
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [scrollEnabled, setScrollEnabled] = useState(true);
   const surfaces = theme.isDark ? tabSurfaces.dark : tabSurfaces.light;
+  // A chat name arriving from a host relabels the unnamed tabs.
+  const chatTitlesVersion = useChatTitlesVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the version is what changes when a chat name does.
+  const labels = useMemo(
+    () => tabs.map((tab) => tabDisplayName(tab, sessionsById, agents)),
+    [tabs, sessionsById, agents, chatTitlesVersion],
+  );
   const activeFrom = useSharedValue(-1);
   const activeTo = useSharedValue(-1);
   const contentWidth = useSharedValue(0);
@@ -295,10 +307,10 @@ export function TabStrip({
           : -1;
       if (next === paneDrag.hovered.value) return;
       paneDrag.hovered.value = next;
-      const name = tabs[next]?.name;
+      const name = labels[next];
       if (name) scheduleOnRN(paneHoverFeedback, name);
     },
-    [paneDrag, tabs],
+    [paneDrag, labels],
   );
 
   const paneDropStyle = useAnimatedStyle(() => {
@@ -357,6 +369,7 @@ export function TabStrip({
               dragging={draggingId === tab.id}
               index={index}
               key={tab.id}
+              label={labels[index] ?? tab.name}
               onAccessibleReorder={(toIndex) => onReorder(tab.id, toIndex)}
               onActions={() => onActions(tab)}
               onBeginDrag={beginDrag}

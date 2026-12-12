@@ -162,6 +162,25 @@ from the catalogue. Every claim about spawnd survives a diff against
   memory; the Files page keeps the folder on screen in the tab's
   `history.state` (`lib/files/folder-handoff.ts`). An inbound `?path=` (a
   phone's universal link) is still read once and dropped from the address.
+- Chat names (`lib/chat-titles.ts`) — a Claude Code window's `/rename` name,
+  else its written title — are read from the conversation file on the host
+  (`agent.transcripts`, then `fs.read.range` of its last 512 KiB and then
+  only what was appended) and never go to the server: never into a session's
+  `name`, a tab name, a layout or any request. They live in this browser's
+  storage under the signed-in account (`spawn.chatTitles.v1:<user id>`), set
+  from `useAuth`; `logout()`, a 401 from `/api/me` and another tab removing
+  them (the `storage` event) clear them and start a new generation, so an
+  answer asked for before is dropped. `hooks/useChatTitles.ts`, mounted by
+  the app shell, refreshes them while the page is shown, writing once per
+  round; no window is looked at more often than every 15 seconds, a failing
+  host backs off (doubling, up to five minutes) and a daemon without the
+  operations is not asked again on that connection. Titles order: own name,
+  chat name, then the old fallback; an unnamed "Tab N" shows its first
+  window's title (`tabDisplayName`, display only). Rename fields start with
+  the stored name (`windowRenameDraft`, `tabRenameDraft`: empty for a
+  "<host> - <folder>" window name or a "Tab N" tab) with the displayed title
+  as the placeholder, so a chat name is saved only if typed. The phone keeps
+  the same rules (`mobile/CLAUDE.md`).
 - Device transport: `DaemonConnectionsProvider` owns one signed host connection
   per registered device and host. Identity replacement retires its connections.
   `lib/daemon-connection.ts` shares it across tabs with

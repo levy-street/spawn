@@ -35,6 +35,7 @@ import {
   type WaitlistJoinRequest,
   WaitlistJoinRequestSchema,
 } from "@/data/api/schemas/auth";
+import { clearChatTitles } from "@/data/stores/chat-titles";
 import { unregisterForPushNotifications } from "@/lib/push";
 
 export function healthCheck(): Promise<HealthzResponse> {
@@ -84,6 +85,9 @@ export async function logOut(): Promise<void> {
     await unregisterForPushNotifications();
     await api<void>("/api/auth/logout", { method: "POST" });
   } finally {
+    // Chat names are this account's conversations; whoever signs in next on
+    // this phone has no business seeing them.
+    clearChatTitles();
     await authToken.clearIfCurrent(credentials, "identity");
   }
 }

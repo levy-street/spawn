@@ -42,6 +42,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
 import { WorkspaceIconDialog } from "@/components/workspace/workspace-icon-dialog";
+import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import {
   ApiError,
   agents,
@@ -53,12 +54,17 @@ import {
 } from "@/lib/api";
 import type { Rect, Tile } from "@/lib/grid";
 import { GRID_SIZE, isFilesWidget } from "@/lib/grid";
-import { sessionAgent } from "@/lib/sessions";
+import {
+  duplicateTabName,
+  sessionAgent,
+  tabDisplayName,
+  tabRenameDraft,
+  tabRenameRequest,
+} from "@/lib/sessions";
 import { splitStore } from "@/lib/split-store";
 import {
   addTab,
   allTiles,
-  copyTabName,
   duplicateTab,
   type LayoutV3,
   MAX_TABS,
@@ -281,8 +287,13 @@ export function WorkspaceTabs({
   const [mergeAim, setMergeAim] = useState<MergeAim | null>(null);
   const onPreviewTilesRef = useRef(onPreviewTiles);
   onPreviewTilesRef.current = onPreviewTiles;
+  /** A tab's label (`tabDisplayName`), kept current every render below. */
+  const tabLabelRef = useRef<(tab: WorkspaceTab) => string>((tab) => tab.name);
+  const labelOf = (tab: WorkspaceTab | null | undefined) => (tab ? tabLabelRef.current(tab) : null);
   const [contextTabId, setContextTabId] = useState<string | null>(null);
   const sessionsQ = useQuery({ queryKey: ["sessions"], queryFn: () => sessions.list() });
+  // Tabs named for their windows follow those windows' chat names.
+  useChatTitlesVersion();
   const agentsQ = useQuery({ queryKey: ["agents"], queryFn: agents.list, staleTime: 60_000 });
   // Where to look for the workspace's mark: the folder its first window runs in.
   const iconSource = workspaceFolder(workspace, sessionsQ.data ?? []);
@@ -407,8 +418,8 @@ export function WorkspaceTabs({
   const mergeRefusalMessage = (drag: TabDrag): string => {
     const layout = layoutRef.current;
     return mergeAimLabel({
-      sourceName: tabById(layout, drag.tabId)?.name ?? "That tab",
-      targetName: tabById(layout, activeTabId)?.name ?? "this tab",
+      sourceName: labelOf(tabById(layout, drag.tabId)) ?? "That tab",
+      targetName: labelOf(tabById(layout, activeTabId)) ?? "this tab",
       count: tabTiles(layout, drag.tabId).length,
       incoming: [],
       canvas: { left: 0, top: 0, width: 0, height: 0 },
@@ -628,7 +639,8 @@ export function WorkspaceTabs({
       }
       const source = tabById(layoutRef.current, drag.tabId);
       if (ghost && source) {
-        if (mergeGhostLabelRef.current) mergeGhostLabelRef.current.textContent = source.name;
+        if (mergeGhostLabelRef.current)
+          mergeGhostLabelRef.current.textContent = tabLabelRef.current(source);
         ghost.hidden = false;
         ghost.style.left = `${pointerX}px`;
         ghost.style.top = `${pointerY}px`;
@@ -684,8 +696,8 @@ export function WorkspaceTabs({
       drag.mergeRefusal = refusal;
       document.body.style.cursor = plan ? "grabbing" : "not-allowed";
       setMergeAim({
-        sourceName: tabById(layout, drag.tabId)?.name ?? "this tab",
-        targetName: tabById(layout, activeTabId)?.name ?? "this tab",
+        sourceName: labelOf(tabById(layout, drag.tabId)) ?? "this tab",
+        targetName: labelOf(tabById(layout, activeTabId)) ?? "this tab",
         count: tabTiles(layout, drag.tabId).length,
         incoming: plan?.incoming ?? [],
         canvas: {
@@ -724,7 +736,7 @@ export function WorkspaceTabs({
         drag.to = drag.from;
         const source = layoutRef.current.tabs.find((tab) => tab.id === drag.tabId);
         if (tabGhostLabelRef.current && source) {
-          tabGhostLabelRef.current.textContent = copyTabName(layoutRef.current, source.name);
+          tabGhostLabelRef.current.textContent = duplicateTabName(layoutRef.current, source);
         }
         // Shown, and shown untravelled, before it is measured: hidden it has
         // no geometry at all, and a stale transform would skew what it has.
@@ -1014,7 +1026,7 @@ export function WorkspaceTabs({
           layout,
           tabId,
           crypto.randomUUID(),
-          copyTabName(layout, tab.name),
+          duplicateTabName(layout, tab),
           copiedIds,
           index,
         );
@@ -1054,7 +1066,7 @@ export function WorkspaceTabs({
       : sessionIds.length;
     if (liveCount > 0) {
       const accepted = await confirm({
-        title: `Close ${tab.name}?`,
+        title: `Close ${tabDisplayName(tab, sessionsById)}?`,
         body: `${liveCount === 1 ? "Its session" : `Its ${liveCount} sessions`} will be closed and the running ${liveCount === 1 ? "process" : "processes"} killed.`,
         confirmLabel: "Close tab",
         destructive: true,
@@ -1173,11 +1185,14 @@ export function WorkspaceTabs({
 
   const submitRename = (tabId: string, event?: FormEvent) => {
     event?.preventDefault();
-    const name = draft.trim();
     const tab = workspace.layout.tabs.find((item) => item.id === tabId);
     setRenamingId(null);
-    if (!tab || !name || name === tab.name) return;
-    patchM.mutate(renameTab(workspace.layout, tabId, name.slice(0, 64)));
+    // The field starts with the tab's stored name (empty for "Tab N"), never
+    // the label it shows, so a chat's name reaches the stored layout only
+    // typed. Left empty, or holding the stored name, it changes nothing.
+    const name = tab ? tabRenameRequest(tab, draft) : undefined;
+    if (name === undefined) return;
+    patchM.mutate(renameTab(workspace.layout, tabId, name));
   };
 
   // The middle of the arriving block, where the outline's label sits.
@@ -1193,6 +1208,8 @@ export function WorkspaceTabs({
     () => new Map((sessionsQ.data ?? []).map((session) => [session.id, session])),
     [sessionsQ.data],
   );
+  // What the drag handlers, set up once, call a tab: what its label says.
+  tabLabelRef.current = (tab) => tabDisplayName(tab, sessionsById);
 
   /**
    * Put the workspace away: its shape is kept and its sessions stop. Only
@@ -1268,6 +1285,7 @@ export function WorkspaceTabs({
       )}
       {orderedTabs.map((tab) => {
         const active = tab.id === activeTabId;
+        const label = tabDisplayName(tab, sessionsById);
         const attention = tabAttentionCount(tab, sessionsById);
         const attentionLevel = tabAttentionLevel(tab, sessionsById);
         // The tab's shape, shared by the tab and by its rename: renaming
@@ -1302,14 +1320,17 @@ export function WorkspaceTabs({
                 <input
                   // biome-ignore lint/a11y/noAutofocus: the field replaces the label of the tab that was just clicked to rename it — landing in it is the gesture, not a surprise.
                   autoFocus
-                  aria-label={`Rename ${tab.name}`}
+                  aria-label={`Rename ${label}`}
                   value={draft}
+                  // Empty for a tab with no name of its own: the label it
+                  // shows stands in as the placeholder, saved only if typed.
+                  placeholder={label}
                   // The field is the label's own text with a rule under it —
                   // no box, no ring — and it is as wide as the name it holds:
                   // `size` is its natural width, the tab's floor is its
                   // minimum, and the label's ceiling is its maximum, so a
                   // long name grows the tab exactly as the label would.
-                  size={Math.max(12, draft.length + 1)}
+                  size={Math.max(12, (draft || label).length + 1)}
                   onFocus={(event) => event.currentTarget.select()}
                   onChange={(event) => setDraft(event.currentTarget.value)}
                   onBlur={() => submitRename(tab.id)}
@@ -1323,7 +1344,7 @@ export function WorkspaceTabs({
                     "mt-0.5 h-auto min-w-0 max-w-48 flex-auto border-0 border-b bg-transparent p-0 pb-0.5 text-xs font-medium leading-5 text-inherit outline-none",
                     // A hairline of the label's own colour, faint: a rule to
                     // write on, not a box drawn around the words.
-                    "border-current/15 focus:border-current/30",
+                    "border-current/15 placeholder:text-current/45 focus:border-current/30",
                   )}
                 />
               </form>
@@ -1369,7 +1390,7 @@ export function WorkspaceTabs({
                   return;
                 }
                 if (active) {
-                  setDraft(tab.name);
+                  setDraft(tabRenameDraft(tab));
                   setRenamingId(tab.id);
                 } else {
                   onSwitch(tab.id);
@@ -1386,12 +1407,12 @@ export function WorkspaceTabs({
               {/* What is waiting behind this tab, the same rollup the sidebar
                   puts on a workspace row — read before the name. */}
               <AttentionBadge count={attention} level={attentionLevel} />
-              <span className="min-w-0 truncate">{tab.name}</span>
+              <span className="min-w-0 truncate">{label}</span>
             </button>
             {canClose && (
               <button
                 type="button"
-                aria-label={`Close ${tab.name}`}
+                aria-label={`Close ${label}`}
                 onClick={() => void close(tab.id)}
                 className={cn(
                   "absolute right-1.5 top-4 grid size-4.5 -translate-y-1/2 place-items-center rounded-sm transition-[color,background-color,opacity]",
@@ -1497,7 +1518,7 @@ export function WorkspaceTabs({
             const tab = contextTabId ? tabById(workspace.layout, contextTabId) : null;
             if (!tab) return;
             if (tab.id !== activeTabId) onSwitch(tab.id);
-            setDraft(tab.name);
+            setDraft(tabRenameDraft(tab));
             setRenamingId(tab.id);
           }}
         >

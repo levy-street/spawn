@@ -1,4 +1,5 @@
 import { identifyAgent } from "@/data/selectors/agent";
+import { chatTitleFor } from "@/data/stores/chat-titles";
 import type {
   ActivityPresentation,
   ActivityTone,
@@ -151,12 +152,51 @@ export function sessionOwnName(session: Pick<Session, "name" | "host_name">): st
   return name;
 }
 
+/**
+ * Display title: the name someone gave the window, else the name of the chat
+ * running in it (`data/chat-titles.ts`, read from the host and never sent to
+ * the server), else the folder it sits in and what is running there —
+ * "spawn · Claude Code". The browser applies the same order
+ * (web/src/lib/sessions.ts).
+ */
 export function sessionTitle(session: Session, agents: readonly AgentDef[] = []): string {
-  const explicit = sessionOwnName(session);
+  const explicit = sessionOwnName(session) ?? chatTitleFor(session);
   if (explicit) return explicit;
   const identity = identifyAgent(session.foreground_command, agents);
   const directory = basename(session.cwd);
   return `${directory || session.id.slice(0, 8)} · ${identity.displayName}`;
+}
+
+/**
+ * The full-screen terminal's title: the window's own name, else its chat's,
+ * else the title the terminal last set (OSC), else "Terminal".
+ */
+export function terminalScreenTitle(
+  session: Pick<Session, "id" | "name" | "host_name" | "foreground_command">,
+  lastKnownTitle: string | null,
+): string {
+  return sessionOwnName(session) ?? chatTitleFor(session) ?? lastKnownTitle ?? "Terminal";
+}
+
+/**
+ * What a window's rename field starts with: the name someone gave it, never a
+ * title worked out for it (a chat's name, or a server-made "<host> - <folder>"
+ * name). The displayed title goes in as the placeholder, so a chat's name
+ * reaches the server only if someone types it. The browser does the same
+ * (web/src/lib/sessions.ts).
+ */
+export function windowRenameDraft(session: Pick<Session, "name" | "host_name">): string {
+  return sessionOwnName(session) ?? "";
+}
+
+/**
+ * The name the terminal screen's rename field saves, or null to save
+ * nothing: an empty field is no name there, and neither is the name the
+ * field started with.
+ */
+export function terminalRenameValue(draft: string, startedWith: string): string | null {
+  const name = draft.trim();
+  return name.length === 0 || name === startedWith.trim() ? null : name;
 }
 
 export function sessionTitleDetail(session: Session): string {

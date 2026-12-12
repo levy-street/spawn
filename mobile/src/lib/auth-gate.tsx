@@ -10,6 +10,7 @@ import { Text } from "@/components/ui/text";
 import { authToken } from "@/data/api/auth-token";
 import { ApiError, subscribeUnauthenticated } from "@/data/api/client";
 import { useAuthConfigQuery, useAuthHostsQuery, useMeQuery } from "@/data/queries/auth";
+import { clearChatTitles } from "@/data/stores/chat-titles";
 import { clearDeviceIdentityAccount, setDeviceIdentityAccount } from "@/lib/crypto/identity";
 import { DaemonConnections } from "@/terminal/DaemonConnections";
 import { spacing, useTheme } from "@/theme";
@@ -378,6 +379,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
   useEffect(
     () =>
       subscribeUnauthenticated(() => {
+        // Signed out by the server: the chat names go with the session, as
+        // they do on every sign-out this phone makes itself.
+        clearChatTitles();
         accountBinding.clear();
         redirectRef.current?.redirect();
       }),

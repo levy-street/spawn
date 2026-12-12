@@ -13,6 +13,8 @@ export interface RenameDialogProps {
   maxLength: number;
   loading: boolean;
   allowEmpty?: boolean;
+  /** Shown while the field is empty: what the thing is called on screen. */
+  placeholder?: string;
   onDismiss: () => void;
   onSubmit: (value: string) => void;
 }
@@ -24,6 +26,7 @@ export function RenameDialog({
   maxLength,
   loading,
   allowEmpty = false,
+  placeholder,
   onDismiss,
   onSubmit,
 }: RenameDialogProps) {
@@ -65,6 +68,7 @@ export function RenameDialog({
           onSubmitEditing={() => {
             if (allowEmpty || value.trim()) onSubmit(value.trim());
           }}
+          {...(placeholder ? { placeholder } : {})}
           purpose="name"
           selectTextOnFocus
           testID="rename-input"

@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 import { CapacityBar, HostDot } from "@/components/hosts/fleet-parts";
 import { SessionStatusDot } from "@/components/ui/status";
+import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import { workspaces } from "@/lib/api";
 import type { FleetHostRow } from "@/lib/fleet";
 import { bucketFill, capacityLabel, specLine } from "@/lib/fleet";
@@ -37,6 +38,7 @@ import { relativeTime, sessionActivityLabel, sessionHref, sessionTitle } from "@
 const SESSION_LIMIT = 6;
 
 export function HostHoverCard({ row, onNavigate }: { row: FleetHostRow; onNavigate?: () => void }) {
+  useChatTitlesVersion();
   const host = row.host;
   // The same query the sidebar polls, so the lookup costs no request and can
   // never disagree with the workspace tree the card floats beside.
