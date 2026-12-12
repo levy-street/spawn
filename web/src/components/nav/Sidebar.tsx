@@ -65,6 +65,7 @@ import {
   filterWorkspacesByName,
   workspaceAttentionCount,
   workspaceAttentionLevel,
+  workspaceFlag,
   workspaceLiveSessionCount,
 } from "@/lib/workspaces";
 
@@ -791,6 +792,7 @@ export function Sidebar({
                 collapsed={collapsed}
                 attentionCount={workspaceAttentionCount(workspace, sessionsById)}
                 attentionLevel={workspaceAttentionLevel(workspace, sessionsById)}
+                flag={workspaceFlag(workspace, sessionsById)}
                 busy={workspaceBusy}
                 onNavigate={onNavigate}
                 onRename={(name) => renameWorkspaceM.mutate({ id: workspace.id, name })}

@@ -36,12 +36,29 @@ export interface AppHeaderProps {
   actions?: readonly AppHeaderAction[];
   /** A trailing control that is not an icon button (e.g. a Switch). */
   accessory?: ReactNode;
+  /**
+   * How many action-sized controls `accessory` holds, for sizing the side
+   * slots. Default 1.
+   */
+  accessoryControls?: number;
   /** Hairline under the bar. Default true. */
   divider?: boolean;
   testID?: string;
 }
 
 const MAX_ACTIONS = 3;
+
+/**
+ * The width each side slot reserves for `controls` trailing controls: the
+ * trailing row's own width, mirrored on the leading side so the title stays
+ * centred and never runs under a control.
+ */
+export function appHeaderSideSlotWidth(controls: number): number {
+  const count = Math.max(1, controls);
+  const { actionGap, actionTarget } = sizing.appHeader;
+  return count * actionTarget + (count - 1) * actionGap;
+}
+
 interface AppHeaderNavigationDefaults {
   backOverride?: () => void;
   leading: ReactNode;
@@ -75,6 +92,7 @@ export function AppHeader({
   onBack,
   actions,
   accessory,
+  accessoryControls = 1,
   divider = true,
   testID,
 }: AppHeaderProps): React.JSX.Element {
@@ -93,6 +111,11 @@ export function AppHeader({
     ?.filter((action) => !isPrimaryHeaderDestinationAction(action))
     .slice(0, MAX_ACTIONS);
   const resolvedBack = navigationDefaults.backOverride ?? onBack;
+  const sideSlot = {
+    width: appHeaderSideSlotWidth(
+      (accessory === undefined ? 0 : accessoryControls) + (visibleActions?.length ?? 0),
+    ),
+  };
   // A screen has a back control or a root control, never both — and which it is
   // is a property of the screen, not of the current path. Deciding by pathname
   // blanked the avatar the instant a push began, so it vanished for the length of
@@ -122,7 +145,7 @@ export function AppHeader({
           },
         ]}
       >
-        <View style={styles.leadingSlot} testID="app-header-leading-slot">
+        <View style={[styles.leadingSlot, sideSlot]} testID="app-header-leading-slot">
           {resolvedLeading ??
             (resolvedBack === undefined ? null : (
               <IconButton
@@ -156,7 +179,7 @@ export function AppHeader({
           )}
         </View>
 
-        <View style={styles.trailingSlot} testID="app-header-trailing-slot">
+        <View style={[styles.trailingSlot, sideSlot]} testID="app-header-trailing-slot">
           {accessory === undefined &&
           (visibleActions === undefined || visibleActions.length === 0) ? null : (
             <View style={styles.actions}>
@@ -204,7 +227,6 @@ const styles = StyleSheet.create({
     alignItems: "flex-start",
     justifyContent: "center",
     minHeight: sizing.appHeader.minHeight,
-    width: sizing.appHeader.sideSlot,
   },
   root: {
     width: "100%",
@@ -230,6 +252,5 @@ const styles = StyleSheet.create({
     alignItems: "flex-end",
     justifyContent: "center",
     minHeight: sizing.appHeader.minHeight,
-    width: sizing.appHeader.sideSlot,
   },
 });

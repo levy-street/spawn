@@ -80,6 +80,7 @@ export const runningSession: SessionOut = {
   agent_id: null,
   agent_session_id: null,
   attention_seen_at: null,
+  flag: null,
 };
 
 export const hostAgent: HostAgentStatus = {

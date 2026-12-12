@@ -16,6 +16,7 @@ import {
   sessionsToMarkSeen,
   sessionTitle,
   sessionTitleDetail,
+  worstFlag,
 } from "./sessions";
 
 function makeSession(overrides: Partial<Session> = {}): Session {
@@ -38,6 +39,7 @@ function makeSession(overrides: Partial<Session> = {}): Session {
     agent_id: null,
     agent_session_id: null,
     attention_seen_at: null,
+    flag: null,
     ...overrides,
   };
 }
@@ -352,5 +354,22 @@ describe("sessionOwnName", () => {
     expect(sessionOwnName({ name: "api server", host_name: "beta" })).toBe("api server");
     expect(sessionOwnName({ name: "beta - a/b", host_name: "beta" })).toBe("beta - a/b");
     expect(sessionOwnName({ name: "dream - spawn", host_name: "beta" })).toBe("dream - spawn");
+  });
+});
+
+describe("worstFlag", () => {
+  test("urgent beats needs attention, and fine never travels to a tab", () => {
+    expect(worstFlag([makeSession({ flag: "fine" }), undefined])).toBeNull();
+    expect(worstFlag([makeSession({ flag: "attention" }), makeSession({ flag: "fine" })])).toBe(
+      "attention",
+    );
+    expect(
+      worstFlag([
+        makeSession({ flag: "attention" }),
+        makeSession({ flag: "urgent" }),
+        makeSession(),
+      ]),
+    ).toBe("urgent");
+    expect(worstFlag([])).toBeNull();
   });
 });

@@ -72,6 +72,7 @@ function makeSession(id: string, hostId: string, overrides: Partial<Session> = {
     agent_id: null,
     agent_session_id: null,
     attention_seen_at: null,
+    flag: null,
     ...overrides,
   };
 }

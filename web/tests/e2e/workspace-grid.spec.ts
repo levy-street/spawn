@@ -249,6 +249,57 @@ test("double-clicking a header expands only that window into empty space", async
   });
 });
 
+// A pane at its minimum width (4 of 24 columns, about 160 px on these screens)
+// still has to carry its name and its close button: the empty mark ring and
+// the where chip stand down for them, and a mark shrinks to its dot.
+for (const [width, collapseSidebar] of [
+  [1280, false],
+  // With the sidebar open, 1024 px leaves the canvas too narrow for the grid.
+  [1024, true],
+] as const) {
+  test(`a pane at its narrowest keeps its name and close button at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await setupGrid(
+      page,
+      [
+        { session_id: SESSION_ID, x: 0, y: 0, w: 4, h: 24 },
+        { session_id: SESSION_B_ID, x: 4, y: 0, w: 4, h: 24 },
+        { session_id: THIRD_SESSION_ID, x: 8, y: 0, w: 16, h: 24 },
+      ],
+      {
+        sessionFixtures: [
+          session(),
+          session({ id: SESSION_B_ID, name: "beta", flag: "urgent" }),
+          session({ id: THIRD_SESSION_ID, name: "gamma" }),
+        ],
+      },
+    );
+    if (collapseSidebar) await page.getByRole("button", { name: "Collapse sidebar" }).click();
+    await expect(page.locator(`[data-grid-tile="${SESSION_ID}"]`)).toBeVisible();
+    for (const name of ["palette", "beta"]) {
+      const pane = page.getByRole("region", { name, exact: true });
+      const bar = pane.getByRole("toolbar", { name: `${name} window controls` });
+      const close = bar.getByRole("button", { name: `Close ${name}` });
+      const title = bar.getByText(name, { exact: true });
+      await expect(close).toBeVisible();
+      const paneBox = await pane.boundingBox();
+      const closeBox = await close.boundingBox();
+      if (!paneBox || !closeBox) throw new Error("pane geometry unavailable");
+      expect(paneBox.width).toBeLessThan(180);
+      expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(paneBox.x + paneBox.width);
+      // The whole name, not an ellipsis.
+      expect(await title.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      expect((await title.boundingBox())?.width ?? 0).toBeGreaterThan(0);
+    }
+    const unmarked = page.getByRole("toolbar", { name: "palette window controls" });
+    await expect(unmarked.getByRole("button", { name: /^Not marked/ })).toBeHidden();
+    const marked = page.getByRole("toolbar", { name: "beta window controls" });
+    await expect(marked.getByRole("button", { name: /^Marked urgent/ })).toBeVisible();
+  });
+}
+
 test("removing a tile re-packs and expands the survivor", async ({ page }) => {
   const initial: Tile[] = [
     { session_id: SESSION_ID, x: 0, y: 0, w: 12, h: 24 },

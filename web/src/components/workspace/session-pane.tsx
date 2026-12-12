@@ -26,6 +26,7 @@ import {
 import { createPortal } from "react-dom";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
 import { AgentIcon, agentDisplayName } from "@/components/icons/AgentIcon";
+import { SessionFlagOrb } from "@/components/session/session-flag-orb";
 import { SessionTranscriptsDialog } from "@/components/session/session-transcripts-dialog";
 import { useLiveTerminal } from "@/components/terminal/LiveTerminalProvider";
 import type { TerminalHandle } from "@/components/terminal/Terminal";
@@ -426,7 +427,10 @@ export function SessionPane({
         ) : (
           <span
             className={cn(
-              "flex min-w-0 flex-1 items-center gap-1.5 truncate text-xs font-medium",
+              // Sized from its text, not from zero: when the bar runs short the
+              // shortfall is shared with the where chip by width, so a narrow
+              // pane keeps its name instead of losing it to the controls.
+              "flex min-w-0 flex-auto items-center gap-1.5 truncate text-xs font-medium",
               // Dimmed rather than badged: a muted pane should read as turned
               // down, and the whole label carrying the state says that with
               // less furniture than a chip would.
@@ -467,6 +471,15 @@ export function SessionPane({
               }
               onMoveToHost?.(sessionId, host, cwd);
             }}
+          />
+        )}
+        {session && (
+          <SessionFlagOrb
+            session={session}
+            onError={onError}
+            // A pane at its narrowest has no room for an empty ring beside its
+            // name and close button; a marked pane keeps its dot.
+            inPaneHeader
           />
         )}
         <DropdownMenu

@@ -64,6 +64,8 @@ export interface TerminalHeaderProps {
   onDiagnostics: () => void;
   /** Reported so the screen can stand the keyboard down under the menu. */
   onMenuVisibilityChange?: (visible: boolean) => void;
+  /** A control that sits before the actions menu: the window's mark orb. */
+  accessory?: React.ReactNode;
 }
 
 export function TerminalHeader({
@@ -86,6 +88,7 @@ export function TerminalHeader({
   onCopyMode,
   onDiagnostics,
   onMenuVisibilityChange,
+  accessory,
 }: TerminalHeaderProps): React.JSX.Element {
   const theme = useTheme();
   const [menuVisible, setMenuVisible] = useState(false);
@@ -182,6 +185,7 @@ export function TerminalHeader({
   return (
     <>
       <AppHeader
+        accessory={accessory}
         actions={actions}
         onBack={onBack}
         subtitle={`${agent.label} · ${hostName}${path ? ` · ${path}` : ""}`}

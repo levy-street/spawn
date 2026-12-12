@@ -279,6 +279,12 @@ async def patch_session(
         # a retype that says nothing about the conversation clears it rather
         # than leaving a resume pointed at a thread this window is no longer in.
         session_row.agent_session_id = None
+    if "flag" in body.model_fields_set:
+        session_row.flag = body.flag
+        # "Fine" is the owner saying they have dealt with it: the automatic
+        # badge clears too, until the window does something new.
+        if body.flag == "fine":
+            session_row.attention_seen_at = _utcnow()
     if "agent_session_id" in body.model_fields_set:
         # Only an agent window has a conversation to name.
         session_row.agent_session_id = (

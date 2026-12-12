@@ -1475,6 +1475,11 @@ class SessionMove(BaseModel):
     agent_session_id: str | None = Field(default=None, pattern=AGENT_SESSION_ID_PATTERN)
 
 
+#: The marks an owner can put on a window by hand, mildest first: it is fine,
+#: it needs attention, it is urgent. See models.Session.flag.
+SessionFlag = Literal["fine", "attention", "urgent"]
+
+
 class SessionPatch(BaseModel):
     name: str | None = Field(default=None, max_length=128)
     # Sent when an agent is launched into a running window, and sent as null
@@ -1483,6 +1488,8 @@ class SessionPatch(BaseModel):
     # Travels with `agent_id`: a fresh conversation id for a fresh launch, null
     # when the window is stopped back to a prompt. Omitted leaves it be.
     agent_session_id: str | None = Field(default=None, pattern=AGENT_SESSION_ID_PATTERN)
+    # The owner's own mark on the window. Null clears it; omitted leaves it be.
+    flag: SessionFlag | None = None
 
 
 class SessionOut(BaseModel):
@@ -1511,6 +1518,8 @@ class SessionOut(BaseModel):
     # When the owner last had this window in front of them. See
     # models.Session.attention_seen_at.
     attention_seen_at: datetime | None = None
+    # The owner's own mark on the window. See models.Session.flag.
+    flag: str | None = None
 
 
 # ---------- workspaces ----------

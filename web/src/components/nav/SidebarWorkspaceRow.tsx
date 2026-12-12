@@ -18,6 +18,7 @@ import {
   sidebarRowClass,
   WorkspaceAvatar,
 } from "@/components/nav/sidebar-parts";
+import { FlagDot, flagSummaryLabel } from "@/components/session/session-flag-orb";
 import { AttentionBadge } from "@/components/ui/attention-badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -76,6 +77,7 @@ export function SidebarWorkspaceRow({
   collapsed,
   attentionCount,
   attentionLevel = attentionCount > 0 ? "waiting" : null,
+  flag = null,
   busy,
   onNavigate,
   onRename,
@@ -96,6 +98,8 @@ export function SidebarWorkspaceRow({
   attentionCount: number;
   /** The most urgent of them: a stopped window outranks a waiting one. */
   attentionLevel?: AttentionLevel | null;
+  /** The most pressing mark the owner put on one of its windows. */
+  flag?: "attention" | "urgent" | null;
   busy: boolean;
   onNavigate?: () => void;
   onRename: (name: string) => void;
@@ -231,6 +235,7 @@ export function SidebarWorkspaceRow({
             <SidebarRowLabel collapsed={false} className="font-medium">
               {workspace.name}
             </SidebarRowLabel>
+            {flag && <FlagDot flag={flag} label={flagSummaryLabel(flag)} />}
           </Link>
         )}
 

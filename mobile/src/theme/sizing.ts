@@ -143,8 +143,6 @@ export const sizing = {
     actionGap: 4,
     /** Square target for the back chevron and each trailing action. */
     actionTarget: 44,
-    /** Reserved width either side so a centred title never jitters. */
-    sideSlot: 44,
     /** Visible monogram inside the square profile action target. */
     profileAvatar: 36,
     /** The spawnd mark a destination root wears in place of its name. */

@@ -47,6 +47,7 @@ import { useTerminalTransfers } from "@/components/terminal-ui/use-terminal-tran
 import { DeviceApprovalOverlay } from "@/components/trust/device-approval-overlay";
 import { Confirm } from "@/components/ui/confirm";
 import { Text } from "@/components/ui/text";
+import { SessionFlagOrb } from "@/components/workspace-detail/session-flag";
 import type { HostOut } from "@/data/api/schemas/hosts";
 import type { SessionOut } from "@/data/api/schemas/sessions";
 import {
@@ -584,6 +585,9 @@ export function TerminalOverlay({
       testID="terminal-overlay-route-scene"
     >
       <TerminalHeader
+        accessory={
+          <SessionFlagOrb onMenuVisibilityChange={setHeaderMenuVisible} session={session} />
+        }
         connectionInfo={connectionInfo}
         cwd={session.cwd}
         foregroundCommand={session.foreground_command}

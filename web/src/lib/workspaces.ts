@@ -1,6 +1,6 @@
 import type { Session, Workspace } from "@/lib/api";
 import { isFilesWidget } from "@/lib/grid";
-import { sessionNeedsAttention } from "@/lib/sessions";
+import { type SessionFlag, sessionNeedsAttention, worstFlag } from "@/lib/sessions";
 import { allSessionIds, allTiles, type WorkspaceTab } from "@/lib/tabs";
 
 /**
@@ -120,6 +120,26 @@ export function workspaceAttentionLevel(
   sessionsById: Map<string, Session>,
 ): AttentionLevel | null {
   return worstAttention(workspaceSessionIds(workspace).map((id) => sessionsById.get(id)));
+}
+
+/** The most pressing mark the owner put on a window in this tab, if any. */
+export function tabFlag(
+  tab: WorkspaceTab,
+  sessionsById: Map<string, Session>,
+): Exclude<SessionFlag, "fine"> | null {
+  return worstFlag(
+    tab.layout.tiles
+      .filter((tile) => !tile.widget)
+      .map((tile) => sessionsById.get(tile.session_id)),
+  );
+}
+
+/** The most pressing mark the owner put on any window of the workspace. */
+export function workspaceFlag(
+  workspace: Workspace,
+  sessionsById: Map<string, Session>,
+): Exclude<SessionFlag, "fine"> | null {
+  return worstFlag(workspaceSessionIds(workspace).map((id) => sessionsById.get(id)));
 }
 
 export function tabAttentionLevel(
