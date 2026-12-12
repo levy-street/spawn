@@ -1,5 +1,6 @@
 import { resolveAgentIcon } from "@/lib/agent-identity";
 import type { Session } from "@/lib/api";
+import { SIGNED_IN_HINT_KEY } from "@/lib/auth-hint";
 import { CONVERSATION_CAPABILITY, canonicalConversationId } from "@/lib/conversation";
 import { AGENT_TRANSCRIPTS_OP, type HostControlClient } from "@/lib/hostControl";
 
@@ -9,34 +10,50 @@ import { AGENT_TRANSCRIPTS_OP, type HostControlClient } from "@/lib/hostControl"
  *
  * Both live in Claude Code's own record of the conversation on the host
  * (`custom-title` and `ai-title` lines in its `.jsonl`), which Claude Code
- * re-appends as the conversation grows. The daemon locates the file
+ * re-appends at the end of every turn. The daemon locates the file
  * (`agent.transcripts`) and this device reads only its tail
  * (`fs.read.range`), then only the bytes added since. A chat name is
  * conversation content: it goes from the host to this device and never to the
  * server (docs/TRUST.md), so it is never written into a session's `name` or a
- * workspace layout. It is kept in this browser's storage so a reload shows it
- * at once; signing out clears it.
+ * workspace layout. It is kept in this browser's storage under the signed-in
+ * account, so a reload shows it at once; signing out clears it, and so does
+ * the server signing this browser out.
  *
  * The phone applies the same rules (mobile/src/data/chat-titles.ts).
  */
 
+/** The names are stored per account, under this prefix and the account id.
+ *  The bare key is where earlier builds kept them; it is removed. */
 export const CHAT_TITLES_STORAGE_KEY = "spawn.chatTitles.v1";
+
+export function chatTitlesStorageKey(accountId: string): string {
+  return `${CHAT_TITLES_STORAGE_KEY}:${accountId}`;
+}
 
 const CLAUDE_KIND = "claude-code";
 const RANGE_OP = "fs.read.range";
-/** One backward step through a conversation file. */
-const TAIL_CHUNK_BYTES = 512 * 1024;
-/** Each step re-reads this much of the one after it, so a title line cut by
- *  a step's edge is still read whole. Title lines are a few hundred bytes. */
-const CHUNK_OVERLAP_BYTES = 4 * 1024;
-/** How far back a first look goes for a `/rename`. Claude Code repeats its
- *  title lines every few hundred kilobytes, so this is generous. */
-const MAX_BACKWARD_BYTES = 4 * 1024 * 1024;
+/**
+ * All a first look reads: the end of the file. Claude Code re-appends its
+ * title lines (the `custom-title` beside the `ai-title` once a chat has been
+ * renamed) at the end of every turn, so a file at rest ends within a few tens
+ * of kilobytes of one. A first look that lands in a long turn may find none;
+ * the window keeps its usual title until the turn ends and the appended lines
+ * are read.
+ */
+export const TAIL_CHUNK_BYTES = 512 * 1024;
 /** More new bytes than this since the last look, and the tail is read afresh. */
 const MAX_APPEND_BYTES = 4 * 1024 * 1024;
 const MAX_TITLE_CHARS = 120;
 const MAX_RECORDS = 200;
 const REQUEST_TIMEOUT_MS = 8_000;
+
+/** A window is looked at again no sooner than this after the last look… */
+export const MIN_GAP_MS = 15_000;
+/** …and no later than this while it runs Claude Code, which is how a
+ *  `/rename` typed with nothing else changing is still noticed. */
+export const MAX_GAP_MS = 60_000;
+/** The longest a host that keeps failing is left alone. */
+export const MAX_HOST_REST_MS = 5 * 60_000;
 
 /** What this device last learnt about one window's conversation. */
 export interface ChatTitleRecord {
@@ -59,14 +76,14 @@ export interface TitleScan {
 /** One line, trimmed and bounded, or null when nothing is left. */
 export function cleanChatTitle(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  // Control bytes (an escape sequence in a title) read as spaces.
-  const visible = Array.from(value, (char) => {
-    const code = char.charCodeAt(0);
-    return code < 0x20 || code === 0x7f ? " " : char;
-  }).join("");
+  // Control characters (C0 and C1: an escape sequence in a title) and format
+  // characters (bidirectional overrides, zero-width marks) read as spaces.
+  const visible = value.replace(/[\p{Cc}\p{Cf}]/gu, " ");
   const flat = visible.replace(/\s+/g, " ").trim();
   if (!flat) return null;
-  return flat.length > MAX_TITLE_CHARS ? `${flat.slice(0, MAX_TITLE_CHARS - 1)}…` : flat;
+  // Cut by code point, so a character outside the BMP is never split.
+  const chars = Array.from(flat);
+  return chars.length > MAX_TITLE_CHARS ? `${chars.slice(0, MAX_TITLE_CHARS - 1).join("")}…` : flat;
 }
 
 /**
@@ -137,25 +154,82 @@ function isRecord(value: unknown): value is ChatTitleRecord {
   );
 }
 
-/** Chat names by session id, kept in this browser. */
+const shown = (r: TitleScan | null | undefined) => (r ? (r.custom ?? r.ai) : null);
+
+/**
+ * Chat names by session id, kept in this browser under the signed-in
+ * account. Until it knows the account it holds and stores nothing. Signing
+ * out, the server signing this browser out, or another tab doing either
+ * (seen through the `storage` event) clears it and starts a new generation:
+ * an answer asked for before that is dropped, so no tab can write a previous
+ * account's names back.
+ */
 export class ChatTitleStore {
   private records = new Map<string, ChatTitleRecord>();
+  private account: string | null = null;
   private loaded = false;
   private version = 0;
+  private era = 0;
   private listeners = new Set<Listener>();
 
   constructor(private readonly backing: () => Storage | null = storage) {}
 
+  /** The generation of the store: a sign-out or a change of account starts a new one. */
+  get generation(): number {
+    return this.era;
+  }
+
+  /** The account whose names this store holds, or null when it holds none. */
+  get accountId(): string | null {
+    return this.account;
+  }
+
+  /**
+   * Hold this account's names. A different account starts empty, and every
+   * other account's stored names (and the bare key earlier builds used) are
+   * removed from this browser.
+   */
+  setAccount(accountId: string | null): void {
+    if (accountId === this.account) return;
+    this.era += 1;
+    this.account = accountId;
+    this.records = new Map();
+    this.loaded = false;
+    if (accountId) this.removeStoredExcept(chatTitlesStorageKey(accountId));
+    this.bump();
+  }
+
+  private removeStoredExcept(keep: string | null): void {
+    const store = this.backing();
+    if (!store) return;
+    try {
+      const doomed: string[] = [];
+      for (let index = 0; index < store.length; index += 1) {
+        const key = store.key(index);
+        if (
+          key !== null &&
+          key !== keep &&
+          (key === CHAT_TITLES_STORAGE_KEY || key.startsWith(`${CHAT_TITLES_STORAGE_KEY}:`))
+        ) {
+          doomed.push(key);
+        }
+      }
+      for (const key of doomed) store.removeItem(key);
+    } catch {
+      // Storage blocked: there is nothing it could have kept either.
+    }
+  }
+
   private load(): void {
-    if (this.loaded) return;
+    if (this.loaded || !this.account) return;
     const store = this.backing();
     if (!store) return;
     this.loaded = true;
     try {
-      const parsed: unknown = JSON.parse(store.getItem(CHAT_TITLES_STORAGE_KEY) ?? "{}");
+      const parsed: unknown = JSON.parse(store.getItem(chatTitlesStorageKey(this.account)) ?? "{}");
       if (parsed && typeof parsed === "object") {
         for (const [id, value] of Object.entries(parsed)) {
-          if (isRecord(value)) this.records.set(id, value);
+          if (isRecord(value) && !this.records.has(id)) this.records.set(id, value);
         }
       }
     } catch {
@@ -164,15 +238,16 @@ export class ChatTitleStore {
   }
 
   private save(): void {
+    if (!this.account) return;
     const store = this.backing();
-    if (!store) return;
     // The most recently checked windows are the ones worth keeping.
     const kept = [...this.records.entries()]
       .sort((a, b) => b[1].checkedAt - a[1].checkedAt)
       .slice(0, MAX_RECORDS);
     this.records = new Map(kept);
+    if (!store) return;
     try {
-      store.setItem(CHAT_TITLES_STORAGE_KEY, JSON.stringify(Object.fromEntries(kept)));
+      store.setItem(chatTitlesStorageKey(this.account), JSON.stringify(Object.fromEntries(kept)));
     } catch {
       // Storage full or blocked: the names still show until the page closes.
     }
@@ -184,25 +259,54 @@ export class ChatTitleStore {
   }
 
   set(sessionId: string, record: ChatTitleRecord | null): void {
-    this.load();
-    const before = this.records.get(sessionId) ?? null;
-    if (record) this.records.set(sessionId, record);
-    else this.records.delete(sessionId);
-    this.save();
-    const shown = (r: ChatTitleRecord | null) => (r ? (r.custom ?? r.ai) : null);
-    if (shown(before) !== shown(record)) this.bump();
+    this.setMany([[sessionId, record]]);
   }
 
-  /** Forget every name: signing out. */
-  clear(): void {
-    this.records.clear();
-    this.loaded = true;
-    try {
-      this.backing()?.removeItem(CHAT_TITLES_STORAGE_KEY);
-    } catch {
-      // Nothing to clear.
+  /**
+   * Record a round's answers and store them once. With `generation`, answers
+   * asked for in an earlier generation (before a sign-out) are dropped:
+   * returns false then, and when no account is known.
+   */
+  setMany(
+    entries: ReadonlyArray<readonly [string, ChatTitleRecord | null]>,
+    generation: number = this.era,
+  ): boolean {
+    if (generation !== this.era || !this.account) return false;
+    this.load();
+    let changed = false;
+    for (const [sessionId, record] of entries) {
+      const before = this.records.get(sessionId) ?? null;
+      if (record) this.records.set(sessionId, record);
+      else this.records.delete(sessionId);
+      changed ||= shown(before) !== shown(record);
     }
+    if (entries.length > 0) this.save();
+    if (changed) this.bump();
+    return true;
+  }
+
+  /** Forget every name: signing out, here or by the server. */
+  clear(): void {
+    this.era += 1;
+    this.records = new Map();
+    this.loaded = false;
+    this.account = null;
+    this.removeStoredExcept(null);
     this.bump();
+  }
+
+  /**
+   * Another tab of this browser changed storage. This account's names being
+   * removed, or the signed-in hint going, means it signed out (or was signed
+   * out): this tab forgets them too, and holds nothing until it learns the
+   * account again.
+   */
+  noticeStorageChange(key: string | null, newValue: string | null): void {
+    if (!this.account) return;
+    const everything = key === null;
+    const ours = key === chatTitlesStorageKey(this.account) && newValue === null;
+    const signedOut = key === SIGNED_IN_HINT_KEY && newValue === null;
+    if (everything || ours || signedOut) this.clear();
   }
 
   subscribe = (listener: Listener): (() => void) => {
@@ -226,8 +330,7 @@ export function chatTitleFor(
   store: ChatTitleStore = chatTitles,
 ): string | null {
   if (!runsClaudeCode(session)) return null;
-  const record = store.get(session.id);
-  return record ? (record.custom ?? record.ai) : null;
+  return shown(store.get(session.id));
 }
 
 // ─── Asking the host ────────────────────────────────────────────────────────
@@ -237,6 +340,11 @@ export type TitleClient = Pick<
   HostControlClient,
   "hasCapability" | "inspectConversation" | "agentTranscripts" | "readRange"
 >;
+
+/** Whether a host's daemon can name chats at all. */
+export function canReadChatTitles(client: Pick<TitleClient, "hasCapability">): boolean {
+  return client.hasCapability(AGENT_TRANSCRIPTS_OP) && client.hasCapability(RANGE_OP);
+}
 
 async function readBytes(
   client: TitleClient,
@@ -265,34 +373,28 @@ async function readBytes(
 
 const decoder = new TextDecoder();
 
-/** Read back from the end of the file until a `/rename` turns up. */
-async function scanFromEnd(
+/** Read the last `TAIL_CHUNK_BYTES` of the file, and nothing before them. */
+async function scanTail(
   client: TitleClient,
   path: string,
   size: number,
 ): Promise<{ scan: TitleScan; scannedTo: number }> {
-  let scan: TitleScan = { custom: null, ai: null };
-  let scannedTo = 0;
-  let end = size;
-  while (end > 0 && size - end < MAX_BACKWARD_BYTES) {
-    const start = Math.max(0, end - TAIL_CHUNK_BYTES);
-    const readEnd = Math.min(size, end + CHUNK_OVERLAP_BYTES);
-    const bytes = await readBytes(client, path, start, readEnd - start);
-    if (end === size) {
-      const whole = endOfLastLine(bytes);
-      scannedTo = whole === -1 ? start : start + whole;
-    }
-    scan = mergeTitleScans(scanChatTitles(decoder.decode(bytes)), scan);
-    if (scan.custom) break;
-    end = start;
-  }
-  return { scan, scannedTo };
+  const start = Math.max(0, size - TAIL_CHUNK_BYTES);
+  const bytes = await readBytes(client, path, start, size - start);
+  const whole = endOfLastLine(bytes);
+  if (whole === -1) return { scan: { custom: null, ai: null }, scannedTo: start };
+  return {
+    scan: scanChatTitles(decoder.decode(bytes.subarray(0, whole))),
+    scannedTo: start + whole,
+  };
 }
 
 /**
  * Look up one window's chat name on its host. Resolves to the new record,
  * null when the window has no conversation to name, or undefined when the
- * host could not say — the caller then keeps what it had.
+ * host could not say — the caller then keeps what it had. A record with no
+ * name yet still says how far the file was read, so the next look reads only
+ * what was appended after it.
  */
 export async function refreshChatTitle(
   client: TitleClient,
@@ -300,9 +402,7 @@ export async function refreshChatTitle(
   previous: ChatTitleRecord | null,
   now: number = Date.now(),
 ): Promise<ChatTitleRecord | null | undefined> {
-  if (!client.hasCapability(AGENT_TRANSCRIPTS_OP) || !client.hasCapability(RANGE_OP)) {
-    return undefined;
-  }
+  if (!canReadChatTitles(client)) return undefined;
   // The live conversation first: `/resume` or `/clear` moves a window to
   // another one without telling the server.
   let conversationId: string | null = null;
@@ -358,6 +458,82 @@ export async function refreshChatTitle(
       checkedAt: now,
     };
   }
-  const { scan, scannedTo } = await scanFromEnd(client, file.path, file.size);
-  return { conversationId, path: file.path, scannedTo, ...scan, checkedAt: now };
+  const { scan, scannedTo } = await scanTail(client, file.path, file.size);
+  // Too much appended to read it all: the names already known for this
+  // conversation stand unless the tail has newer ones.
+  const merged = same ? mergeTitleScans(previous, scan) : scan;
+  return { conversationId, path: file.path, scannedTo, ...merged, checkedAt: now };
+}
+
+// ─── A round ────────────────────────────────────────────────────────────────
+
+/** How a round of questions to one host went. */
+export type HostRoundOutcome =
+  /** At least one window was answered (or there was nothing to answer). */
+  | "answered"
+  /** The channel did not open in time, or every window's question failed. */
+  | "failed"
+  /** The host's daemon cannot name chats: do not ask this connection again. */
+  | "unsupported"
+  /** A sign-out happened meanwhile: everything learnt was dropped. */
+  | "dropped";
+
+/**
+ * Ask one host about its windows on one channel, then let it go. One
+ * window's answer failing leaves its last name in place. Answers are stored
+ * once, at the end of the round, and only if no sign-out happened meanwhile.
+ * `open` rejects when the channel does not open.
+ */
+export async function askHostForChatTitles(
+  open: () => Promise<{ client: TitleClient; close(): void }>,
+  windows: ReadonlyArray<Pick<Session, "id" | "cwd" | "agent_session_id">>,
+  store: ChatTitleStore = chatTitles,
+): Promise<HostRoundOutcome> {
+  const generation = store.generation;
+  let channel: { client: TitleClient; close(): void };
+  try {
+    channel = await open();
+  } catch {
+    return "failed";
+  }
+  try {
+    if (!canReadChatTitles(channel.client)) return "unsupported";
+    const answers: Array<[string, ChatTitleRecord | null]> = [];
+    let failures = 0;
+    for (const session of windows) {
+      if (store.generation !== generation) return "dropped";
+      try {
+        const next = await refreshChatTitle(channel.client, session, store.get(session.id));
+        if (next !== undefined) answers.push([session.id, next]);
+      } catch {
+        failures += 1;
+      }
+    }
+    if (!store.setMany(answers, generation)) return "dropped";
+    return windows.length > 0 && failures === windows.length ? "failed" : "answered";
+  } finally {
+    channel.close();
+  }
+}
+
+/** When a host may be asked again after a round, and how many rounds in a row failed. */
+export interface HostRest {
+  failures: number;
+  until: number;
+}
+
+/**
+ * The rest a host is owed after a round: none after an answer; after a
+ * failure, twice the usual gap, doubling with each failure in a row up to
+ * `MAX_HOST_REST_MS`.
+ */
+export function hostRestAfter(
+  outcome: HostRoundOutcome,
+  previous: HostRest | undefined,
+  now: number,
+): HostRest | undefined {
+  if (outcome === "dropped") return previous;
+  if (outcome !== "failed") return undefined;
+  const failures = (previous?.failures ?? 0) + 1;
+  return { failures, until: now + Math.min(MIN_GAP_MS * 2 ** failures, MAX_HOST_REST_MS) };
 }

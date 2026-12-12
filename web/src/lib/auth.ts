@@ -27,10 +27,15 @@ export function useAuth({ probe = "always" }: { probe?: "always" | "hinted" } = 
       try {
         const me = await auth.me();
         writeSignedInHint(true);
+        // Chat names are kept per account (`lib/chat-titles.ts`).
+        chatTitles.setAccount(me.user.id);
         return me;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           writeSignedInHint(false);
+          // Signed out, perhaps by the server: the chat names go with the
+          // session, as they do on `logout()`.
+          chatTitles.clear();
           return null;
         }
         throw err;

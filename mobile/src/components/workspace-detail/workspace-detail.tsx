@@ -32,7 +32,7 @@ import {
 } from "@/components/workspace-detail/workspace-detail-states";
 import { WorkspaceHeader } from "@/components/workspace-detail/workspace-header";
 import { WorkspaceFolderSheet } from "@/components/workspaces/workspace-folder-sheet";
-import { canAddTab, tabDisplayName, tabRenameChanges } from "@/data/layout/tabs";
+import { canAddTab, tabDisplayName, tabRenameChanges, tabRenameDraft } from "@/data/layout/tabs";
 import { canAddTile } from "@/data/layout/tiles";
 import { useWorkspaceDetail } from "@/data/queries/workspace-detail";
 import { sessionAgent } from "@/data/selectors/agent";
@@ -56,7 +56,7 @@ export interface WorkspaceDetailProps {
 
 type RenameTarget =
   | { kind: "workspace"; id: string; value: string }
-  | { kind: "tab"; id: string; value: string }
+  | { kind: "tab"; id: string; value: string; placeholder: string }
   | { kind: "session"; id: string; value: string };
 
 interface ConfirmationState {
@@ -585,10 +585,13 @@ export function WorkspaceDetail({
           onDelete={closeTab}
           onDismiss={() => setTabTarget(null)}
           onRename={(tab) =>
+            // The tab's stored name (empty for "Tab N"), never the label it
+            // shows, which may be a chat's name: that is only the placeholder.
             setRenameTarget({
               kind: "tab",
               id: tab.id,
-              value: tabDisplayName(tab, sessionsById, agents),
+              value: tabRenameDraft(tab),
+              placeholder: tabDisplayName(tab, sessionsById, agents),
             })
           }
           tabLabel={(tab) => tabDisplayName(tab, sessionsById, agents)}
@@ -619,18 +622,18 @@ export function WorkspaceDetail({
         <RenameDialog
           allowEmpty={renameTarget?.kind === "session"}
           initialValue={renameTarget?.value ?? ""}
+          {...(renameTarget?.kind === "tab" ? { placeholder: renameTarget.placeholder } : {})}
           loading={busy}
           maxLength={renameTarget?.kind === "tab" ? 64 : 128}
           onDismiss={() => setRenameTarget(null)}
           onSubmit={(value) => {
             if (!renameTarget) return;
             if (renameTarget.kind === "tab") {
-              // The field starts with the label shown, which for an unnamed
-              // tab may be a chat's name: submitted untouched, nothing is saved.
+              // The stored name submitted untouched saves nothing.
               const tab = workspace.layout.tabs.find(
                 (candidate) => candidate.id === renameTarget.id,
               );
-              if (!tab || !tabRenameChanges(tab, value, sessionsById, agents)) {
+              if (!tab || !tabRenameChanges(tab, value)) {
                 setRenameTarget(null);
                 return;
               }

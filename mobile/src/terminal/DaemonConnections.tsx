@@ -100,7 +100,7 @@ export function DaemonConnections({ accountId }: { accountId: string }) {
   });
   // Chat names come from each window's host over these connections, never
   // from the server (`data/chat-titles.ts`).
-  useChatTitleSync(new Map(hosts.map((host) => [host.id, host.host_public_key ?? ""])));
+  useChatTitleSync(new Map(hosts.map((host) => [host.id, host.host_public_key ?? ""])), accountId);
   return (
     <View pointerEvents="none" style={styles.container}>
       {hosts.map((host) => (

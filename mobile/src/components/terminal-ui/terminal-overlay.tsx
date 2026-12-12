@@ -54,7 +54,7 @@ import {
   type PendingLaunchDeliveryResult,
 } from "@/data/queries/launcher";
 import { identifyAgent, isShellCommand } from "@/data/selectors/agent";
-import { terminalScreenTitle } from "@/data/selectors/session";
+import { terminalScreenTitle, windowRenameDraft } from "@/data/selectors/session";
 import { useChatTitlesVersion } from "@/data/stores/chat-titles";
 import { DEFAULT_SESSION_UI, useSessionUiStore } from "@/data/stores/session-ui";
 import { DEVICE_NOT_TRUSTED_CODE, invalidateDeviceHostTrust } from "@/data/trust/device-trust";
@@ -592,6 +592,7 @@ export function TerminalOverlay({
         cwd={session.cwd}
         foregroundCommand={session.foreground_command}
         hostName={session.host_name ?? host.name}
+        ownName={windowRenameDraft(session)}
         onBack={onDismiss}
         onChangeFolder={() => setFolderVisible(true)}
         onCopyMode={enterSelection}

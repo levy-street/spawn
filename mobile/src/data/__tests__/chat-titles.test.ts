@@ -2,11 +2,15 @@ import {
   type ChatTitleRecord,
   cleanChatTitle,
   endOfLastLine,
+  hostRestAfter,
+  MAX_HOST_REST_MS,
+  MIN_GAP_MS,
   mergeTitleScans,
   refreshChatTitle,
   runsClaudeCode,
   scanChatTitleBytes,
   scanChatTitles,
+  TAIL_CHUNK_BYTES,
   type TitleClient,
 } from "@/data/chat-titles";
 import type { AgentTranscriptReport, HostRangeFile } from "@/terminal/transport/types";
@@ -37,6 +41,16 @@ describe("cleanChatTitle", () => {
     const cleaned = cleanChatTitle("x".repeat(500));
     expect(cleaned).toHaveLength(120);
     expect(cleaned?.endsWith("…")).toBe(true);
+  });
+
+  test("bidirectional overrides, zero-width and C1 characters read as spaces", () => {
+    expect(cleanChatTitle("a\u202eb\u200bc\u0085d\u2066e\ufefff")).toBe("a b c d e f");
+  });
+
+  test("cuts by code point, never through a surrogate pair", () => {
+    const cleaned = cleanChatTitle(`${"y".repeat(118)}\u{1F600}\u{1F600}\u{1F600}`) ?? "";
+    expect(Array.from(cleaned)).toHaveLength(120);
+    expect(cleaned).toBe(`${"y".repeat(118)}\u{1F600}…`);
   });
 
   test("is null for nothing", () => {
@@ -301,15 +315,28 @@ describe("refreshChatTitle", () => {
     expect(host.reads[0]?.offset).toBe(0);
   });
 
-  test("reads backward in steps until a /rename turns up", async () => {
+  test("a first look reads one chunk from the end and nothing before it", async () => {
     const filler = chatter("y".repeat(600 * 1024));
     const host = fakeHost(custom("Deep name") + filler + ai("Recent title"));
     const record = await refreshChatTitle(host.client, session, null, 1);
-    expect(record).toMatchObject({ custom: "Deep name", ai: "Recent title" });
-    expect(host.reads.length).toBe(2);
-    // Each step overlaps the one after it.
-    const [last, earlier] = host.reads;
-    expect(earlier && last && earlier.offset + earlier.length).toBeGreaterThan(last?.offset ?? 0);
+    expect(record).toMatchObject({ custom: null, ai: "Recent title" });
+    expect(host.reads).toEqual([
+      { offset: host.file.bytes.length - TAIL_CHUNK_BYTES, length: TAIL_CHUNK_BYTES },
+    ]);
+  });
+
+  test("a first look that finds no title still reads what is appended after it", async () => {
+    const start = ai("Before") + chatter("y".repeat(600 * 1024));
+    const host = fakeHost(start);
+    const first = await refreshChatTitle(host.client, session, null, 1);
+    const size = encoder.encode(start).length;
+    expect(first).toMatchObject({ custom: null, ai: null, scannedTo: size });
+    // The turn ends: Claude Code re-appends its title lines.
+    host.setText(start + ai("Fix login") + custom("login"));
+    host.reads.length = 0;
+    const second = await refreshChatTitle(host.client, session, first ?? null, 2);
+    expect(host.reads).toEqual([{ offset: size, length: host.file.bytes.length - size }]);
+    expect(second).toMatchObject({ custom: "login", ai: "Fix login" });
   });
 
   test("without a conversation id there is nothing to name", async () => {
@@ -333,4 +360,15 @@ describe("refreshChatTitle", () => {
     const host = fakeHost(ai("x"), { operations: ["agent.transcripts"] });
     await expect(refreshChatTitle(host.client, session, null)).resolves.toBeUndefined();
   });
+});
+
+test("a failing host rests twice as long each time, up to five minutes, until it answers", () => {
+  let rest = hostRestAfter("failed", undefined, 0);
+  expect(rest).toEqual({ failures: 1, until: 2 * MIN_GAP_MS });
+  rest = hostRestAfter("failed", rest, 0);
+  expect(rest?.until).toBe(4 * MIN_GAP_MS);
+  for (let n = 0; n < 10; n += 1) rest = hostRestAfter("failed", rest, 0);
+  expect(rest?.until).toBe(MAX_HOST_REST_MS);
+  expect(hostRestAfter("dropped", rest, 0)).toBe(rest);
+  expect(hostRestAfter("answered", rest, 0)).toBeUndefined();
 });

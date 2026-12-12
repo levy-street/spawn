@@ -178,6 +178,27 @@ export function terminalScreenTitle(
   return sessionOwnName(session) ?? chatTitleFor(session) ?? lastKnownTitle ?? "Terminal";
 }
 
+/**
+ * What a window's rename field starts with: the name someone gave it, never a
+ * title worked out for it (a chat's name, or a server-made "<host> - <folder>"
+ * name). The displayed title goes in as the placeholder, so a chat's name
+ * reaches the server only if someone types it. The browser does the same
+ * (web/src/lib/sessions.ts).
+ */
+export function windowRenameDraft(session: Pick<Session, "name" | "host_name">): string {
+  return sessionOwnName(session) ?? "";
+}
+
+/**
+ * The name the terminal screen's rename field saves, or null to save
+ * nothing: an empty field is no name there, and neither is the name the
+ * field started with.
+ */
+export function terminalRenameValue(draft: string, startedWith: string): string | null {
+  const name = draft.trim();
+  return name.length === 0 || name === startedWith.trim() ? null : name;
+}
+
 export function sessionTitleDetail(session: Session): string {
   return session.cwd;
 }

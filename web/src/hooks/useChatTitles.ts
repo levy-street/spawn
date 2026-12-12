@@ -5,15 +5,19 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useDaemonConnections } from "@/components/hosts/DaemonConnectionsProvider";
 import { type Session, sessions as sessionsApi } from "@/lib/api";
-import { chatTitles, refreshChatTitle, runsClaudeCode } from "@/lib/chat-titles";
+import { useAuth } from "@/lib/auth";
+import {
+  askHostForChatTitles,
+  chatTitles,
+  type HostRest,
+  hostRestAfter,
+  MAX_GAP_MS,
+  MIN_GAP_MS,
+  runsClaudeCode,
+} from "@/lib/chat-titles";
 import type { DaemonConnection } from "@/lib/daemon-connection";
 import { HostControlClient } from "@/lib/hostControl";
 
-/** A window is looked at again no sooner than this after the last look… */
-const MIN_GAP_MS = 15_000;
-/** …and no later than this while it runs Claude Code, which is how a
- *  `/rename` typed with nothing else changing is still noticed. */
-const MAX_GAP_MS = 60_000;
 const CONNECT_TIMEOUT_MS = 4_000;
 
 /**
@@ -36,27 +40,64 @@ function signature(session: Session): string {
   ].join("|");
 }
 
+function pageShown(): boolean {
+  return typeof document === "undefined" || document.visibilityState === "visible";
+}
+
 /**
  * Keep the chat names of every window running Claude Code current, from the
  * hosts they run on. Mounted once, by the app shell. Each host is asked on
  * one short-lived control channel of the device's shared connection, opened
  * for a round of questions and closed after it; a host without a ready
  * connection is skipped until it has one.
+ *
+ * It rests: nothing is asked while the page is hidden; a host that fails
+ * waits twice as long each time, up to five minutes; a host whose daemon
+ * cannot name chats is not asked again on the same connection. The names
+ * belong to the signed-in account (`chatTitles.setAccount`) and nothing is
+ * asked before it is known.
  */
 export function useChatTitleSync(): void {
   const sessionsQ = useQuery({ queryKey: ["sessions"], queryFn: () => sessionsApi.list() });
   const connections = useDaemonConnections();
+  const { user } = useAuth();
+  const accountId = user?.id ?? null;
   const looked = useRef(new Map<string, { signature: string; at: number }>());
   const busyHosts = useRef(new Set<string>());
+  const rests = useRef(new Map<string, HostRest>());
+  const unsupported = useRef(new WeakSet<DaemonConnection>());
   const [tick, setTick] = useState(0);
+  const [shown, setShown] = useState(pageShown);
 
+  // The names on this page are this account's; a different one starts empty.
   useEffect(() => {
-    const timer = setInterval(() => setTick((n) => n + 1), MIN_GAP_MS);
-    return () => clearInterval(timer);
+    if (accountId) chatTitles.setAccount(accountId);
+  }, [accountId]);
+
+  // Another tab signing out clears this tab's names too.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      chatTitles.noticeStorageChange(event.key, event.newValue);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `tick` is the clock that re-runs this.
   useEffect(() => {
+    const onVisibility = () => setShown(pageShown());
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!shown) return;
+    const timer = setInterval(() => setTick((n) => n + 1), MIN_GAP_MS);
+    return () => clearInterval(timer);
+  }, [shown]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `tick` is the clock that re-runs this, and `shown` coming back runs it at once.
+  useEffect(() => {
+    if (!shown || !accountId || chatTitles.accountId !== accountId) return;
     const now = Date.now();
     const due = new Map<string, Session[]>();
     for (const session of sessionsQ.data ?? []) {
@@ -73,34 +114,35 @@ export function useChatTitleSync(): void {
     for (const [hostId, windows] of due) {
       const connection = connections.get(hostId) ?? null;
       if (busyHosts.current.has(hostId) || connection?.getSnapshot().state !== "ready") continue;
+      if (unsupported.current.has(connection)) continue;
+      const rest = rests.current.get(hostId);
+      if (rest && rest.until > now) continue;
       for (const session of windows) {
         looked.current.set(session.id, { signature: signature(session), at: now });
       }
       busyHosts.current.add(hostId);
-      void askHost(hostId, connection, windows).finally(() => busyHosts.current.delete(hostId));
+      void askHostForChatTitles(() => openChannel(hostId, connection), windows)
+        .then((outcome) => {
+          if (outcome === "unsupported") unsupported.current.add(connection);
+          const next = hostRestAfter(outcome, rests.current.get(hostId), Date.now());
+          if (next) rests.current.set(hostId, next);
+          else rests.current.delete(hostId);
+        })
+        .finally(() => busyHosts.current.delete(hostId));
     }
-  }, [sessionsQ.data, connections, tick]);
+  }, [sessionsQ.data, connections, tick, shown, accountId]);
 }
 
-async function askHost(
+async function openChannel(
   hostId: string,
   connection: DaemonConnection,
-  windows: Session[],
-): Promise<void> {
+): Promise<{ client: HostControlClient; close(): void }> {
   const client = new HostControlClient(hostId, { sharedConnection: connection });
   try {
     await client.waitUntilReady(CONNECT_TIMEOUT_MS);
-    for (const session of windows) {
-      try {
-        const next = await refreshChatTitle(client, session, chatTitles.get(session.id));
-        if (next !== undefined) chatTitles.set(session.id, next);
-      } catch {
-        // One window's answer failing leaves its last name in place.
-      }
-    }
-  } catch {
-    // No channel this round; the next tick tries again.
-  } finally {
+  } catch (error) {
     client.close();
+    throw error;
   }
+  return { client, close: () => client.close() };
 }

@@ -10,7 +10,9 @@ import {
   sessionTitle,
   sessionUnseenAttention,
   terminalHasNewOutput,
+  terminalRenameValue,
   terminalScreenTitle,
+  windowRenameDraft,
 } from "@/data/selectors/session";
 import { chatTitles } from "@/data/stores/chat-titles";
 import type { Host, Session, TransportState } from "@/data/types/domain";
@@ -251,6 +253,7 @@ describe("chat names in titles", () => {
     session({ foreground_command: "claude", ...overrides });
 
   beforeEach(() => {
+    chatTitles.setAccount("acct-1");
     chatTitles.set("session-id", {
       conversationId: "4e0b4642-0972-40ac-9a18-61d542276b76",
       path: "/home/ada/.claude/projects/x/4e0b4642-0972-40ac-9a18-61d542276b76.jsonl",
@@ -276,5 +279,29 @@ describe("chat names in titles", () => {
     expect(terminalScreenTitle(claude(), "vim")).toBe("Fix the login flow");
     expect(terminalScreenTitle(claude({ foreground_command: "zsh" }), "vim")).toBe("vim");
     expect(terminalScreenTitle(claude({ foreground_command: "zsh" }), null)).toBe("Terminal");
+  });
+
+  it("starts a window's rename field from its own name, never a worked-out title", () => {
+    expect(windowRenameDraft(claude({ name: "Build" }))).toBe("Build");
+    expect(windowRenameDraft(claude())).toBe("");
+    expect(windowRenameDraft(claude({ name: "Mac - project" }))).toBe("");
+  });
+
+  it("a terminal rename field left alone saves nothing while the title changes", () => {
+    const window = claude({ name: null });
+    const draft = windowRenameDraft(window);
+    expect(terminalScreenTitle(window, null)).toBe("Fix the login flow");
+    chatTitles.set("session-id", {
+      conversationId: "4e0b4642-0972-40ac-9a18-61d542276b76",
+      path: "/p",
+      scannedTo: 2,
+      custom: "Renamed chat",
+      ai: null,
+      checkedAt: 2,
+    });
+    expect(terminalScreenTitle(window, null)).toBe("Renamed chat");
+    expect(terminalRenameValue(draft, draft)).toBeNull();
+    expect(terminalRenameValue(" Build ", "Build")).toBeNull();
+    expect(terminalRenameValue("Deploy", "Build")).toBe("Deploy");
   });
 });

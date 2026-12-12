@@ -19,31 +19,41 @@ import type {
  *
  * Both live in Claude Code's own record of the conversation on the host
  * (`custom-title` and `ai-title` lines in its `.jsonl`), which Claude Code
- * re-appends as the conversation grows. The daemon locates the file
+ * re-appends at the end of every turn. The daemon locates the file
  * (`agent.transcripts`) and this phone reads only its tail (`fs.read.range`),
  * then only the bytes added since. A chat name is conversation content: it
  * goes from the host to this phone and never to the server (docs/TRUST.md),
  * so it is never written into a session's `name`, a tab's name or a workspace
- * layout. It is kept on this phone (`data/stores/chat-titles.ts`) so a launch
- * shows it at once; signing out clears it.
+ * layout. It is kept on this phone under the signed-in account
+ * (`data/stores/chat-titles.ts`) so a launch shows it at once; signing out,
+ * or the server signing this phone out, clears it.
  *
  * The browser applies the same rules (web/src/lib/chat-titles.ts).
  */
 
 const CLAUDE_KIND = "claude-code";
 const RANGE_OP = "fs.read.range";
-/** One backward step through a conversation file. */
-const TAIL_CHUNK_BYTES = 512 * 1024;
-/** Each step re-reads this much of the one after it, so a title line cut by
- *  a step's edge is still read whole. Title lines are a few hundred bytes. */
-const CHUNK_OVERLAP_BYTES = 4 * 1024;
-/** How far back a first look goes for a `/rename`. Claude Code repeats its
- *  title lines every few hundred kilobytes, so this is generous. */
-const MAX_BACKWARD_BYTES = 4 * 1024 * 1024;
+/**
+ * All a first look reads: the end of the file. Claude Code re-appends its
+ * title lines (the `custom-title` beside the `ai-title` once a chat has been
+ * renamed) at the end of every turn, so a file at rest ends within a few tens
+ * of kilobytes of one. A first look that lands in a long turn may find none;
+ * the window keeps its usual title until the turn ends and the appended lines
+ * are read.
+ */
+export const TAIL_CHUNK_BYTES = 512 * 1024;
 /** More new bytes than this since the last look, and the tail is read afresh. */
 const MAX_APPEND_BYTES = 4 * 1024 * 1024;
 const MAX_TITLE_CHARS = 120;
 const REQUEST_TIMEOUT_MS = 8_000;
+
+/** A window is looked at again no sooner than this after the last look… */
+export const MIN_GAP_MS = 15_000;
+/** …and no later than this while it runs Claude Code, which is how a
+ *  `/rename` typed with nothing else changing is still noticed. */
+export const MAX_GAP_MS = 60_000;
+/** The longest a host that keeps failing is left alone. */
+export const MAX_HOST_REST_MS = 5 * 60_000;
 
 /** What this phone last learnt about one window's conversation. */
 export interface ChatTitleRecord {
@@ -71,15 +81,14 @@ export function shownChatTitle(record: TitleScan | null | undefined): string | n
 /** One line, trimmed and bounded, or null when nothing is left. */
 export function cleanChatTitle(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  // A title carrying terminal control bytes must not reach the screen as-is.
-  let spaced = "";
-  for (const char of value) {
-    const code = char.charCodeAt(0);
-    spaced += code < 0x20 || code === 0x7f ? " " : char;
-  }
+  // Control characters (C0 and C1: an escape sequence in a title) and format
+  // characters (bidirectional overrides, zero-width marks) read as spaces.
+  const spaced = value.replace(/[\p{Cc}\p{Cf}]/gu, " ");
   const flat = spaced.replace(/\s+/g, " ").trim();
   if (!flat) return null;
-  return flat.length > MAX_TITLE_CHARS ? `${flat.slice(0, MAX_TITLE_CHARS - 1)}…` : flat;
+  // Cut by code point, so a character outside the BMP is never split.
+  const chars = Array.from(flat);
+  return chars.length > MAX_TITLE_CHARS ? `${chars.slice(0, MAX_TITLE_CHARS - 1).join("")}…` : flat;
 }
 
 /**
@@ -192,34 +201,34 @@ async function readBytes(
   return collectHostStream(range.stream);
 }
 
-/** Read back from the end of the file until a `/rename` turns up. */
-async function scanFromEnd(
+/** Whether a host's daemon can name chats at all. */
+export function canReadChatTitles(client: TitleClient): boolean {
+  return (
+    typeof client.agentTranscripts === "function" &&
+    client.hasCapability(AGENT_TRANSCRIPTS_OP) &&
+    client.hasCapability(RANGE_OP)
+  );
+}
+
+/** Read the last `TAIL_CHUNK_BYTES` of the file, and nothing before them. */
+async function scanTail(
   client: TitleClient,
   path: string,
   size: number,
 ): Promise<{ scan: TitleScan; scannedTo: number }> {
-  let scan: TitleScan = { custom: null, ai: null };
-  let scannedTo = 0;
-  let end = size;
-  while (end > 0 && size - end < MAX_BACKWARD_BYTES) {
-    const start = Math.max(0, end - TAIL_CHUNK_BYTES);
-    const readEnd = Math.min(size, end + CHUNK_OVERLAP_BYTES);
-    const bytes = await readBytes(client, path, start, readEnd - start);
-    if (end === size) {
-      const whole = endOfLastLine(bytes);
-      scannedTo = whole === -1 ? start : start + whole;
-    }
-    scan = mergeTitleScans(scanChatTitleBytes(bytes), scan);
-    if (scan.custom) break;
-    end = start;
-  }
-  return { scan, scannedTo };
+  const start = Math.max(0, size - TAIL_CHUNK_BYTES);
+  const bytes = await readBytes(client, path, start, size - start);
+  const whole = endOfLastLine(bytes);
+  if (whole === -1) return { scan: { custom: null, ai: null }, scannedTo: start };
+  return { scan: scanChatTitleBytes(bytes.subarray(0, whole)), scannedTo: start + whole };
 }
 
 /**
  * Look up one window's chat name on its host. Resolves to the new record,
  * null when the window has no conversation to name, or undefined when the
- * host could not say — the caller then keeps what it had.
+ * host could not say — the caller then keeps what it had. A record with no
+ * name yet still says how far the file was read, so the next look reads only
+ * what was appended after it.
  */
 export async function refreshChatTitle(
   client: TitleClient,
@@ -228,9 +237,7 @@ export async function refreshChatTitle(
   now: number = Date.now(),
 ): Promise<ChatTitleRecord | null | undefined> {
   const locate = client.agentTranscripts?.bind(client);
-  if (!locate || !client.hasCapability(AGENT_TRANSCRIPTS_OP) || !client.hasCapability(RANGE_OP)) {
-    return undefined;
-  }
+  if (!locate || !canReadChatTitles(client)) return undefined;
   // The live conversation first: `/resume` or `/clear` moves a window to
   // another one without telling the server.
   let conversationId: string | null = null;
@@ -283,6 +290,42 @@ export async function refreshChatTitle(
       checkedAt: now,
     };
   }
-  const { scan, scannedTo } = await scanFromEnd(client, file.path, file.size);
-  return { conversationId, path: file.path, scannedTo, ...scan, checkedAt: now };
+  const { scan, scannedTo } = await scanTail(client, file.path, file.size);
+  // Too much appended to read it all: the names already known for this
+  // conversation stand unless the tail has newer ones.
+  const merged = same ? mergeTitleScans(previous, scan) : scan;
+  return { conversationId, path: file.path, scannedTo, ...merged, checkedAt: now };
+}
+
+/** How a round of questions to one host went. */
+export type HostRoundOutcome =
+  /** At least one window was answered (or there was nothing to answer). */
+  | "answered"
+  /** The channel did not open in time, or every window's question failed. */
+  | "failed"
+  /** The host's daemon cannot name chats: do not ask this connection again. */
+  | "unsupported"
+  /** A sign-out happened meanwhile: everything learnt was dropped. */
+  | "dropped";
+
+/** When a host may be asked again after a round, and how many rounds in a row failed. */
+export interface HostRest {
+  failures: number;
+  until: number;
+}
+
+/**
+ * The rest a host is owed after a round: none after an answer; after a
+ * failure, twice the usual gap, doubling with each failure in a row up to
+ * `MAX_HOST_REST_MS`. The browser rests its hosts the same way.
+ */
+export function hostRestAfter(
+  outcome: HostRoundOutcome,
+  previous: HostRest | undefined,
+  now: number,
+): HostRest | undefined {
+  if (outcome === "dropped") return previous;
+  if (outcome !== "failed") return undefined;
+  const failures = (previous?.failures ?? 0) + 1;
+  return { failures, until: now + Math.min(MIN_GAP_MS * 2 ** failures, MAX_HOST_REST_MS) };
 }

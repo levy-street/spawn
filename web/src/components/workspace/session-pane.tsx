@@ -45,7 +45,14 @@ import { askWindowHost } from "@/lib/conversation-inspect";
 import { highlightStore, useHighlightedSession } from "@/lib/highlight-store";
 import { isRestartConflict } from "@/lib/lost-session-restart";
 import { toggleSessionMuted, useSessionMuted } from "@/lib/notify-prefs";
-import { paneTitle, sessionAtShell, sessionTitle, sessionTitleDetail } from "@/lib/sessions";
+import {
+  paneTitle,
+  sessionAtShell,
+  sessionTitle,
+  sessionTitleDetail,
+  windowRenameDraft,
+  windowRenameRequest,
+} from "@/lib/sessions";
 import { cn } from "@/lib/utils";
 import { shellQuote } from "./agent-command";
 import { restartSessionAgent } from "./agent-restart";
@@ -273,10 +280,10 @@ export function SessionPane({
 
   const submitRename = () => {
     if (!session) return;
-    const next = draftName.trim() || null;
-    // Leaving the field holding the title it showed changes nothing, so a
-    // chat's name (`lib/chat-titles.ts`) never reaches the server by a click.
-    if (next === session.name || next === title) {
+    // The field starts with the window's own name, never its displayed title,
+    // so a chat's name (`lib/chat-titles.ts`) reaches the server only typed.
+    const next = windowRenameRequest(session, draftName);
+    if (next === undefined) {
       setEditingName(false);
       return;
     }
@@ -418,6 +425,7 @@ export function SessionPane({
             autoFocus
             aria-label="Session name"
             value={draftName}
+            placeholder={title}
             disabled={renameM.isPending}
             onChange={(event) => setDraftName(event.target.value)}
             onBlur={submitRename}
@@ -495,7 +503,7 @@ export function SessionPane({
           {session && (
             <DropdownMenuItem
               onSelect={() => {
-                setDraftName(session.name ?? title);
+                setDraftName(windowRenameDraft(session));
                 setEditingName(true);
               }}
             >

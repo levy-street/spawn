@@ -71,18 +71,23 @@ export function tabDisplayName(
 }
 
 /**
- * Whether a rename typed into the tab's field changes anything. The field
- * starts with the label shown, which for an unnamed tab may be a chat's
- * name: submitting it untouched must never save that name to the layout.
+ * What a tab's rename field starts with: its stored name, or nothing when it
+ * has none of its own ("Tab N", which is drawn as its window's title). The
+ * label goes in as the placeholder, so a chat's name reaches the stored
+ * layout only if someone types it. The browser does the same
+ * (web/src/lib/sessions.ts).
  */
-export function tabRenameChanges(
-  tab: Pick<WorkspaceTab, "name" | "layout">,
-  value: string,
-  sessionsById: ReadonlyMap<string, Session>,
-  agents: readonly AgentDef[] = [],
-): boolean {
+export function tabRenameDraft(tab: Pick<WorkspaceTab, "name">): string {
+  return isDefaultTabName(tab.name) ? "" : tab.name;
+}
+
+/**
+ * Whether a rename typed into the tab's field changes anything: an empty
+ * field keeps the tab's name, and so does its stored name.
+ */
+export function tabRenameChanges(tab: Pick<WorkspaceTab, "name">, value: string): boolean {
   const name = value.trim();
-  return name.length > 0 && name !== tab.name && name !== tabDisplayName(tab, sessionsById, agents);
+  return name.length > 0 && name !== tab.name;
 }
 
 export function addTab(

@@ -51,7 +51,12 @@ import { cachedListItem } from "@/lib/cached-list-item";
 import { askWindowHost } from "@/lib/conversation-inspect";
 import { remove as removeTile } from "@/lib/grid";
 import { isRestartConflict } from "@/lib/lost-session-restart";
-import { sessionAtShell, sessionTitle } from "@/lib/sessions";
+import {
+  sessionAtShell,
+  sessionTitle,
+  windowRenameDraft,
+  windowRenameRequest,
+} from "@/lib/sessions";
 import { type LayoutV3, tabOfSession, withTabTiles } from "@/lib/tabs";
 import { cn } from "@/lib/utils";
 
@@ -268,10 +273,10 @@ export function SessionView({ sessionId }: { sessionId: string }) {
 
   const submitRename = () => {
     if (!session) return;
-    const next = draftName.trim() || null;
-    // Leaving the field holding the title it showed changes nothing, so a
-    // chat's name (`lib/chat-titles.ts`) never reaches the server by a click.
-    if (next === session.name || next === title) {
+    // The field starts with the window's own name, never its displayed title,
+    // so a chat's name (`lib/chat-titles.ts`) reaches the server only typed.
+    const next = windowRenameRequest(session, draftName);
+    if (next === undefined) {
       setEditingName(false);
       return;
     }
@@ -319,6 +324,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
             autoFocus
             aria-label="Session name"
             value={draftName}
+            placeholder={title}
             disabled={renameM.isPending}
             onChange={(event) => setDraftName(event.target.value)}
             onBlur={submitRename}
@@ -378,7 +384,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
         >
           <DropdownMenuItem
             onSelect={() => {
-              setDraftName(session.name ?? title);
+              setDraftName(windowRenameDraft(session));
               setEditingName(true);
             }}
           >

@@ -1,21 +1,29 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
-import { refreshChatTitle, runsClaudeCode, type TitleClient } from "@/data/chat-titles";
+import {
+  type ChatTitleRecord,
+  canReadChatTitles,
+  type HostRest,
+  type HostRoundOutcome,
+  hostRestAfter,
+  MAX_GAP_MS,
+  MIN_GAP_MS,
+  refreshChatTitle,
+  runsClaudeCode,
+  type TitleClient,
+} from "@/data/chat-titles";
 import { type ChatTitleStore, chatTitles } from "@/data/stores/chat-titles";
 import { useConnectionStore } from "@/data/stores/connection";
 import type { Session } from "@/data/types/domain";
 import { useAppActive } from "@/lib/app-active";
 import {
+  currentHostConnection,
   type InspectedHost,
   openHostQuestionChannel,
 } from "@/terminal/transport/inspect-conversation";
 
-/** A window is looked at again no sooner than this after the last look… */
-export const MIN_GAP_MS = 15_000;
-/** …and no later than this while it runs Claude Code, which is how a
- *  `/rename` typed with nothing else changing is still noticed. */
-export const MAX_GAP_MS = 60_000;
+export { MAX_GAP_MS, MIN_GAP_MS };
 
 export interface LookedAt {
   signature: string;
@@ -84,28 +92,34 @@ export function knownSessions(queryClient: QueryClient): Session[] {
 
 /**
  * Ask one host about its windows on one channel, then let it go. One
- * window's answer failing leaves its last name in place. A sign-out while
- * this runs (`store.generation` moving on) keeps anything learnt after it out
- * of the store.
+ * window's answer failing leaves its last name in place. Answers are stored
+ * once, at the end of the round, and only if no sign-out happened meanwhile
+ * (`store.generation` moving on). `open` resolves to null when no channel
+ * opens.
  */
 export async function askHostForChatTitles(
   open: () => Promise<{ transport: TitleClient; close(): void } | null>,
   windows: readonly Session[],
   store: ChatTitleStore = chatTitles,
-): Promise<void> {
+): Promise<HostRoundOutcome> {
   const generation = store.generation;
   const channel = await open().catch(() => null);
-  if (!channel) return;
+  if (!channel) return "failed";
   try {
+    if (!canReadChatTitles(channel.transport)) return "unsupported";
+    const answers: Array<[string, ChatTitleRecord | null]> = [];
+    let failures = 0;
     for (const session of windows) {
-      if (store.generation !== generation) return;
+      if (store.generation !== generation) return "dropped";
       try {
         const next = await refreshChatTitle(channel.transport, session, store.get(session.id));
-        if (next !== undefined && store.generation === generation) store.set(session.id, next);
+        if (next !== undefined) answers.push([session.id, next]);
       } catch {
-        // The next round tries again.
+        failures += 1;
       }
     }
+    if (!store.setMany(answers, generation)) return "dropped";
+    return windows.length > 0 && failures === windows.length ? "failed" : "answered";
   } finally {
     channel.close();
   }
@@ -117,10 +131,13 @@ export async function askHostForChatTitles(
  * (`DaemonConnections`). Each host is asked on one short-lived consumer
  * channel of its retained connection, opened for a round of questions and
  * closed after it; a host without a ready connection is skipped until it has
- * one, and nothing is asked while the app is in the background. The names go
- * only into this phone's store, never to the server.
+ * one, and nothing is asked while the app is in the background. A host that
+ * fails waits twice as long each time, up to five minutes; a host whose
+ * daemon cannot name chats is not asked again on the same connection. The
+ * names go only into this phone's store, kept for `accountId`, never to the
+ * server.
  */
-export function useChatTitleSync(hosts: ReadonlyMap<string, string>): void {
+export function useChatTitleSync(hosts: ReadonlyMap<string, string>, accountId: string): void {
   const queryClient = useQueryClient();
   const active = useAppActive();
   const hostTransports = useConnectionStore((state) => state.hostTransports);
@@ -128,7 +145,14 @@ export function useChatTitleSync(hosts: ReadonlyMap<string, string>): void {
   hostKeys.current = hosts;
   const looked = useRef(new Map<string, LookedAt>());
   const busyHosts = useRef(new Set<string>());
+  const rests = useRef(new Map<string, HostRest>());
+  const unsupported = useRef(new WeakSet<object>());
   const [tick, setTick] = useState(0);
+
+  // The names on this phone are this account's; a different one starts empty.
+  useEffect(() => {
+    chatTitles.setAccount(accountId);
+  }, [accountId]);
 
   useEffect(() => {
     if (!active) return;
@@ -149,7 +173,7 @@ export function useChatTitleSync(hosts: ReadonlyMap<string, string>): void {
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `tick` is the clock that re-runs this.
   useEffect(() => {
-    if (!active) return;
+    if (!active || chatTitles.accountId !== accountId) return;
     const now = Date.now();
     const due = dueChatTitleWindows(knownSessions(queryClient), looked.current, now);
     for (const [hostId, windows] of due) {
@@ -157,14 +181,29 @@ export function useChatTitleSync(hosts: ReadonlyMap<string, string>): void {
       if (!publicKey || busyHosts.current.has(hostId) || hostTransports[hostId] !== "ready") {
         continue;
       }
+      const host: InspectedHost = { hostId, hostIdentityPublicKey: publicKey };
+      const known = currentHostConnection(host);
+      if (known && unsupported.current.has(known)) continue;
+      const rest = rests.current.get(hostId);
+      if (rest && rest.until > now) continue;
       for (const session of windows) {
         looked.current.set(session.id, { signature: chatTitleSignature(session), at: now });
       }
-      const host: InspectedHost = { hostId, hostIdentityPublicKey: publicKey };
       busyHosts.current.add(hostId);
-      void askHostForChatTitles(() => openHostQuestionChannel(host), windows).finally(() =>
-        busyHosts.current.delete(hostId),
-      );
+      let connection: object | null = null;
+      const open = async () => {
+        const channel = await openHostQuestionChannel(host);
+        connection = channel?.connection ?? null;
+        return channel;
+      };
+      void askHostForChatTitles(open, windows)
+        .then((outcome) => {
+          if (outcome === "unsupported" && connection) unsupported.current.add(connection);
+          const next = hostRestAfter(outcome, rests.current.get(hostId), Date.now());
+          if (next) rests.current.set(hostId, next);
+          else rests.current.delete(hostId);
+        })
+        .finally(() => busyHosts.current.delete(hostId));
     }
-  }, [active, hostTransports, queryClient, tick]);
+  }, [accountId, active, hostTransports, queryClient, tick]);
 }
