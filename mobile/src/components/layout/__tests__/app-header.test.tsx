@@ -1,7 +1,11 @@
 import { fireEvent, render } from "@testing-library/react-native";
 import { StyleSheet, View } from "react-native";
 
-import { AppHeader, AppHeaderLeadingProvider } from "@/components/layout/app-header";
+import {
+  AppHeader,
+  AppHeaderLeadingProvider,
+  appHeaderSideSlotWidth,
+} from "@/components/layout/app-header";
 import { ThemeProvider } from "@/theme";
 import { sizing } from "@/theme/sizing";
 
@@ -144,8 +148,36 @@ describe("AppHeader", () => {
       screen.getByTestId("app-header-trailing-slot").props["style"],
     );
 
-    expect(leading.width).toBe(sizing.appHeader.sideSlot);
-    expect(trailing.width).toBe(sizing.appHeader.sideSlot);
+    expect(leading.width).toBe(sizing.appHeader.actionTarget);
+    expect(trailing.width).toBe(sizing.appHeader.actionTarget);
+  });
+
+  it("sizes both side slots to the trailing row, so the title never runs under it", () => {
+    expect(appHeaderSideSlotWidth(0)).toBe(44);
+    expect(appHeaderSideSlotWidth(1)).toBe(44);
+    expect(appHeaderSideSlotWidth(2)).toBe(2 * 44 + 4);
+    expect(appHeaderSideSlotWidth(3)).toBe(3 * 44 + 2 * 4);
+  });
+
+  it("counts a declared accessory with the actions beside it", async () => {
+    const screen = await renderHeader(
+      <AppHeader
+        accessory={<View testID="orb" />}
+        actions={[{ accessibilityLabel: "Terminal actions", icon: "Ellipsis", onPress: jest.fn() }]}
+        onBack={jest.fn()}
+        title="A long terminal name"
+      />,
+    );
+
+    const leading = StyleSheet.flatten(
+      screen.getByTestId("app-header-leading-slot").props["style"],
+    );
+    const trailing = StyleSheet.flatten(
+      screen.getByTestId("app-header-trailing-slot").props["style"],
+    );
+
+    expect(trailing.width).toBe(92);
+    expect(leading.width).toBe(trailing.width);
   });
 
   it("keeps the back and trailing action targets square", async () => {

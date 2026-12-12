@@ -6,7 +6,12 @@ import { Icon } from "@/components/ui/icon";
 import { Menu, type MenuEntry } from "@/components/ui/menu";
 import { useToast } from "@/components/ui/toast";
 import { useSetSessionFlag } from "@/data/queries/terminal";
-import { SESSION_FLAG_LABEL, SESSION_FLAGS, type SessionFlag } from "@/data/selectors/session";
+import {
+  SESSION_FLAG_LABEL,
+  SESSION_FLAG_MARKED_LABEL,
+  SESSION_FLAGS,
+  type SessionFlag,
+} from "@/data/selectors/session";
 import type { Session } from "@/data/types/domain";
 import { type Colors, useTheme } from "@/theme";
 import { sizing } from "@/theme/sizing";
@@ -74,7 +79,7 @@ export function SessionFlagOrb({
   const [menuVisible, setMenuVisible] = useState(false);
   // Show the choice at once; the server's answer replaces it.
   const flag = setFlag.isPending ? (setFlag.variables ?? null) : session.flag;
-  const label = flag ? `Marked ${SESSION_FLAG_LABEL[flag].toLowerCase()}` : "Not marked";
+  const label = flag ? SESSION_FLAG_MARKED_LABEL[flag] : "Not marked";
 
   const showMenu = (visible: boolean): void => {
     setMenuVisible(visible);

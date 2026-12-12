@@ -289,6 +289,17 @@ it("parses a session status this app has never seen", () => {
   expect(SessionOutSchema.parse({ ...session, status: "moving" }).status).toBe("moving");
 });
 
+it("reads a mark this app does not know as unmarked without failing the session list", () => {
+  const { flag: _omitted, ...older } = session;
+  const list = SessionOutSchema.array().parse([
+    { ...session, flag: "urgent" },
+    { ...session, flag: "on-fire" },
+    { ...session, flag: 3 },
+    older,
+  ]);
+  expect(list.map((item) => item.flag)).toEqual(["urgent", null, null, null]);
+});
+
 it("preserves optional versus explicit-null workspace patch fields", () => {
   expect(WorkspacePatchSchema.parse({})).toEqual({});
   expect(WorkspacePatchSchema.parse({ icon: null, host_id: null, cwd: null })).toEqual({

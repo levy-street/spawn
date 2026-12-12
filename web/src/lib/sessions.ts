@@ -168,6 +168,13 @@ export const SESSION_FLAG_LABEL: Record<SessionFlag, string> = {
   urgent: "Urgent",
 };
 
+/** What a window's orb says about the mark on it, in a sentence. */
+export const SESSION_FLAG_MARKED_LABEL: Record<SessionFlag, string> = {
+  fine: "Marked fine",
+  attention: "Marked as needing attention",
+  urgent: "Marked urgent",
+};
+
 /**
  * The most pressing mark among some windows, for the tab and the sidebar to
  * carry. Only the marks that ask for something travel: a window marked fine

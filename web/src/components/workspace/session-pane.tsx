@@ -473,7 +473,15 @@ export function SessionPane({
             }}
           />
         )}
-        {session && <SessionFlagOrb session={session} onError={onError} />}
+        {session && (
+          <SessionFlagOrb
+            session={session}
+            onError={onError}
+            // A pane at its narrowest has no room for an empty ring beside its
+            // name and close button; a marked pane keeps its dot.
+            inPaneHeader
+          />
+        )}
         <DropdownMenu
           align="end"
           renderTrigger={(props) => (

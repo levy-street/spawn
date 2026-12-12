@@ -189,6 +189,16 @@ describe("parsing what a newer server sends", () => {
       expect(SessionSchema.parse(session(status)).status).toBe(status);
   });
 
+  test("an unknown mark reads as unmarked instead of failing the list", () => {
+    const list = SessionSchema.array().parse([
+      { ...session("running"), flag: "urgent" },
+      { ...session("running"), flag: "on-fire" },
+      { ...session("running"), flag: 3 },
+      session("running"),
+    ]);
+    expect(list.map((item) => item.flag)).toEqual(["urgent", null, null, null]);
+  });
+
   test("a session status that is not text is still refused", () => {
     expect(() => SessionSchema.parse(session(7 as unknown as string))).toThrow();
   });

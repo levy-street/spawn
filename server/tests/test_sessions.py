@@ -631,6 +631,13 @@ async def test_session_flag_is_the_owners_mark_and_fine_also_marks_it_seen(clien
     r = await client.patch(url, json={"flag": "red"}, headers=auth)
     assert r.status_code == 422
 
+    # A refused mark takes the rest of the request down with it.
+    r = await client.patch(url, json={"name": "y", "flag": "bogus"}, headers=auth)
+    assert r.status_code == 422
+    r = await client.get(url, headers=auth)
+    assert r.json()["name"] == "build"
+    assert r.json()["flag"] is None
+
 
 async def test_session_restart_dispatches_shell_respawn(client):
     token = await _signup(client, "session-restart@example.com")
@@ -649,10 +656,14 @@ async def test_session_restart_dispatches_shell_respawn(client):
     fake_ws = _FakeWS()
     daemon = DaemonConn(host_id=host_id, user_id="user", websocket=fake_ws)  # type: ignore[arg-type]
     await broker.register_daemon(daemon)
+    r = await client.patch(f"/api/sessions/{session_id}", json={"flag": "urgent"}, headers=auth)
+    assert r.status_code == 200, r.text
 
     r = await client.post(f"/api/sessions/{session_id}/restart", headers=auth)
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "starting"
+    # The owner's mark is on the window, not on the process: it outlives one.
+    assert r.json()["flag"] == "urgent"
     # A restarted session is a fresh shell; the stale foreground label clears.
     assert r.json()["foreground_command"] is None
     sent = json.loads(fake_ws.sent_text[-1])
@@ -1062,6 +1073,10 @@ async def test_session_move_rebinds_the_window_then_kills_there_and_restarts_her
     await broker.register_daemon(mac_daemon)
     await broker.attach_session_to_daemon(session_id, dream_daemon)
     try:
+        r = await client.patch(
+            f"/api/sessions/{session_id}", json={"flag": "attention"}, headers=auth
+        )
+        assert r.status_code == 200, r.text
         r = await client.post(
             f"/api/sessions/{session_id}/move",
             json={
@@ -1074,6 +1089,8 @@ async def test_session_move_rebinds_the_window_then_kills_there_and_restarts_her
         )
         assert r.status_code == 200, r.text
         moved = r.json()
+        # The mark is the owner's, on the window, so it travels with it.
+        assert moved["flag"] == "attention"
 
         # The same window: id, name, agent kept; the place and the
         # conversation are new, and the incarnation starts from nothing.

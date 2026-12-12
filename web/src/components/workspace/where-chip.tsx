@@ -44,7 +44,9 @@ export function WhereChip({
   const status = live?.label ?? `${hostName} is unknown`;
 
   return (
-    <span ref={anchorRef} className="inline-flex min-w-0 shrink">
+    // Below 200 px the bar has nothing left to share: the chip would be a
+    // sliver too thin to read or press, and its gap is better spent on the name.
+    <span ref={anchorRef} className="inline-flex min-w-0 shrink @max-[200px]/pane-header:hidden">
       <CascadeMenu
         // The panel's own title names the menu and the phone's sheet alike;
         // the same words as the phone app's "Where this runs" sheet.

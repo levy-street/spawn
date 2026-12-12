@@ -4,12 +4,18 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, X } from "lucide-react";
 
 import {
+  DROPDOWN_ITEM_CLASS,
   DropdownMenu,
   DropdownMenuItem,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { type Session, sessions } from "@/lib/api";
-import { SESSION_FLAG_LABEL, SESSION_FLAGS, type SessionFlag } from "@/lib/sessions";
+import {
+  SESSION_FLAG_LABEL,
+  SESSION_FLAG_MARKED_LABEL,
+  SESSION_FLAGS,
+  type SessionFlag,
+} from "@/lib/sessions";
 import { cn } from "@/lib/utils";
 
 /**
@@ -56,9 +62,16 @@ export function flagSummaryLabel(flag: Exclude<SessionFlag, "fine">): string {
 export function SessionFlagOrb({
   session,
   onError,
+  inPaneHeader = false,
 }: {
   session: Session;
   onError?: (message: string | null) => void;
+  /**
+   * On a grid pane's header (`@container/pane-header`). A pane at its
+   * narrowest has about 130 to 170 px for the whole bar, so below 240 px the
+   * empty ring stands down for the name and a mark shrinks to its dot.
+   */
+  inPaneHeader?: boolean;
 }) {
   const queryClient = useQueryClient();
   const flagM = useMutation({
@@ -74,18 +87,26 @@ export function SessionFlagOrb({
   });
   // Show the choice at once; the server's answer replaces it.
   const flag = flagM.isPending ? (flagM.variables ?? null) : session.flag;
-  const label = flag ? `Marked ${SESSION_FLAG_LABEL[flag].toLowerCase()}` : "Not marked";
+  const label = flag ? SESSION_FLAG_MARKED_LABEL[flag] : "Not marked";
 
   return (
     <DropdownMenu
       align="end"
+      className={cn(
+        "shrink-0",
+        inPaneHeader &&
+          (flag ? "@max-[240px]/pane-header:-mx-1" : "@max-[240px]/pane-header:hidden"),
+      )}
       renderTrigger={(props) => (
         <button
           {...props}
           type="button"
           aria-label={`${label}. Change mark`}
           title={`${label} · Mark this window`}
-          className="group/orb grid size-7 shrink-0 place-items-center rounded-md transition-colors hover:bg-accent"
+          className={cn(
+            "group/orb grid size-7 shrink-0 place-items-center rounded-md transition-colors hover:bg-accent",
+            inPaneHeader && "@max-[240px]/pane-header:w-4",
+          )}
         >
           {flag ? (
             <FlagDot flag={flag} className="size-2.5" />
@@ -98,14 +119,24 @@ export function SessionFlagOrb({
         </button>
       )}
     >
+      {/* One of three, so radios: the shared item only draws checkboxes, and
+          its row shape is exported for an item like this. The menu closes on
+          any click inside it. */}
       {SESSION_FLAGS.map((option) => (
-        <DropdownMenuItem key={option} onSelect={() => flagM.mutate(option)}>
+        <button
+          key={option}
+          type="button"
+          role="menuitemradio"
+          aria-checked={flag === option}
+          onClick={() => flagM.mutate(option)}
+          className={DROPDOWN_ITEM_CLASS}
+        >
           <span className="grid size-4 place-items-center" aria-hidden>
             <FlagDot flag={option} className="size-2.5" />
           </span>
           {SESSION_FLAG_LABEL[option]}
-          {flag === option && <Check className="ml-auto size-4" aria-label="Current mark" />}
-        </DropdownMenuItem>
+          {flag === option && <Check className="ml-auto size-4" aria-hidden />}
+        </button>
       ))}
       {flag && (
         <>
