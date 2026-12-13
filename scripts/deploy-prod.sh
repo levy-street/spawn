@@ -740,6 +740,7 @@ fi
 # live, without a restart.
 release_probe_env="$(
   quote_env SPAWN_DEPLOY_PATH "$remote_path"
+  quote_env SPAWN_DEPLOY_TARGET_COMMIT "$target_commit"
   quote_env SPAWN_DEPLOY_WEB_ORIGIN "$web_origin"
   quote_env SPAWN_DEPLOY_PUBLIC_ORIGIN "$public_origin"
   quote_env SPAWN_DEPLOY_SMOKE_ATTEMPTS "$smoke_attempts"
@@ -752,7 +753,11 @@ command -v curl >/dev/null 2>&1 || {
   exit 1
 }
 origin="${SPAWN_DEPLOY_WEB_ORIGIN:-}"
-if [[ "$(git config --local --default '' --get spawn.httpActive)" == "$(git rev-parse HEAD)" ]]; then
+[[ "$(git rev-parse --verify HEAD)" == "$SPAWN_DEPLOY_TARGET_COMMIT" ]] || {
+  echo 'remote release proof: checkout no longer matches the accepted revision' >&2
+  exit 1
+}
+if [[ "$(git config --local --default '' --get spawn.httpActive)" == "$SPAWN_DEPLOY_TARGET_COMMIT" ]]; then
   # The public route is now served by the accepted release's HTTP mount.
   origin="$SPAWN_DEPLOY_PUBLIC_ORIGIN"
 fi
