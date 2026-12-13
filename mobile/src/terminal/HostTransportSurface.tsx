@@ -150,6 +150,9 @@ function HostTransportInstance({
       // connection before foreground reopening even if its timer never ran.
       if (backgroundDeadline !== null && Date.now() >= backgroundDeadline) retireBackground();
       backgroundDeadline = null;
+      // Its document lost while the app was away and not loaded since: the
+      // connection is prepared as at mount, and opens when the reload loads.
+      if (retiredForBackground.current && !workerLoaded.current) rootTransport.prepare?.();
       if (!retiredForBackground.current || !workerLoaded.current) return;
       retiredForBackground.current = false;
       openTransport();
@@ -208,6 +211,8 @@ function HostTransportInstance({
         workerLoaded.current = true;
         if (AppState.currentState === "active") {
           bridge.setReady(sendToWorker, true);
+          // Opened now: the next background retires it as usual.
+          retiredForBackground.current = false;
           openTransport();
         } else {
           // An approval retry may already be awaiting this document. Retire it
@@ -222,6 +227,12 @@ function HostTransportInstance({
         rootTransport.close();
         bridge.setReady(sendToWorker, false);
         webViewRef.current?.reload();
+        // The reload is a first load again: the connection is prepared as at
+        // mount, so a document that never loads fails after a minute rather
+        // than leaving nothing to happen. Behind the app it waits for the
+        // return, as a retired connection does.
+        if (AppState.currentState === "active") rootTransport.prepare?.();
+        else retiredForBackground.current = true;
       }}
     />
   );

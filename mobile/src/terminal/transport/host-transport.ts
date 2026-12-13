@@ -535,7 +535,13 @@ class WebViewHostTransport implements StreamingHostTransport {
       });
       this.#workerStarted = true;
       this.#armConnectWatchdog();
-      if (this.#cachedConfig && this.#state === "signalling") this.#startPeer(this.#cachedConfig);
+      // The cached settings start the peer only on a signalling socket that is
+      // open now. On one still opening (every return from the background
+      // opens a new one) the worker's offer would be sent into a socket that
+      // cannot carry it and lost, with nothing to try again before the connect
+      // limit; the server's `rtc.config` on that socket starts the peer instead.
+      if (this.#cachedConfig && this.#state === "signalling" && this.#signal?.state === "open")
+        this.#startPeer(this.#cachedConfig);
     } catch (error) {
       if (this.#opening !== opening) return opening;
       this.#fail(
@@ -1583,7 +1589,17 @@ class WebViewHostTransport implements StreamingHostTransport {
           if (this.parent) this.#consumerChannelLost();
           else this.#scheduleReconnect();
         } else if (message.state === "ready" && this.#rotating) this.#finishRotation();
-        else this.#setState(message.state);
+        else if (message.state === "connecting" && !this.parent && this.#state === "ready") {
+          // The ready peer dropped and the worker is restarting it on its own
+          // timers, which a suspended web view may never run. A peer that is
+          // not ready again within the connect limit gets the reconnect any
+          // failed attempt gets. Ready, a reconnect and closing clear it. Only
+          // the root: a host tool's channel never reports this, and its
+          // rotation keeps it ready. Native's own replacements leave ready
+          // before the worker speaks and arm the limit themselves.
+          this.#setState("connecting");
+          this.#armConnectWatchdog(false);
+        } else this.#setState(message.state);
         break;
       case "signal-frame":
         try {
@@ -1770,9 +1786,12 @@ class WebViewHostTransport implements StreamingHostTransport {
     }
   }
 
-  #armConnectWatchdog(): void {
+  /** `startsBudget` false: a ready connection's drop arms only the limit;
+   *  its three minutes of quick reconnects start at the reconnect, as before. */
+  #armConnectWatchdog(startsBudget = true): void {
     this.#clearConnectWatchdog();
-    const remaining = this.#remainingConnectTime();
+    const limit = this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+    const remaining = startsBudget ? this.#remainingConnectTime() : limit;
     this.#connectTimer = setTimeout(
       () => {
         this.#connectTimer = null;
@@ -1788,7 +1807,7 @@ class WebViewHostTransport implements StreamingHostTransport {
           this.#hasEverReady ? LOST_CONNECTION_MESSAGE : CONNECT_TIMEOUT_MESSAGE,
         );
       },
-      Math.min(remaining, this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS),
+      Math.min(remaining, limit),
     );
   }
 

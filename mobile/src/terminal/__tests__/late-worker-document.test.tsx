@@ -44,6 +44,7 @@ interface WorkerProps {
   accessibilityLabel?: string;
   onLoad(): void;
   onMessage(event: { nativeEvent: { data: string } }): void;
+  onContentProcessDidTerminate(): void;
 }
 interface Worker {
   props: WorkerProps;
@@ -338,6 +339,30 @@ test("a host document that never loads ends in the bridge's own words after a mi
     expect(sessionErrors.map((error) => error.message)).toContain(
       "Terminal worker document is not ready.",
     );
+  } finally {
+    await screen.unmount();
+  }
+});
+
+test("a host document lost to its content process, whose reload never loads, ends in the bridge's own words after a minute", async () => {
+  const screen = await render(<SignedInApp />);
+  try {
+    await loadDocuments();
+    await hostAnswers();
+    expect(root().state).toBe("ready");
+    const [worker] = hostWorkers();
+    if (!worker) throw new Error("No host worker.");
+    // The web view's reload (mocked) never produces a load event.
+    await act(async () => {
+      worker.props.onContentProcessDidTerminate();
+      await drain();
+    });
+    expect(root().state).toBe("signalling");
+    await elapse(60_000 - 1);
+    expect(root().state).toBe("signalling");
+    await elapse(1);
+    expect(root().state).toBe("failed");
+    expect(root().lastError?.message).toBe("Terminal worker document is not ready.");
   } finally {
     await screen.unmount();
   }

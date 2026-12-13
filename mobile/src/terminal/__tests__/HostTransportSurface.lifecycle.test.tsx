@@ -265,6 +265,55 @@ test("a worker loaded in the background waits for foreground, including after pr
   await screen.unmount();
 });
 
+test("a document lost in the foreground is prepared again at once, as at mount, and opens when it loads", async () => {
+  const screen = await render(<HostTransportSurface connectionOwner {...host} />);
+  const transport = root();
+  try {
+    await act(() => worker().props.onLoad());
+    expect(transport.prepare).toHaveBeenCalledTimes(1);
+    await act(() => worker().props.onContentProcessDidTerminate());
+    expect(worker().reload).toHaveBeenCalledTimes(1);
+    expect(transport.prepare).toHaveBeenCalledTimes(2);
+    expect(transport.close.mock.invocationCallOrder[0]).toBeLessThan(
+      transport.prepare.mock.invocationCallOrder[1] ?? 0,
+    );
+    expect(transport.open).toHaveBeenCalledTimes(1);
+    await act(() => worker().props.onLoad());
+    expect(transport.open).toHaveBeenCalledTimes(2);
+  } finally {
+    await screen.unmount();
+  }
+});
+
+test.each([1_000, 4_000])(
+  "a document lost %i ms into the background is prepared on return, not while the app is away",
+  async (lostAt) => {
+    const screen = await render(<HostTransportSurface connectionOwner {...host} />);
+    const transport = root();
+    try {
+      await act(() => worker().props.onLoad());
+      await appState("background");
+      await act(() => jest.advanceTimersByTime(lostAt));
+      await act(() => worker().props.onContentProcessDidTerminate());
+      await act(() => jest.advanceTimersByTime(5_000));
+      expect(transport.prepare).toHaveBeenCalledTimes(1);
+      await appState("active");
+      expect(transport.prepare).toHaveBeenCalledTimes(2);
+      // Not loaded yet: nothing to open until it is.
+      expect(transport.open).toHaveBeenCalledTimes(1);
+      await act(() => worker().props.onLoad());
+      expect(transport.open).toHaveBeenCalledTimes(2);
+      // The next background retires the reloaded connection as usual.
+      const closes = transport.close.mock.calls.length;
+      await appState("background");
+      await act(() => jest.advanceTimersByTime(3_000));
+      expect(transport.close).toHaveBeenCalledTimes(closes + 1);
+    } finally {
+      await screen.unmount();
+    }
+  },
+);
+
 test.each(["account", "signing-key"])(
   "%s replacement retires the worker and pending background timer",
   async (replacement) => {
