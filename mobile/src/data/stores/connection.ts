@@ -24,6 +24,9 @@ interface ConnectionStoreState {
   setSessionTransport: (sessionId: string, state: TransportState) => void;
   setHostTransport: (hostId: string, state: TransportState) => void;
   removeSession: (sessionId: string) => void;
+  /** A host's signalling socket is gone; the host and its connection are not. */
+  removeHostSignal: (hostId: string) => void;
+  /** The host is gone from this device: everything kept for it goes. */
   removeHost: (hostId: string) => void;
   reset: () => void;
 }
@@ -78,6 +81,12 @@ export const useConnectionStore = create<ConnectionStoreState>((set) => ({
       const { [sessionId]: _signal, ...sessionSignals } = current.sessionSignals;
       const { [sessionId]: _transport, ...sessionTransports } = current.sessionTransports;
       return { sessionSignals, sessionTransports };
+    });
+  },
+  removeHostSignal: (hostId) => {
+    set((current) => {
+      const { [hostId]: _signal, ...hostSignals } = current.hostSignals;
+      return { hostSignals };
     });
   },
   removeHost: (hostId) => {

@@ -130,7 +130,10 @@ class HostSignalChannel implements SignalChannel {
     this.unsubscribers.length = 0;
     this.listeners.clear();
     this.socket.close();
-    useConnectionStore.getState().removeHost(this.hostId);
+    // Only this socket's own entry. The host's connection outlives its
+    // signalling sockets (it opens one per attempt and closes one on every
+    // background retire): its Retry, problem and state belong to its owner.
+    useConnectionStore.getState().removeHostSignal(this.hostId);
   }
 }
 
