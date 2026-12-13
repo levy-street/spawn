@@ -32,6 +32,7 @@ from .routes import device as device_routes
 from .routes import device_pairing as device_pairing_routes
 from .routes import host_introductions as host_introductions_routes
 from .routes import hosts as hosts_routes
+from .routes import identity_codes as identity_codes_routes
 from .routes import install as install_routes
 from .routes import profile as profile_routes
 from .routes import push as push_routes
@@ -173,6 +174,7 @@ def create_app() -> FastAPI:
     app.include_router(host_introductions_routes.router)
     app.include_router(root_introductions_routes.router)
     app.include_router(hosts_routes.router)
+    app.include_router(identity_codes_routes.router)
     app.include_router(profile_routes.router)
     app.include_router(push_routes.router)
     app.include_router(release_routes.router)

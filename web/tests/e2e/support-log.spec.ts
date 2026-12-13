@@ -128,6 +128,7 @@ for (const [failure, status, body] of [
       { heading: "Account", buttons: [] },
       { heading: "Passkeys", buttons: ["Add passkey"] },
       { heading: "Sessions", buttons: ["Log out", "Sign out everywhere"] },
+      { heading: "Account linking", buttons: ["Link an app"] },
       { heading: "Delete account", buttons: ["Delete account…"] },
     ]);
     expect(calls).toBe(1);

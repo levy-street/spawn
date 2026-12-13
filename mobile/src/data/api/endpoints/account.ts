@@ -4,9 +4,18 @@ import { jsonBody } from "@/data/api/endpoints/helpers";
 import {
   type AccountDeleteRequest,
   AccountDeleteRequestSchema,
+  IdentityCodeSchema,
   type MeResponse,
   MeResponseSchema,
 } from "@/data/api/schemas/auth";
+
+export function createIdentityCode(audience: string) {
+  return api("/api/identity-codes/account", {
+    method: "POST",
+    body: jsonBody({ audience }),
+    schema: IdentityCodeSchema,
+  });
+}
 
 export function getMe(): Promise<MeResponse> {
   return api("/api/me", { schema: MeResponseSchema });

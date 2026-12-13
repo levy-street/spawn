@@ -218,7 +218,7 @@ for (const [failure, status, body] of [
     expect(panel.queryByText(copy.title)).toBeNull();
     expect(
       panel.getAllByRole("button").map((b) => within(b).getAllByText(/.+/)[0]?.props["children"]),
-    ).toEqual(["Log out", "Sign out everywhere", "Delete account…"]);
+    ).toEqual(["Log out", "Sign out everywhere", "Link an app", "Delete account…"]);
     expect(panel.getByText("Signed in as", { exact: false })).toBeOnTheScreen();
     expect(panel.getByTestId("delete-account-section")).toBeOnTheScreen();
     expect(panel.queryByRole("switch")).toBeNull();

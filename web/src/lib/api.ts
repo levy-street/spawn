@@ -1013,6 +1013,15 @@ export const release = {
 };
 
 export const account = {
+  createIdentityCode: (audience: string) =>
+    api("/api/identity-codes/account", {
+      method: "POST",
+      body: JSON.stringify({ audience }),
+      schema: z.object({
+        code: z.string().regex(/^sda_[A-Za-z0-9_-]{32}$/),
+        expires_in: z.number().int().positive().max(300),
+      }),
+    }),
   /** Permanently deletes the signed-in account and everything it owns. */
   remove: (body: { confirm_email: string; password?: string }) =>
     api<void>("/api/account/delete", { method: "POST", body: JSON.stringify(body) }),

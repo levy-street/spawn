@@ -32,6 +32,15 @@ The probe offers `spawn.alerts.v1` without credentials and requires HTTP 101
 followed by WebSocket close 1008. That sequence proves nginx, Next, and the API
 all preserved the upgrade; an HTTP-only health check cannot prove it.
 
+### HTTP-only identity rollout
+
+While `git config --local --get spawn.httpActive` names a release, the main
+site sends web pages to 127.0.0.1:3002 and the three new identity-code routes
+and release metadata to 127.0.0.1:8002. Only the original 3001 → 8001 path
+accepts WebSocket upgrades, including the rate-limited exact host route.
+The temporary identity application has no signalling or session routes.
+See the HTTP handover section of RELEASE.md before changing these listeners.
+
 ## TURN transports and ports
 
 The server and coturn must share one secret:
