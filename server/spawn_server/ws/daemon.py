@@ -1092,6 +1092,12 @@ async def _publish_awaiting_input(conn: DaemonConn, session_id: str) -> None:
     foreground back to the shell, and each of those already has its own event.
     Only a session still running something that is not a shell is genuinely
     sitting there waiting for its owner.
+
+    At most once per turn. An agent left idle still prints: Claude Code writes
+    a recap minutes after its reply, a background job it started lands, its
+    screen redraws. Each burst followed by quiet looks exactly like a fresh
+    reply, so once a window has alerted it stays silent until its owner types
+    into it again (`Session.awaiting_alerted_at`).
     """
     sm = get_sessionmaker()
     async with sm() as session:
@@ -1102,6 +1108,8 @@ async def _publish_awaiting_input(conn: DaemonConn, session_id: str) -> None:
         owner_user_id = row.owner_user_id
         last_output = _aware_utc(row.last_output_at)
         last_input = _aware_utc(row.last_input_at)
+        stored_alerted = row.awaiting_alerted_at
+        alerted = _aware_utc(stored_alerted)
     if command is None or is_shell_command(command):
         return
     # The timer says "nothing arrived for a while"; these say "and what came
@@ -1121,9 +1129,36 @@ async def _publish_awaiting_input(conn: DaemonConn, session_id: str) -> None:
     # to avoid overcorrecting into.
     if _utcnow() - last_output < timedelta(seconds=ALERT_QUIET_SECONDS * 0.9):
         return
+    if alerted is not None and (last_input is None or last_input <= alerted):
+        # Already said so for this turn, and nobody has typed since: this
+        # output is the agent talking to itself, not a reply to anyone.
+        return
+    # Claimed by a conditional write, so two timers on the same turn (a
+    # reconnect arming a second) publish it once between them.
+    if not await _claim_awaiting_alert(session_id, stored_alerted):
+        return
     await _publish_user_alert(
         conn, owner_user_id, agent_awaiting_input_payload(session_id, command)
     )
+
+
+async def _claim_awaiting_alert(session_id: str, read: datetime | None) -> bool:
+    """Stamp `awaiting_alerted_at` now, if it still holds the value just read."""
+    unchanged = (
+        Session.awaiting_alerted_at.is_(None)
+        if read is None
+        else Session.awaiting_alerted_at == read
+    )
+    sm = get_sessionmaker()
+    async with sm() as session:
+        result = await session.execute(
+            update(Session)
+            .where(Session.id == session_id, unchanged)
+            .values(awaiting_alerted_at=_utcnow())
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
+    return result.rowcount == 1
 
 
 async def _publish_user_alert(

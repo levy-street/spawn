@@ -1018,6 +1018,14 @@ class Session(Base):
     # automatic attention above, which says what the window did; this says
     # what the owner thinks of it. Marking a window fine also marks it seen.
     flag: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # When this window last raised "is waiting for you". One alert per turn:
+    # the next is due only once the owner has typed since (`last_input_at`
+    # later than this), so output nobody asked for, such as an agent's idle
+    # recap, a background job landing or a redraw, cannot raise it again.
+    # NULL means it has raised none since this column existed.
+    awaiting_alerted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     owner: Mapped[User] = relationship(back_populates="sessions")
     host: Mapped[Host] = relationship(back_populates="sessions")
