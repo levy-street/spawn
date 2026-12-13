@@ -253,6 +253,11 @@ from the catalogue. Every claim about spawnd survives a diff against
 
 ## Account settings
 
+“Link an app” creates a five-minute account code for the destination domain
+entered by the user. `POST /api/identity-codes/account` runs only on request.
+Keep the code out of URLs, persistent storage and logs. It gives the other
+app a domain-specific identifier, with no access to files or sessions.
+
 Diagnostic logs appear before account deletion when the support log route answers.
 Opening Account, returning to it, or receiving a `support-log` data event there
 refreshes the setting and collection history. A device with a registered identity can sign a change.

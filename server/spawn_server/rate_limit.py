@@ -126,6 +126,9 @@ def limiter(rule: RateLimit):
     return dependency
 
 
+IDENTITY_ACCOUNT = RateLimit("identity_account", limit=30, window_seconds=300)
+IDENTITY_HOST = RateLimit("identity_host", limit=120, window_seconds=60)
+IDENTITY_EXCHANGE = RateLimit("identity_exchange", limit=600, window_seconds=60)
 SIGNUP = RateLimit("signup", limit=5, window_seconds=3600)
 LOGIN = RateLimit("login", limit=20, window_seconds=900)
 PASSWORD_RESET = RateLimit("password_reset", limit=5, window_seconds=3600)

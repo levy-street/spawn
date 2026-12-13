@@ -14,7 +14,7 @@ spawn_server/
   routes/       one module per HTTP surface: auth, auth_config,
                 auth_providers, account_recovery, admin, agents,
                 browser_devices, capabilities, device, device_pairing,
-                host_introductions, hosts, install, profile, push, release,
+                host_introductions, hosts, identity_codes, install, profile, push, release,
                 root_introductions, sessions, support_log, support_log_account, trust_bundle, waitlist,
                 workspace_templates, workspaces
   ws/           websocket handlers: browser.py, daemon.py, host.py,
@@ -148,6 +148,18 @@ authorization and durable-state requirements for their replacement.
   lists. The bookkeeping is plain values on
   `HostBrowserConn`, read once in the handler's `finally` inside a guard, so
   it never changes how a socket is handled or closed.
+
+## External identity codes
+
+The three JSON POST endpoints under `/api/identity-codes` give an outside service
+a stable account identifier scoped to its DNS name. Only a verified user can
+issue an `account` code (five minutes). A daemon can issue a `host` code (one
+minute) for its own registration only. The service calls `redeem` once with
+the exact code, kind and audience. Redis keeps a hash of the code with a TTL.
+Consumption checks the account epoch and current host ownership. Never forward
+a SPAWN D bearer token to another service. These codes grant no SPAWN D access.
+The pseudonym depends on the server JWT secret, so rotating that secret also
+requires linking again.
 
 ## Daemon release offers
 

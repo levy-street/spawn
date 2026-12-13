@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "expo-router";
 import { useState } from "react";
 import { StyleSheet, View } from "react-native";
+import { AppLinkCode } from "@/components/settings/app-link-code";
 import { clearNotificationPreferences } from "@/components/settings/notification-preferences";
 import { SettingsScreen } from "@/components/settings/settings-screen";
 import { SupportLogSettings } from "@/components/settings/support-log-settings";
@@ -154,6 +155,8 @@ export function AccountPanel(): React.JSX.Element {
           Sign out everywhere
         </Button>
       )}
+
+      {user && <AppLinkCode key={`identity-${user.id}`} />}
 
       {user && <SupportLogSettings key={user.id} accountId={user.id} />}
 

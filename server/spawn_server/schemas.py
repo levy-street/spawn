@@ -32,6 +32,37 @@ from .support_consent import U64_MAX, canonical_uuid
 from .web_push import valid_subscription_key
 from .ws.signed_signal_relay import MAX_RELAYED_ENDORSEMENTS, sanitize_carried_endorsements
 
+# ---------- external identity codes ----------
+
+
+class IdentityCodeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    # A DNS name, never an address the server visits.
+    audience: str = Field(
+        max_length=253,
+        pattern=r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$",
+    )
+
+
+class IdentityCodeRedeem(IdentityCodeIn):
+    kind: Literal["account", "host"]
+    code: str = Field(pattern=r"^sd[ah]_[A-Za-z0-9_-]{32}$")
+
+
+class IdentityCodeOut(BaseModel):
+    code: str
+    expires_in: int
+
+
+class IdentityOut(BaseModel):
+    kind: Literal["account", "host"]
+    audience: str
+    subject: str
+    host_id: str | None = None
+    host_name: str | None = None
+
+
 # ---------- account support log ----------
 
 

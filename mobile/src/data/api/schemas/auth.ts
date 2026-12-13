@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { IsoDateTimeSchema, UUIDSchema } from "@/data/api/schemas/common";
 
+export const IdentityCodeSchema = z.object({
+  code: z.string().regex(/^sda_[A-Za-z0-9_-]{32}$/),
+  expires_in: z.number().int().positive().max(300),
+});
 export const ProviderIdSchema = z.enum(["google", "microsoft", "github", "apple"]);
 export const HealthzResponseSchema = z.object({ status: z.literal("ok") });
 export const UserOutSchema = z.object({

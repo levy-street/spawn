@@ -2,6 +2,7 @@
 
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
+import { AppLinkCode } from "@/components/settings/AppLinkCode";
 import { SupportLogSettings } from "@/components/settings/SupportLogSettings";
 import { Button } from "@/components/ui/button";
 import { confirm as confirmAction } from "@/components/ui/confirm";
@@ -291,6 +292,8 @@ export function AccountPanel() {
           </Button>
         </div>
       </div>
+
+      {user && <AppLinkCode key={`identity-${user.id}`} />}
 
       {user && <SupportLogSettings key={user.id} accountId={user.id} />}
 
