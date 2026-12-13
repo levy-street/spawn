@@ -981,6 +981,45 @@ all the server cannot check, so it fails open with all expected platforms and
 logs an error naming this variable; a download that vanishes silently would be
 the harder failure to notice.
 
+### Preserving connections when introducing identity codes
+
+The first production release of identity codes leaves the existing WebSocket
+broker and its Next proxy serving. It uses the same protected master workflow,
+exact-candidate acceptance, CI checks, build verification, release proofs and
+mobile publishing steps as a standard deploy. The remote checkout needs a
+one-time local Git setting before merge. Its value is the deployed baseline
+commit followed by the three reviewed tree hashes, joined with colons. Compute
+it from the release candidate with the following command.
+
+```bash
+printf '%s:%s:%s:%s\n' "$baseline" "$(git rev-parse HEAD:server)" "$(git rev-parse HEAD:web)" "$(git rev-parse HEAD:mobile)"
+```
+
+On the production checkout set `git config --local spawn.preserveBroker "$pin"`.
+A mismatch blocks deployment before checkout. Missing the pin also blocks
+the first production transition. The pin permits only the identity routes,
+their registration, schema and rate-limit additions, tests and docs. A
+migration, dependency change or daemon update requires a separate release.
+If the candidate is abandoned before activation, remove the pending pin from
+the production checkout. It clears itself after successful activation.
+
+`scripts/http-extension.py` builds the accepted revision in a separate
+worktree, retaining old hashed web assets. It starts the new UI on loopback
+3002 and an HTTP-only mount for identity codes and the new build's release
+metadata on loopback 8002. This mount uses the existing database and has
+no WebSockets or background services. All session traffic still goes
+through the original proxy on 3001 to the single broker on 8001. It verifies
+the new build, checks nginx, gracefully reloads the routes and checks the
+public release identity, WebSocket upgrade and original service PIDs.
+An activation failure restores routing. A failed preflight never falls
+through to the ordinary restart. Use the same release's failed-job retry.
+
+The active checkout records `spawn.httpActive` with the deployed commit.
+Health checks include both additional services. The next conventional
+deployment restores the original nginx routes after verifying its own
+services and disables the temporary HTTP services. The release worktree is
+retained. Do not stop the original proxy or the broker during this handover.
+
 ## The phone
 
 The installed app keeps running whatever JavaScript it was built with, so a

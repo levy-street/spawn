@@ -38,6 +38,8 @@ Environment:
   SPAWN_RELEASE_ACCEPTANCE
                           Alternative to --acceptance-evidence FILE.
   SPAWN_DEPLOY_SERVICES   Space-separated systemd services to restart.
+                          An operator-pinned HTTP addition uses its isolated
+                          services instead. See docs/RELEASE.md.
                           Default: spawn-server spawn-web
   SPAWN_DEPLOY_SUDO       Command prefix for systemctl. Default: sudo -n
                           Set to empty when the SSH user can manage services.
@@ -381,6 +383,7 @@ env_prefix="$(
   quote_env SPAWN_DEPLOY_PATH "$remote_path"
   quote_env SPAWN_DEPLOY_BRANCH "$branch"
   quote_env SPAWN_DEPLOY_TARGET_COMMIT "$target_commit"
+  quote_env SPAWN_DEPLOY_BASELINE "$accepted_baseline"
   quote_env SPAWN_DEPLOY_REMOTE "$remote"
   quote_env SPAWN_DEPLOY_SERVICES "$services"
   quote_env SPAWN_DEPLOY_SUDO "$sudo_cmd"
@@ -436,12 +439,33 @@ if git show-ref --verify --quiet "refs/heads/$SPAWN_DEPLOY_BRANCH"; then
   fi
 fi
 
+# A pinned transition is fail-closed. The primary server owns every
+# WebSocket. Do not restart it, the primary web proxy or any of their workers.
+http_pin="$(git config --local --default '' --get spawn.preserveBroker)"
+http_active="$(git config --local --default '' --get spawn.httpActive)"
+preserve=0
+if [[ -n "$http_pin" || "$http_active" == "$SPAWN_DEPLOY_TARGET_COMMIT" ]]; then
+  [[ "$SPAWN_DEPLOY_PUBLIC_ORIGIN" == https://spawnd.dev && "$SPAWN_DEPLOY_PATH" == /opt/spawn &&
+     "$SPAWN_API_PROXY_TARGET" == http://127.0.0.1:8001 && "$SPAWN_DEPLOY_BUILD" == 1 &&
+     "$SPAWN_DEPLOY_SMOKE" == 1 ]] || die "unsupported HTTP extension deployment"
+  expected="$SPAWN_DEPLOY_BASELINE:$(git rev-parse "$target:server"):$(git rev-parse "$target:web"):$(git rev-parse "$target:mobile")"
+  [[ -z "$http_pin" || "$http_pin" == "$expected" ]] || die "HTTP extension release pin differs from the accepted candidate"
+  preserve=1
+  SPAWN_DEPLOY_WEB_ORIGIN="$SPAWN_DEPLOY_PUBLIC_ORIGIN"
+elif [[ "$SPAWN_DEPLOY_PATH" == /opt/spawn && "$SPAWN_DEPLOY_PUBLIC_ORIGIN" == https://spawnd.dev ]] &&
+     git cat-file -e "$target:server/spawn_server/identity_app.py" 2>/dev/null &&
+     ! git cat-file -e "$SPAWN_DEPLOY_BASELINE:server/spawn_server/identity_app.py" 2>/dev/null; then
+  die "the first identity-code rollout requires the operator's HTTP extension pin"
+fi
+
 old_rev="$(git rev-parse --short HEAD)"
 git checkout -B "$SPAWN_DEPLOY_BRANCH" "$SPAWN_DEPLOY_TARGET_COMMIT"
 new_rev="$(git rev-parse --short HEAD)"
 printf 'remote deploy: updated %s from %s to %s\n' "$SPAWN_DEPLOY_BRANCH" "$old_rev" "$new_rev"
 
-if [[ "$SPAWN_DEPLOY_BUILD" != "0" ]]; then
+if [[ "$preserve" == 1 ]]; then
+  python3 scripts/http-extension.py activate "$SPAWN_DEPLOY_BASELINE" "$SPAWN_DEPLOY_TARGET_COMMIT"
+elif [[ "$SPAWN_DEPLOY_BUILD" != "0" ]]; then
   # Pin the Next buildId to the deployed commit. Without this the buildId
   # defaults to the constant "spawn", so /_next/static/spawn/*.js is a stable URL
   # with changing content across deploys — and because the service worker caches
@@ -519,10 +543,12 @@ if [[ "$SPAWN_DEPLOY_BUILD" != "0" ]]; then
   printf 'remote deploy: swapped in the staged web build (previous kept at web/.next.prev)\n'
 fi
 
-for service in $SPAWN_DEPLOY_SERVICES; do
-  printf 'remote deploy: restarting %s\n' "$service"
-  run_systemctl restart "$service"
-done
+if [[ "$preserve" == 0 ]]; then
+  for service in $SPAWN_DEPLOY_SERVICES; do
+    printf 'remote deploy: restarting %s\n' "$service"
+    run_systemctl restart "$service"
+  done
+fi
 
 for service in $SPAWN_DEPLOY_SERVICES; do
   run_systemctl --no-pager --full status "$service" >/dev/null
@@ -576,6 +602,10 @@ if [[ "${SPAWN_DEPLOY_SMOKE:-1}" != "0" ]]; then
   fi
 fi
 
+if [[ "$preserve" == 0 && -n "$http_active" ]]; then
+  # Switch back only after the conventional deployment is up and healthy.
+  python3 scripts/http-extension.py retire "$SPAWN_DEPLOY_BASELINE" "$SPAWN_DEPLOY_TARGET_COMMIT"
+fi
 printf 'remote deploy: services updated\n'
 REMOTE
 # Downloading/verifying prebuilts and staging this script can take minutes.
@@ -711,6 +741,7 @@ fi
 release_probe_env="$(
   quote_env SPAWN_DEPLOY_PATH "$remote_path"
   quote_env SPAWN_DEPLOY_WEB_ORIGIN "$web_origin"
+  quote_env SPAWN_DEPLOY_PUBLIC_ORIGIN "$public_origin"
   quote_env SPAWN_DEPLOY_SMOKE_ATTEMPTS "$smoke_attempts"
 )"
 release_json="$(ssh "$host" "${release_probe_env}bash -se" <<'REMOTE'
@@ -721,6 +752,10 @@ command -v curl >/dev/null 2>&1 || {
   exit 1
 }
 origin="${SPAWN_DEPLOY_WEB_ORIGIN:-}"
+if [[ "$(git config --local --default '' --get spawn.httpActive)" == "$(git rev-parse HEAD)" ]]; then
+  # The public route is now served by the accepted release's HTTP mount.
+  origin="$SPAWN_DEPLOY_PUBLIC_ORIGIN"
+fi
 if [[ -z "$origin" ]]; then
   web_port="$(grep -o -- '-p [0-9]\{2,\}' web/package.json | head -1 | grep -o '[0-9]\{2,\}' || true)"
   origin="http://127.0.0.1:${web_port:-3000}"

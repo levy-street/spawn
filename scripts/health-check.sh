@@ -100,6 +100,13 @@ DISK_PATH="${SPAWN_HEALTH_DISK_PATH:-/}"
 DISK_WARN_PCT="${SPAWN_HEALTH_DISK_WARN_PCT:-85}"
 BACKUP_MAX_AGE_HOURS="${SPAWN_HEALTH_BACKUP_MAX_AGE_HOURS:-36}"
 UNITS="$(units_with_turn "${SPAWN_HEALTH_UNITS:-spawn-server spawn-web redis-server}" "$TURN_URLS")"
+# A rolling HTTP addition keeps both original services for signalling.
+# Include its HTTP processes and probe the active UI through its API rewrite.
+if [[ -n "$(git -C "$script_dir/.." config --local --get spawn.httpActive 2>/dev/null || true)" ]]; then
+  UNITS="$UNITS spawn-http-identity spawn-http-web"
+  WEB_URL="${SPAWN_HEALTH_WEB_URL:-http://127.0.0.1:3002/}"
+  WEB_API_URL="${SPAWN_HEALTH_WEB_API_URL:-http://127.0.0.1:3002/healthz}"
+fi
 # Set to a URL to POST failures somewhere (Slack, ntfy, healthchecks.io…).
 # Left empty, this script only records; nothing pages anyone.
 WEBHOOK="${SPAWN_HEALTH_WEBHOOK:-}"

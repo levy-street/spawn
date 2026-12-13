@@ -24,6 +24,7 @@ spawn_server/
   models.py     SQLAlchemy models — the schema of record
   schemas.py    pydantic request/response shapes
   main.py       app assembly, startup, route registration
+  identity_app.py  HTTP-only identity codes and release metadata for a graceful rollout
   support_consent.py       signed statement encoding, validation and current storage
   support_log.py           request admission, pacing and conditional state transitions
   support_log_dispatch.py  the server process's collection pump and statement delivery
@@ -160,6 +161,11 @@ Consumption checks the account epoch and current host ownership. Never forward
 a SPAWN D bearer token to another service. These codes grant no SPAWN D access.
 The pseudonym depends on the server JWT secret, so rotating that secret also
 requires linking again.
+
+The optional `identity_app` entry point mounts just these routes and the
+release metadata of its immutable checkout. It shares the main database
+and has no WebSocket routes, broker or scheduled jobs. It runs only during
+the HTTP addition rollout described in `docs/RELEASE.md`.
 
 ## Daemon release offers
 
