@@ -1308,7 +1308,7 @@ test("a ready owner keeps the lead, and so do one slow within the bound and one 
   expect(roots).toHaveLength(1);
   // Retrying with an error to show (here, an unreadable device key): another
   // tab would read the same store.
-  roots[0].error = "SPAWN D could not load this browser's device key. Retrying…";
+  roots[0].error = "SPAWN D could not read this device's saved keys. Retrying…";
   roots[0].setState("connecting");
   await advance(10 * 60_000, 500);
   expect(roots).toHaveLength(1);

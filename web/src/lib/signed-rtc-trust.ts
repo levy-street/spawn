@@ -1,10 +1,12 @@
 import {
   type BrowserDeviceIdentity,
+  BrowserDeviceIdentityError,
   type BrowserDeviceIdentityStorageOptions,
   loadBrowserDeviceIdentity,
 } from "./browser-device-identity";
 import {
   BrowserHostPinError,
+  type BrowserHostPinErrorCode,
   type BrowserHostPinStorageOptions,
   browserHostPinServerOrigin,
   loadBrowserHostPinByHostId,
@@ -118,6 +120,16 @@ export type SignedRtcTrustDecision =
       readonly mode: "refuse";
       readonly reason: SignedRtcRefusalReason;
       readonly cause?: SignedRtcTrustCause;
+      /**
+       * Set when the refusal comes from local storage that could not be READ
+       * (an IndexedDB open or transaction that failed, as WebKit's does after
+       * a sleep), not from anything the store or the server said. It is still
+       * a refusal: this attempt opens nothing, signed or raw. It only lets the
+       * caller ask the store again on its ordinary reconnect schedule, where
+       * a verdict (substituted, revoked, withheld key; a missing identity; a
+       * corrupt or over-full store) stays terminal.
+       */
+      readonly storageReadFailed?: true;
     };
 
 export interface ResolveSignedRtcTrustInput {
@@ -184,8 +196,13 @@ export async function resolveSignedRtcTrust(
   let identity: BrowserDeviceIdentity | null;
   try {
     identity = await loadBrowserDeviceIdentity(input.accountId, input.deviceIdentityStorage ?? {});
-  } catch {
-    return { mode: "refuse", reason: "browser_identity_unavailable", cause: "identity_unreadable" };
+  } catch (error) {
+    return {
+      mode: "refuse",
+      reason: "browser_identity_unavailable",
+      cause: "identity_unreadable",
+      ...(isDeviceIdentityReadFailure(error) ? { storageReadFailed: true } : {}),
+    };
   }
   if (identity === null) {
     // A pinned host must never be reached over a raw path, so a missing signing
@@ -229,19 +246,50 @@ async function decideAfterResolveFailure(
       // legitimate unpinned/TOFU host UNLESS this hostId is already locally
       // pinned — in which case a null/absent/foreign key is a downgrade attempt
       // and the connection must be refused.
-      if (await hostIdIsLocallyPinned(input, origin)) {
+      const binding = await hostIdBinding(input, origin);
+      if (binding === "pinned") {
         return {
           mode: "refuse",
           reason: error.code === "null_key" ? "host_key_withheld" : "host_key_substituted",
         };
+      }
+      if (binding !== "unpinned") {
+        // Whether this hostId is pinned could not be determined. That is a
+        // storage problem, never evidence of a substituted key: refuse as
+        // one (fail closed, no raw or TOFU fallback).
+        return binding;
       }
       return await signedTofuOrUnpinned(input);
     }
     default:
       // invalid_account, invalid_host_id, storage_failure, corrupt_record, etc.
       // None can authorize a raw connection to a keyed host: fail closed.
-      return { mode: "refuse", reason: "pin_storage_error" };
+      return pinStorageRefusal(error);
   }
+}
+
+/** Pin-store failures that are a failed READ (open, transaction, a write race
+ *  with another page), which the next attempt may not meet again. Everything
+ *  else the store throws (corrupt, over capacity, conflicting records, an
+ *  invalid key or scope) is what it holds or was given, and stays terminal. */
+const PIN_STORE_READ_FAILURES: ReadonlySet<BrowserHostPinErrorCode> = new Set([
+  "storage_failure",
+  "storage_unavailable",
+  "concurrent_modification",
+]);
+
+function pinStorageRefusal(error: unknown): SignedRtcTrustDecision {
+  return error instanceof BrowserHostPinError && PIN_STORE_READ_FAILURES.has(error.code)
+    ? { mode: "refuse", reason: "pin_storage_error", storageReadFailed: true }
+    : { mode: "refuse", reason: "pin_storage_error" };
+}
+
+/** The device-key store's own read failures, by the same rule. */
+function isDeviceIdentityReadFailure(error: unknown): boolean {
+  return (
+    error instanceof BrowserDeviceIdentityError &&
+    (error.code === "storage_failure" || error.code === "storage_unavailable")
+  );
 }
 
 /**
@@ -287,19 +335,24 @@ async function signedTofuOrUnpinned(
   return { mode: "signed", capability, hostVerified: false };
 }
 
-async function hostIdIsLocallyPinned(
+/**
+ * Whether this hostId is bound to a local pin, or the refusal to give when
+ * that cannot be determined. An undeterminable binding still fails closed (the
+ * connection is refused rather than silently downgraded), but as the storage
+ * problem it is: reporting it as `host_key_substituted` told the person their
+ * host's key had been substituted whenever IndexedDB hiccuped.
+ */
+async function hostIdBinding(
   input: ResolveSignedRtcTrustInput,
   origin: string,
-): Promise<boolean> {
+): Promise<"pinned" | "unpinned" | SignedRtcTrustDecision> {
   try {
     const bound = await loadBrowserHostPinByHostId(
       { accountId: input.accountId, origin, hostId: input.hostId },
       input.hostPinStorage ?? {},
     );
-    return bound !== null;
-  } catch {
-    // If binding cannot be determined, fail closed: treat the hostId as pinned
-    // so an unverifiable key is refused rather than silently downgraded.
-    return true;
+    return bound === null ? "unpinned" : "pinned";
+  } catch (error) {
+    return pinStorageRefusal(error);
   }
 }

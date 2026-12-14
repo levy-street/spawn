@@ -144,6 +144,10 @@ const CONSUMER_REFUSALS_BEFORE_ERROR = 2;
 const CONSUMER_REFUSED_RETRY_CAP_MS = 30_000;
 export const CONSUMER_REFUSED_MESSAGE =
   "Too many SPAWN D views are open on this host. Close a few windows or tabs and this one reconnects on its own.";
+/** What the person sees while this device's saved keys (its device key, its
+ *  approved hosts) cannot be read: the attempt is refused and retried. */
+export const STORAGE_READ_RETRYING_MESSAGE =
+  "SPAWN D could not read this device's saved keys. Retrying…";
 /**
  * The `code`s of an `rtc.status` this client acts on. Daemons and servers that
  * know codes send one from a fixed list, whose whole lives in `daemon/src`
@@ -2233,12 +2237,20 @@ export class HostControlClient {
         decision = await decisionPromise;
         if (this.sessionId !== sessionId || !this.isCurrentWebSocket(ws, attempt)) return;
       }
-      if (this.options.deviceConnection && decision.mode === "unpinned") {
-        // The provider only connects a registered device, so this is a failed
-        // read of its identity (IndexedDB) or of the host's key, not a verdict.
-        // Stopping here for good left a tab silently dead behind a "keeps
-        // retrying" overlay for hours (2026-09-28): say so and retry instead.
-        this.connectionError = "SPAWN D could not load this browser's device key. Retrying…";
+      if (
+        (this.options.deviceConnection && decision.mode === "unpinned") ||
+        (decision.mode === "refuse" && decision.storageReadFailed === true)
+      ) {
+        // The provider only connects a registered device, so an unpinned
+        // decision is a failed read of its identity (IndexedDB) or of the
+        // host's key, not a verdict; so is a refusal because the saved keys
+        // could not be read (WebKit loses IndexedDB after a sleep, and reads
+        // fine on the next try). Stopping here for good left a tab silently
+        // dead behind a "keeps retrying" overlay for hours (2026-09-28), and
+        // the desktop app refused an approved host until restarted: say so
+        // and retry on the ordinary backoff instead. This attempt still opens
+        // nothing: no offer, signed or raw, goes out on it.
+        this.connectionError = STORAGE_READ_RETRYING_MESSAGE;
         this.setState("error");
         this.abandonPreparing(abandonReasonForDecision(decision), preparing);
         this.failRtc(sessionId);

@@ -10,6 +10,9 @@ async function waitFor(cond: () => boolean, deadlineMs = 500): Promise<void> {
   while (!cond() && Date.now() < deadline) await Bun.sleep(2);
 }
 
+import { IDBFactory } from "fake-indexeddb";
+import { loadOrCreateBrowserDeviceIdentity } from "./browser-device-identity";
+import { approveBrowserHostPin, resolveActiveBrowserHostPin } from "./browser-host-pins";
 import { fetchCarriedEndorsements } from "./carried-endorsements";
 import {
   CHANNEL_REQUEST_BUDGET,
@@ -21,9 +24,12 @@ import {
   RTC_ABANDON_REASONS,
   RTC_ABANDON_STAGES,
   RTC_STATUS_CODES_ACTED_ON,
+  STORAGE_READ_RETRYING_MESSAGE,
 } from "./hostControl";
+import { resolveSignedRtcTrust } from "./signed-rtc-trust";
 import {
   decodeEd25519PublicKeyWire,
+  ed25519PublicKeyFingerprint,
   exportEd25519PublicKeyWire,
   generateEd25519IdentityKeyPair,
   signSignedSignalTranscript,
@@ -915,7 +921,7 @@ describe("HostControlClient", () => {
     first.onopen?.();
     first.receive(config);
     await waitFor(() => client.getState() === "error");
-    expect(client.getConnectionError()).toContain("device key");
+    expect(client.getConnectionError()).toBe(STORAGE_READ_RETRYING_MESSAGE);
     expect(client.getTerminalReason()).toBeNull();
 
     // It retries on a fresh socket instead of stopping for good.
@@ -927,6 +933,108 @@ describe("HostControlClient", () => {
     expect(offer).toHaveProperty("signed_envelope");
     expect(client.getConnectionError()).toBeNull();
     client.close();
+  });
+
+  describe("a failed read of this device's saved keys", () => {
+    // The real trust resolver over IndexedDB that fails some opens, as WebKit's
+    // does after a sleep ("Connection to Indexed Database server lost") and
+    // then reads fine: a host this device approved and bound, a device key.
+    const account = "00000000-0000-4000-8000-0000000000ab";
+    const origin = "https://spawn.example";
+    const hostKey = "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw";
+    const v2Config = {
+      type: "rtc.config",
+      enabled: true,
+      ice_servers: [{ urls: ["turn:relay.example"] }],
+      ice_transport_policy: "relay",
+      ...metadata,
+      protocol_version: 2,
+    };
+    let hostFactory: IDBFactory;
+    let deviceFactory: IDBFactory;
+
+    function failing(factory: IDBFactory, failures: number) {
+      return {
+        open: (...args) => {
+          if (failures-- > 0)
+            throw new DOMException("Connection to Indexed Database server lost", "UnknownError");
+          return factory.open(...args);
+        },
+      } as unknown as IDBFactory;
+    }
+
+    async function approvedHost() {
+      hostFactory = new IDBFactory();
+      deviceFactory = new IDBFactory();
+      const pins = { indexedDBFactory: hostFactory, now: () => 1_000 };
+      await approveBrowserHostPin(
+        {
+          accountId: account,
+          origin,
+          hostPublicKey: hostKey,
+          hostFingerprint: await ed25519PublicKeyFingerprint(hostKey),
+        },
+        pins,
+      );
+      await resolveActiveBrowserHostPin(
+        { accountId: account, origin, hostId, claimedHostPublicKey: hostKey },
+        pins,
+      );
+      await loadOrCreateBrowserDeviceIdentity(account, { indexedDBFactory: deviceFactory });
+    }
+
+    function ownerClient({ pinFailures = 0, deviceFailures = 0 }) {
+      const pins = { indexedDBFactory: failing(hostFactory, pinFailures), now: () => 1_000 };
+      const devices = { indexedDBFactory: failing(deviceFactory, deviceFailures) };
+      return new HostControlClient(hostId, {
+        deviceConnection: true,
+        reconnectBaseDelayMs: 1,
+        reconnectRandom: () => 0,
+        resolveSignedRtcTrust: () =>
+          resolveSignedRtcTrust({
+            accountId: account,
+            hostId,
+            origin,
+            claimedHostPublicKey: hostKey,
+            isActive: () => true,
+            hostPinStorage: pins,
+            deviceIdentityStorage: devices,
+          }),
+      });
+    }
+
+    test.each([
+      ["saved host approvals", { pinFailures: 1 }, "pins_unreadable"],
+      ["device key", { deviceFailures: 1 }, "identity_unreadable"],
+    ])("of its %s refuses that attempt, sends no offer, and retries instead of refusing the host for good", async (_what, failures, reason) => {
+      await approvedHost();
+      const client = ownerClient(failures);
+      client.connect();
+      const first = FakeWebSocket.instances.at(-1);
+      first.onopen?.();
+      first.receive(v2Config);
+      await waitFor(() => client.getState() === "error");
+      // A refusal for this attempt: nothing went out but the abandon frame.
+      const sent = first.sent.map((frame) => JSON.parse(frame));
+      expect(sent.filter((frame) => frame.type === "rtc.offer")).toEqual([]);
+      expect(sent.find((frame) => frame.type === "rtc.abandon")).toMatchObject({
+        reason,
+        stage: "trust",
+      });
+      // ...but not a verdict: said, and retried on the backoff.
+      expect(client.getSignedRtcRefusal()).toBeNull();
+      expect(client.getConnectionError()).toBe(STORAGE_READ_RETRYING_MESSAGE);
+      await waitFor(() => FakeWebSocket.instances.at(-1) !== first);
+      const next = FakeWebSocket.instances.at(-1);
+      expect(next).not.toBe(first);
+      // The store reads again, and the next attempt connects signed.
+      next.onopen?.();
+      next.receive(v2Config);
+      const offer = await waitForSentFrame(next, "rtc.offer");
+      expect(offer).toHaveProperty("signed_envelope");
+      expect(client.getConnectionError()).toBeNull();
+      client.close();
+    });
   });
 
   test("a 1008 close is terminal and surfaces the signed-out state", async () => {
@@ -3675,7 +3783,80 @@ describe("HostControlClient gives up before an offer and says why (#182)", () =>
     // rest retry on the schedule.
     expect(client.getState()).toBe("error");
     if (decision.mode === "refuse") expect(client.getSignedRtcRefusal()).toBe(decision.reason);
-    else expect(client.getConnectionError()).toContain("device key");
+    else expect(client.getConnectionError()).toBe(STORAGE_READ_RETRYING_MESSAGE);
+    client.close();
+  });
+
+  test.each([
+    { mode: "refuse", reason: "host_key_substituted" },
+    { mode: "refuse", reason: "host_key_revoked" },
+    { mode: "refuse", reason: "host_key_withheld" },
+    { mode: "refuse", reason: "browser_identity_unavailable", cause: "identity_missing" },
+    { mode: "refuse", reason: "pin_storage_error" },
+  ])("a verdict %o stays terminal: no retry, however long", async (decision) => {
+    const client = deviceClient({ resolveSignedRtcTrust: async () => decision });
+    client.connect();
+    const ws = accept();
+    await until(() => types(ws).includes("rtc.close"), "the attempt ends");
+    expect(client.getSignedRtcRefusal()).toBe(decision.reason);
+    jest.advanceTimersByTime(10 * 60_000);
+    window.dispatchEvent(new Event("online"));
+    jest.advanceTimersByTime(10 * 60_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(types(ws)).not.toContain("rtc.offer");
+    client.close();
+  });
+
+  test.each([
+    "host_key_substituted",
+    "host_key_withheld",
+  ])("a failed read, then a verdict (%s) on the retry: the verdict is terminal, and no offer ever went out", async (reason) => {
+    const decisions = [
+      { mode: "refuse", reason: "pin_storage_error", storageReadFailed: true },
+      { mode: "refuse", reason },
+    ];
+    const client = deviceClient({ resolveSignedRtcTrust: async () => decisions.shift() });
+    client.connect();
+    const first = accept();
+    await until(() => types(first).includes("rtc.close"), "the first attempt ends");
+    expect(client.getSignedRtcRefusal()).toBeNull();
+    jest.advanceTimersByTime(500);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const second = accept();
+    await until(() => types(second).includes("rtc.close"), "the retry ends");
+    expect(client.getSignedRtcRefusal()).toBe(reason);
+    jest.advanceTimersByTime(10 * 60_000);
+    window.dispatchEvent(new Event("online"));
+    jest.advanceTimersByTime(10 * 60_000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(decisions).toEqual([]);
+    for (const ws of FakeWebSocket.instances) expect(types(ws)).not.toContain("rtc.offer");
+    client.close();
+  });
+
+  test("a store that stays unreadable retries on the ordinary backoff, never in a tight loop", async () => {
+    let resolutions = 0;
+    const client = deviceClient({
+      resolveSignedRtcTrust: async () => {
+        resolutions += 1;
+        return { mode: "refuse", reason: "pin_storage_error", storageReadFailed: true };
+      },
+    });
+    client.connect();
+    // The same schedule as any failed attempt: half a second, then twice as
+    // long each time (the random factor is 1 here).
+    const waits = [500, 1_000, 2_000, 4_000];
+    for (const [index, wait] of waits.entries()) {
+      const ws = accept();
+      await until(() => types(ws).includes("rtc.close"), "the attempt ends");
+      expect(resolutions).toBe(index + 1);
+      expect(types(ws)).not.toContain("rtc.offer");
+      expect(client.getSignedRtcRefusal()).toBeNull();
+      jest.advanceTimersByTime(wait - 1);
+      expect(FakeWebSocket.instances).toHaveLength(index + 1);
+      jest.advanceTimersByTime(1);
+      expect(FakeWebSocket.instances).toHaveLength(index + 2);
+    }
     client.close();
   });
 
