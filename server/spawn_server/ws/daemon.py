@@ -1107,7 +1107,8 @@ async def _publish_awaiting_input(conn: DaemonConn, session_id: str) -> None:
         command = row.foreground_command
         owner_user_id = row.owner_user_id
         last_output = _aware_utc(row.last_output_at)
-        last_input = _aware_utc(row.last_input_at)
+        stored_input = row.last_input_at
+        last_input = _aware_utc(stored_input)
         stored_alerted = row.awaiting_alerted_at
         alerted = _aware_utc(stored_alerted)
     if command is None or is_shell_command(command):
@@ -1135,25 +1136,45 @@ async def _publish_awaiting_input(conn: DaemonConn, session_id: str) -> None:
         return
     # Claimed by a conditional write, so two timers on the same turn (a
     # reconnect arming a second) publish it once between them.
-    if not await _claim_awaiting_alert(session_id, stored_alerted):
+    if not await _claim_awaiting_alert(conn, session_id, stored_alerted, stored_input):
         return
     await _publish_user_alert(
         conn, owner_user_id, agent_awaiting_input_payload(session_id, command)
     )
 
 
-async def _claim_awaiting_alert(session_id: str, read: datetime | None) -> bool:
-    """Stamp `awaiting_alerted_at` now, if it still holds the value just read."""
-    unchanged = (
-        Session.awaiting_alerted_at.is_(None)
-        if read is None
-        else Session.awaiting_alerted_at == read
-    )
+def _still(column: Any, read: datetime | None) -> Any:
+    """`column` still holds `read`, the value this check was decided on."""
+    return column.is_(None) if read is None else column == read
+
+
+async def _claim_awaiting_alert(
+    conn: DaemonConn,
+    session_id: str,
+    read_alerted: datetime | None,
+    read_input: datetime | None,
+) -> bool:
+    """Stamp `awaiting_alerted_at` now, if nothing the decision read has moved.
+
+    - The stamp is still the one read, so two timers on one turn alert once.
+    - The owner has not typed since the read. Input landing between the read
+      and this write (the timer fires about when someone who has read the
+      reply starts typing) would otherwise be dated before the stamp, and the
+      agent's reply to it would count as the same turn and never alert.
+    - This connection still owns the host, as for every other session write
+      from this socket: a superseded connection's timer must not stamp a turn
+      whose alert its fenced publish will never send.
+    """
     sm = get_sessionmaker()
     async with sm() as session:
         result = await session.execute(
             update(Session)
-            .where(Session.id == session_id, unchanged)
+            .where(
+                Session.id == session_id,
+                _still(Session.awaiting_alerted_at, read_alerted),
+                _still(Session.last_input_at, read_input),
+                _session_owner_exists(conn),
+            )
             .values(awaiting_alerted_at=_utcnow())
             .execution_options(synchronize_session=False)
         )
