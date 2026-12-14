@@ -915,6 +915,148 @@ async def test_awaiting_input_stays_silent_at_a_shell_prompt(client, monkeypatch
     assert [e for e in alerts.events if e["event"] == "agent.awaiting_input"] == []
 
 
+async def _awaiting_turns(
+    pty_id: str, token: str, alerts: _AlertCollector, steps: list[list[dict[str, Any]]]
+) -> list[int]:
+    """Feed each step's frames, let the quiet window pass, and count alerts.
+
+    Returns the running count of "is waiting for you" alerts after each step,
+    on one daemon connection, so a later step sees the earlier ones' state.
+    """
+    ws = FakeDaemonWebSocket()
+    ws.queue_text(REGISTER)
+    ws.queue_text({"type": "session.foreground", "session_id": pty_id, "command": "claude"})
+    task = asyncio.create_task(daemon_ws(ws, token=token))  # type: ignore[arg-type]
+    counts: list[int] = []
+    try:
+        for frames in steps:
+            for frame in frames:
+                ws.queue_text(frame)
+            await asyncio.sleep(0.3)
+            counts.append(len([e for e in alerts.events if e["event"] == "agent.awaiting_input"]))
+    finally:
+        ws.queue_disconnect()
+        await asyncio.wait_for(task, timeout=2.0)
+    return counts
+
+
+async def test_untouched_agent_output_alerts_once_per_turn(client, monkeypatch):
+    """The spam regression.
+
+    An idle agent still prints: Claude Code's recap minutes after a reply, a
+    background job it started landing, a redraw. Each burst then goes quiet,
+    and each used to raise "is waiting for you" again on a window its owner
+    had not touched. Nobody typed, so it is the same turn: one alert.
+    """
+    _fast_quiet(monkeypatch)
+    user_id, _ = await _signup(client, "alert-once@example.com")
+    host_id = await _create_host(user_id)
+    pty_id = await _create_session_row(user_id, host_id)
+    token = auth.issue_daemon_token(host_id, user_id)
+    output = {"type": "session.activity", "session_id": pty_id}
+
+    async with _AlertCollector(user_id) as alerts:
+        counts = await _awaiting_turns(pty_id, token, alerts, [[output], [output], [output]])
+
+    assert counts == [1, 1, 1], alerts.events
+
+
+async def test_typing_again_earns_the_next_alert(client, monkeypatch):
+    """Once the owner speaks, the agent's next reply is a new turn."""
+    _fast_quiet(monkeypatch)
+    user_id, _ = await _signup(client, "alert-next-turn@example.com")
+    host_id = await _create_host(user_id)
+    pty_id = await _create_session_row(user_id, host_id)
+    token = auth.issue_daemon_token(host_id, user_id)
+    output = {"type": "session.activity", "session_id": pty_id}
+    typed = {"type": "session.input_activity", "session_id": pty_id}
+
+    async with _AlertCollector(user_id) as alerts:
+        counts = await _awaiting_turns(
+            pty_id, token, alerts, [[output], [output], [typed], [output]]
+        )
+
+    assert counts == [1, 1, 1, 2], alerts.events
+
+
+async def test_typing_just_before_the_claim_is_not_swallowed(client, monkeypatch):
+    """The owner starts typing about when the timer fires.
+
+    The check reads the row, passes, and only then claims the turn. Input that
+    lands in between used to be dated before the stamp, so the agent's reply
+    to it counted as the same turn and never alerted. Now the claim sees the
+    input moved and stands down: no alert for a turn the owner already
+    answered, no stamp, and the reply alerts.
+    """
+    from datetime import UTC, datetime
+
+    import spawn_server.ws.daemon as daemon_mod
+
+    _fast_quiet(monkeypatch)
+    user_id, _ = await _signup(client, "alert-typing-race@example.com")
+    host_id = await _create_host(user_id)
+    pty_id = await _create_session_row(user_id, host_id)
+    token = auth.issue_daemon_token(host_id, user_id)
+    output = {"type": "session.activity", "session_id": pty_id}
+
+    real_claim = daemon_mod._claim_awaiting_alert
+    raced = False
+
+    async def claim_after_typing(*args: Any, **kwargs: Any) -> bool:
+        nonlocal raced
+        if not raced:
+            raced = True
+            async with get_sessionmaker()() as session:
+                row = await session.get(Session, pty_id)
+                assert row is not None
+                row.last_input_at = datetime.now(UTC)
+                await session.commit()
+        return await real_claim(*args, **kwargs)
+
+    monkeypatch.setattr(daemon_mod, "_claim_awaiting_alert", claim_after_typing)
+
+    async with _AlertCollector(user_id) as alerts:
+        first = await _awaiting_turns(pty_id, token, alerts, [[output]])
+        row = await _row(pty_id)
+        assert row is not None
+        assert row.awaiting_alerted_at is None, "a turn the owner answered is not stamped"
+        # The agent replies to what was typed: that is the next turn.
+        second = await _awaiting_turns(pty_id, token, alerts, [[output]])
+
+    assert first == [0], alerts.events
+    assert second == [1], alerts.events
+
+
+async def test_a_superseded_connection_cannot_claim_the_turn(client):
+    """The claim is fenced to the connection that owns the host, like every
+    other session write from this socket: a superseded connection's timer
+    must not stamp a turn whose alert its fenced publish will never send."""
+    from types import SimpleNamespace
+
+    from spawn_server.ws.daemon import _claim_awaiting_alert
+
+    user_id, _ = await _signup(client, "alert-claim-fence@example.com")
+    host_id = await _create_host(user_id)
+    pty_id = await _create_session_row(user_id, host_id)
+    async with get_sessionmaker()() as session:
+        host = await session.get(Host, host_id)
+        assert host is not None
+        host.daemon_connection_id = "current-connection"
+        host.daemon_generation = 2
+        host.daemon_generation_counter = 2
+        await session.commit()
+
+    stale = SimpleNamespace(host_id=host_id, id="old-connection", host_generation=1)
+    assert not await _claim_awaiting_alert(stale, pty_id, None, None)  # type: ignore[arg-type]
+    row = await _row(pty_id)
+    assert row is not None and row.awaiting_alerted_at is None
+
+    current = SimpleNamespace(host_id=host_id, id="current-connection", host_generation=2)
+    assert await _claim_awaiting_alert(current, pty_id, None, None)  # type: ignore[arg-type]
+    row = await _row(pty_id)
+    assert row is not None and row.awaiting_alerted_at is not None
+
+
 # ---------- late exit reports ----------
 
 

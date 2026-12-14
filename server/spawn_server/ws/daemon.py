@@ -1092,6 +1092,12 @@ async def _publish_awaiting_input(conn: DaemonConn, session_id: str) -> None:
     foreground back to the shell, and each of those already has its own event.
     Only a session still running something that is not a shell is genuinely
     sitting there waiting for its owner.
+
+    At most once per turn. An agent left idle still prints: Claude Code writes
+    a recap minutes after its reply, a background job it started lands, its
+    screen redraws. Each burst followed by quiet looks exactly like a fresh
+    reply, so once a window has alerted it stays silent until its owner types
+    into it again (`Session.awaiting_alerted_at`).
     """
     sm = get_sessionmaker()
     async with sm() as session:
@@ -1101,7 +1107,10 @@ async def _publish_awaiting_input(conn: DaemonConn, session_id: str) -> None:
         command = row.foreground_command
         owner_user_id = row.owner_user_id
         last_output = _aware_utc(row.last_output_at)
-        last_input = _aware_utc(row.last_input_at)
+        stored_input = row.last_input_at
+        last_input = _aware_utc(stored_input)
+        stored_alerted = row.awaiting_alerted_at
+        alerted = _aware_utc(stored_alerted)
     if command is None or is_shell_command(command):
         return
     # The timer says "nothing arrived for a while"; these say "and what came
@@ -1121,9 +1130,56 @@ async def _publish_awaiting_input(conn: DaemonConn, session_id: str) -> None:
     # to avoid overcorrecting into.
     if _utcnow() - last_output < timedelta(seconds=ALERT_QUIET_SECONDS * 0.9):
         return
+    if alerted is not None and (last_input is None or last_input <= alerted):
+        # Already said so for this turn, and nobody has typed since: this
+        # output is the agent talking to itself, not a reply to anyone.
+        return
+    # Claimed by a conditional write, so two timers on the same turn (a
+    # reconnect arming a second) publish it once between them.
+    if not await _claim_awaiting_alert(conn, session_id, stored_alerted, stored_input):
+        return
     await _publish_user_alert(
         conn, owner_user_id, agent_awaiting_input_payload(session_id, command)
     )
+
+
+def _still(column: Any, read: datetime | None) -> Any:
+    """`column` still holds `read`, the value this check was decided on."""
+    return column.is_(None) if read is None else column == read
+
+
+async def _claim_awaiting_alert(
+    conn: DaemonConn,
+    session_id: str,
+    read_alerted: datetime | None,
+    read_input: datetime | None,
+) -> bool:
+    """Stamp `awaiting_alerted_at` now, if nothing the decision read has moved.
+
+    - The stamp is still the one read, so two timers on one turn alert once.
+    - The owner has not typed since the read. Input landing between the read
+      and this write (the timer fires about when someone who has read the
+      reply starts typing) would otherwise be dated before the stamp, and the
+      agent's reply to it would count as the same turn and never alert.
+    - This connection still owns the host, as for every other session write
+      from this socket: a superseded connection's timer must not stamp a turn
+      whose alert its fenced publish will never send.
+    """
+    sm = get_sessionmaker()
+    async with sm() as session:
+        result = await session.execute(
+            update(Session)
+            .where(
+                Session.id == session_id,
+                _still(Session.awaiting_alerted_at, read_alerted),
+                _still(Session.last_input_at, read_input),
+                _session_owner_exists(conn),
+            )
+            .values(awaiting_alerted_at=_utcnow())
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
+    return result.rowcount == 1
 
 
 async def _publish_user_alert(
