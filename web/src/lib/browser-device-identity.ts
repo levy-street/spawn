@@ -166,14 +166,33 @@ function storageFailure(message: string): BrowserDeviceIdentityError {
   return new BrowserDeviceIdentityError("storage_failure", message);
 }
 
-function hasExpectedObjectStoreSchema(database: IDBDatabase): boolean {
+/**
+ * Whether the opened database has this module's shape. A shape that is wrong
+ * is `"mismatch"` (corrupt, terminal); a handle that cannot start a
+ * transaction on a store it does list is `"unreadable"`: WebKit's lost
+ * IndexedDB connection surfaces exactly there (InvalidStateError,
+ * UnknownError), and the next open reads fine.
+ */
+function checkObjectStoreSchema(database: IDBDatabase): "ok" | "mismatch" | "unreadable" {
   try {
-    const store = database
+    if (!database.objectStoreNames.contains(BROWSER_DEVICE_IDENTITY_STORE_NAME)) return "mismatch";
+  } catch {
+    return "mismatch";
+  }
+  let store: IDBObjectStore;
+  try {
+    store = database
       .transaction(BROWSER_DEVICE_IDENTITY_STORE_NAME, "readonly")
       .objectStore(BROWSER_DEVICE_IDENTITY_STORE_NAME);
-    return store.keyPath === "accountId" && store.autoIncrement === false;
+  } catch (error) {
+    return (error as { name?: unknown } | null)?.name === "NotFoundError"
+      ? "mismatch"
+      : "unreadable";
+  }
+  try {
+    return store.keyPath === "accountId" && store.autoIncrement === false ? "ok" : "mismatch";
   } catch {
-    return false;
+    return "mismatch";
   }
 }
 
@@ -218,7 +237,17 @@ function openDatabase(factory: IDBFactory, databaseName: string): Promise<IDBDat
       });
     };
     request.onerror = () =>
-      fail(upgradeError ?? storageFailure("browser device identity database open failed"));
+      fail(
+        upgradeError ??
+          // A database newer than this code is permanent until the code
+          // changes: corrupt (terminal), not a failed read to retry for ever.
+          (request.error?.name === "VersionError"
+            ? new BrowserDeviceIdentityError(
+                "corrupt_record",
+                "unsupported browser device identity database version",
+              )
+            : storageFailure("browser device identity database open failed")),
+      );
     request.onblocked = () =>
       fail(
         new BrowserDeviceIdentityError(
@@ -232,16 +261,16 @@ function openDatabase(factory: IDBFactory, databaseName: string): Promise<IDBDat
         database.close();
         return;
       }
-      if (
-        !database.objectStoreNames.contains(BROWSER_DEVICE_IDENTITY_STORE_NAME) ||
-        !hasExpectedObjectStoreSchema(database)
-      ) {
+      const schema = checkObjectStoreSchema(database);
+      if (schema !== "ok") {
         database.close();
         fail(
-          new BrowserDeviceIdentityError(
-            "corrupt_record",
-            "browser device identity object store schema is invalid",
-          ),
+          schema === "unreadable"
+            ? storageFailure("browser device identity database could not be read")
+            : new BrowserDeviceIdentityError(
+                "corrupt_record",
+                "browser device identity object store schema is invalid",
+              ),
         );
         return;
       }

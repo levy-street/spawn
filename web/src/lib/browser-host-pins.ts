@@ -241,23 +241,43 @@ function storageFailure(message: string): BrowserHostPinError {
   return new BrowserHostPinError("storage_failure", message);
 }
 
-function hasExpectedDatabaseSchema(database: IDBDatabase): boolean {
+/**
+ * Whether the opened database has this module's shape. A shape that is wrong
+ * is `"mismatch"` (corrupt, terminal); a handle that cannot start a
+ * transaction on a store it does list is `"unreadable"`: WebKit's lost
+ * IndexedDB connection surfaces exactly there (InvalidStateError,
+ * UnknownError), and the next open reads fine.
+ */
+function checkDatabaseSchema(database: IDBDatabase): "ok" | "mismatch" | "unreadable" {
   try {
     if (
       database.version !== BROWSER_HOST_PIN_STORAGE_VERSION ||
       database.objectStoreNames.length !== 1 ||
       database.objectStoreNames.item(0) !== BROWSER_HOST_PIN_STORE_NAME
     ) {
-      return false;
+      return "mismatch";
     }
-    const store = database
+  } catch {
+    return "mismatch";
+  }
+  let store: IDBObjectStore;
+  try {
+    store = database
       .transaction(BROWSER_HOST_PIN_STORE_NAME, "readonly")
       .objectStore(BROWSER_HOST_PIN_STORE_NAME);
-    return (
-      store.keyPath === "recordId" && store.autoIncrement === false && store.indexNames.length === 0
-    );
+  } catch (error) {
+    return (error as { name?: unknown } | null)?.name === "NotFoundError"
+      ? "mismatch"
+      : "unreadable";
+  }
+  try {
+    return store.keyPath === "recordId" &&
+      store.autoIncrement === false &&
+      store.indexNames.length === 0
+      ? "ok"
+      : "mismatch";
   } catch {
-    return false;
+    return "mismatch";
   }
 }
 
@@ -321,13 +341,16 @@ function openDatabase(factory: IDBFactory): Promise<IDBDatabase> {
         database.close();
         return;
       }
-      if (!hasExpectedDatabaseSchema(database)) {
+      const schema = checkDatabaseSchema(database);
+      if (schema !== "ok") {
         database.close();
         fail(
-          new BrowserHostPinError(
-            "corrupt_record",
-            "the local host-pin object-store schema is invalid",
-          ),
+          schema === "unreadable"
+            ? storageFailure("the local host-pin database could not be read")
+            : new BrowserHostPinError(
+                "corrupt_record",
+                "the local host-pin object-store schema is invalid",
+              ),
         );
         return;
       }

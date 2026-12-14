@@ -1,8 +1,15 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
-import { loadOrCreateBrowserDeviceIdentity } from "./browser-device-identity";
+import {
+  BROWSER_DEVICE_IDENTITY_DATABASE_NAME,
+  BROWSER_DEVICE_IDENTITY_STORAGE_VERSION,
+  loadOrCreateBrowserDeviceIdentity,
+} from "./browser-device-identity";
 import {
   approveBrowserHostPin,
+  BROWSER_HOST_PIN_DATABASE_NAME,
+  BROWSER_HOST_PIN_STORAGE_VERSION,
+  BROWSER_HOST_PIN_STORE_NAME,
   resolveActiveBrowserHostPin,
   revokeBrowserHostPin,
 } from "./browser-host-pins";
@@ -175,6 +182,7 @@ describe("resolveSignedRtcTrust gate", () => {
       mode: "refuse",
       reason: "browser_identity_unavailable",
       cause: "identity_unreadable",
+      storageReadFailed: true,
     });
   });
 
@@ -199,12 +207,183 @@ describe("resolveSignedRtcTrust gate", () => {
     expect(first.mode).toBe("refuse");
     if (first.mode !== "refuse") throw new Error("unreachable");
     expect(first.reason).toBe("pin_storage_error");
+    expect(first.storageReadFailed).toBe(true);
     expect((await resolve({ hostPinStorage: pins })).mode).toBe("signed");
     const second = await resolve({ deviceIdentityStorage: identities });
     expect(second.mode).toBe("refuse");
     if (second.mode !== "refuse") throw new Error("unreachable");
     expect(second.cause).toBe("identity_unreadable");
+    expect(second.storageReadFailed).toBe(true);
     expect((await resolve({ deviceIdentityStorage: identities })).mode).toBe("signed");
+  });
+
+  test("a failed read while checking a host's binding is a storage error, never a substituted or withheld key", async () => {
+    // The binding check runs when the claimed key matches no pin. A store that
+    // cannot be read there still refuses (fail closed), but as the read
+    // failure it is: it used to tell the person the host's key had been
+    // substituted (or withheld) whenever IndexedDB hiccuped.
+    await seedDeviceIdentity();
+    const failingOpen = (factory: IDBFactory, fail: (n: number) => boolean) => {
+      let opens = 0;
+      return {
+        open: (...args: Parameters<IDBFactory["open"]>) => {
+          if (fail(++opens)) throw new DOMException("backing store lost", "UnknownError");
+          return factory.open(...args);
+        },
+      } as unknown as IDBFactory;
+    };
+    // A key no pin holds: the resolve reads fine (missing_pin), the binding
+    // check's read (the second open) fails.
+    await seedPin();
+    const missing = await resolve({
+      claimedHostPublicKey: OTHER_HOST_KEY,
+      hostPinStorage: {
+        indexedDBFactory: failingOpen(hostFactory, (n) => n === 2),
+        now: () => 1_000,
+      },
+    });
+    expect(missing).toEqual({
+      mode: "refuse",
+      reason: "pin_storage_error",
+      storageReadFailed: true,
+    });
+    // No key at all: the binding check is the only read, and it fails.
+    const withheld = await resolve({
+      claimedHostPublicKey: null,
+      hostPinStorage: { indexedDBFactory: failingOpen(hostFactory, () => true), now: () => 1_000 },
+    });
+    expect(withheld).toEqual({
+      mode: "refuse",
+      reason: "pin_storage_error",
+      storageReadFailed: true,
+    });
+  });
+
+  test("a store that reads but holds a corrupt record stays a refusal with no retry", async () => {
+    // Only a failed read is retried; what the store holds is a verdict.
+    await seedDeviceIdentity();
+    const database = await new Promise<IDBDatabase>((done, fail) => {
+      const request = hostFactory.open(
+        BROWSER_HOST_PIN_DATABASE_NAME,
+        BROWSER_HOST_PIN_STORAGE_VERSION,
+      );
+      request.onupgradeneeded = () =>
+        request.result.createObjectStore(BROWSER_HOST_PIN_STORE_NAME, { keyPath: "recordId" });
+      request.onsuccess = () => done(request.result);
+      request.onerror = () => fail(request.error);
+    });
+    await new Promise<void>((done, fail) => {
+      const transaction = database.transaction(BROWSER_HOST_PIN_STORE_NAME, "readwrite");
+      transaction.objectStore(BROWSER_HOST_PIN_STORE_NAME).put({ recordId: "junk" });
+      transaction.oncomplete = () => done();
+      transaction.onerror = () => fail(transaction.error);
+    });
+    database.close();
+    expect(await resolve()).toEqual({ mode: "refuse", reason: "pin_storage_error" });
+  });
+
+  describe("a freshly opened store whose transactions fail", () => {
+    /** Opens that succeed, but whose first `failures` handles cannot start a
+     *  transaction: WebKit's lost IndexedDB connection on a new handle. */
+    const lostHandles = (factory: IDBFactory, failures: number) =>
+      ({
+        open: (...args: Parameters<IDBFactory["open"]>) => {
+          const request = factory.open(...args);
+          if (failures-- <= 0) return request;
+          // The handle opens; the moment the store's code sees it, starting a
+          // transaction on it throws.
+          request.addEventListener("success", () => {
+            Object.defineProperty(request.result, "transaction", {
+              value: () => {
+                throw new DOMException(
+                  "Connection to Indexed Database server lost",
+                  "InvalidStateError",
+                );
+              },
+            });
+          });
+          return request;
+        },
+      }) as unknown as IDBFactory;
+
+    beforeEach(async () => {
+      await seedPin();
+      await bindHostId();
+      await seedDeviceIdentity();
+    });
+
+    test("is a failed read of the saved host approvals: refused, then retried", async () => {
+      const pins = { indexedDBFactory: lostHandles(hostFactory, 1), now: () => 1_000 };
+      expect(await resolve({ hostPinStorage: pins })).toEqual({
+        mode: "refuse",
+        reason: "pin_storage_error",
+        storageReadFailed: true,
+      });
+      expect((await resolve({ hostPinStorage: pins })).mode).toBe("signed");
+    });
+
+    test("is a failed read of the device key: refused, then retried", async () => {
+      const devices = { indexedDBFactory: lostHandles(deviceFactory, 1) };
+      expect(await resolve({ deviceIdentityStorage: devices })).toEqual({
+        mode: "refuse",
+        reason: "browser_identity_unavailable",
+        cause: "identity_unreadable",
+        storageReadFailed: true,
+      });
+      expect((await resolve({ deviceIdentityStorage: devices })).mode).toBe("signed");
+    });
+  });
+
+  test("a store with the wrong shape is still corrupt: a refusal with no retry", async () => {
+    await seedDeviceIdentity();
+    const wrongShape = (factory: IDBFactory, name: string, version: number) =>
+      new Promise<void>((done, fail) => {
+        const request = factory.open(name, version);
+        request.onupgradeneeded = () => request.result.createObjectStore("something-else");
+        request.onsuccess = () => {
+          request.result.close();
+          done();
+        };
+        request.onerror = () => fail(request.error);
+      });
+    await wrongShape(hostFactory, BROWSER_HOST_PIN_DATABASE_NAME, BROWSER_HOST_PIN_STORAGE_VERSION);
+    expect(await resolve()).toEqual({ mode: "refuse", reason: "pin_storage_error" });
+
+    hostFactory = new IDBFactory();
+    await seedPin();
+    await bindHostId();
+    deviceFactory = new IDBFactory();
+    await wrongShape(
+      deviceFactory,
+      BROWSER_DEVICE_IDENTITY_DATABASE_NAME,
+      BROWSER_DEVICE_IDENTITY_STORAGE_VERSION,
+    );
+    expect(await resolve()).toEqual({
+      mode: "refuse",
+      reason: "browser_identity_unavailable",
+      cause: "identity_unreadable",
+    });
+  });
+
+  test("a device-key database newer than this code is corrupt, not a read to retry for ever", async () => {
+    await seedPin();
+    await bindHostId();
+    await new Promise<void>((done, fail) => {
+      const request = deviceFactory.open(
+        BROWSER_DEVICE_IDENTITY_DATABASE_NAME,
+        BROWSER_DEVICE_IDENTITY_STORAGE_VERSION + 1,
+      );
+      request.onsuccess = () => {
+        request.result.close();
+        done();
+      };
+      request.onerror = () => fail(request.error);
+    });
+    expect(await resolve()).toEqual({
+      mode: "refuse",
+      reason: "browser_identity_unavailable",
+      cause: "identity_unreadable",
+    });
   });
 
   test("non-secure context (no WebCrypto) => unpinned, never refuse", async () => {
