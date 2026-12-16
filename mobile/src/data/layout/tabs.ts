@@ -1,5 +1,14 @@
 import { autoPlace, canAddTile, orderedTiles, removeTile } from "@/data/layout/tiles";
-import type { PaneId, TabId, Tile, WorkspaceLayoutV3, WorkspaceTab } from "@/data/types/layout";
+import { sessionTitle } from "@/data/selectors/session";
+import type { AgentDef, Session } from "@/data/types/domain";
+import {
+  isFilesWidget,
+  type PaneId,
+  type TabId,
+  type Tile,
+  type WorkspaceLayoutV3,
+  type WorkspaceTab,
+} from "@/data/types/layout";
 
 /**
  * The most tabs a workspace holds: a ceiling no person reaches, kept so the
@@ -32,6 +41,53 @@ export function nextTabName(tabs: readonly WorkspaceTab[]): string {
   let suffix = tabs.length + 1;
   while (names.has(`Tab ${suffix}`)) suffix += 1;
   return `Tab ${suffix}`;
+}
+
+/** Names the strip gives a new tab ("Tab 3"): such a tab has not been named. */
+export function isDefaultTabName(name: string): boolean {
+  return /^Tab \d+$/.test(name.trim());
+}
+
+/**
+ * What a tab's label says. A tab someone named keeps its name; one still
+ * called "Tab N" takes its first window's title, and counts the rest — "Fix
+ * the login flow + 2". Worked out where it is drawn and never saved, so a
+ * chat's name never reaches the stored layout. The browser applies the same
+ * rule (web/src/lib/sessions.ts).
+ */
+export function tabDisplayName(
+  tab: Pick<WorkspaceTab, "name" | "layout">,
+  sessionsById: ReadonlyMap<string, Session>,
+  agents: readonly AgentDef[] = [],
+): string {
+  if (!isDefaultTabName(tab.name)) return tab.name;
+  const windows = orderedTiles(tab.layout.tiles.filter((tile) => !isFilesWidget(tile.widget)))
+    .map((tile) => sessionsById.get(tile.session_id))
+    .filter((session): session is Session => session !== undefined);
+  const first = windows[0];
+  if (!first) return tab.name;
+  const title = sessionTitle(first, agents);
+  return windows.length > 1 ? `${title} + ${windows.length - 1}` : title;
+}
+
+/**
+ * What a tab's rename field starts with: its stored name, or nothing when it
+ * has none of its own ("Tab N", which is drawn as its window's title). The
+ * label goes in as the placeholder, so a chat's name reaches the stored
+ * layout only if someone types it. The browser does the same
+ * (web/src/lib/sessions.ts).
+ */
+export function tabRenameDraft(tab: Pick<WorkspaceTab, "name">): string {
+  return isDefaultTabName(tab.name) ? "" : tab.name;
+}
+
+/**
+ * Whether a rename typed into the tab's field changes anything: an empty
+ * field keeps the tab's name, and so does its stored name.
+ */
+export function tabRenameChanges(tab: Pick<WorkspaceTab, "name">, value: string): boolean {
+  const name = value.trim();
+  return name.length > 0 && name !== tab.name;
 }
 
 export function addTab(

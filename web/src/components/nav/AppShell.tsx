@@ -30,6 +30,7 @@ import { ConfirmHost } from "@/components/ui/confirm";
 import { Drawer } from "@/components/ui/drawer";
 import { ToastHost } from "@/components/ui/toast";
 import { NewSessionMenu } from "@/components/workspace/new-session-menu";
+import { useChatTitleSync } from "@/hooks/useChatTitles";
 import { useLiveData } from "@/hooks/useLiveData";
 import { useSessionAlerts } from "@/hooks/useSessionAlerts";
 import { workspaces } from "@/lib/api";
@@ -98,6 +99,9 @@ export function AppShell({
   // The same socket also carries data-changed frames; this turns them into
   // cache invalidations so every open client shows the same account.
   useLiveData();
+  // Chat names come from each window's host, never the server
+  // (`lib/chat-titles.ts`).
+  useChatTitleSync();
   const { user } = useAuth();
   const currentWorkspaceId = /^\/w\/([^/?]+)/u.exec(pathname)?.[1] ?? null;
   const currentWorkspaceName = useMemo(

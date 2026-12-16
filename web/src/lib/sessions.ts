@@ -5,7 +5,15 @@ import {
   stripExecutableSuffix,
 } from "@/lib/agent-identity";
 import type { Agent, Session, Workspace } from "@/lib/api";
-import { tabOfSession } from "@/lib/tabs";
+import { chatTitleFor } from "@/lib/chat-titles";
+import { isFilesWidget, readingOrder } from "@/lib/grid";
+import {
+  copyTabName,
+  type LayoutV3,
+  nextTabName,
+  tabOfSession,
+  type WorkspaceTab,
+} from "@/lib/tabs";
 
 /**
  * Pure derivation helpers for sessions: display titles, activity labels and
@@ -16,10 +24,11 @@ import { tabOfSession } from "@/lib/tabs";
 export type SessionActivityTone = "active" | "waiting" | "idle" | "offline";
 
 /**
- * Display title: the explicit name when there is one, else the folder the
- * session sits in and what is running there — "spawn · Claude Code" — which
- * is what tells two panes apart at a glance. The host lives in the header's
- * tooltip instead; it rarely differs between panes.
+ * Display title: the explicit name when there is one, else the name of the
+ * chat running in it (`lib/chat-titles.ts`), else the folder the session sits
+ * in and what is running there — "spawn · Claude Code" — which is what tells
+ * two panes apart at a glance. The host lives in the header's tooltip
+ * instead; it rarely differs between panes.
  */
 /**
  * The name someone gave this window, if any. Servers before 2026-10 named
@@ -37,12 +46,106 @@ export function sessionOwnName(session: Pick<Session, "name" | "host_name">): st
 }
 
 export function sessionTitle(session: Session): string {
-  const name = sessionOwnName(session);
+  const name = sessionOwnName(session) ?? chatTitleFor(session);
   if (name) return name;
   const folder = session.cwd.trim() ? lastCwdDir(session.cwd) : null;
   const running = agentDisplayName(session.foreground_command);
   if (folder) return `${folder} · ${running}`;
   return `${session.id.slice(0, 8)} · ${running}`;
+}
+
+/**
+ * A pane header's title: the window's own name, else its chat's, else what
+ * runs in it. The where chip beside it already carries host and folder.
+ */
+export function paneTitle(session: Session): string {
+  return (
+    sessionOwnName(session) ?? chatTitleFor(session) ?? agentDisplayName(session.foreground_command)
+  );
+}
+
+/** Names the strip gives a new tab ("Tab 3"): such a tab has not been named. */
+export function isDefaultTabName(name: string): boolean {
+  return /^Tab \d+$/.test(name.trim());
+}
+
+/**
+ * The name a duplicate of `tab` is stored under: a named tab's copy is
+ * "<name> copy", an unnamed tab's is the next "Tab N" (and so is drawn with
+ * its first window's title, like the tab it copies).
+ */
+export function duplicateTabName(layout: LayoutV3, tab: Pick<WorkspaceTab, "name">): string {
+  return isDefaultTabName(tab.name) ? nextTabName(layout) : copyTabName(layout, tab.name);
+}
+
+/**
+ * What a tab's label says. A tab someone named keeps its name; one still
+ * called "Tab N" takes its first window's title, and counts the rest — "Fix
+ * the login flow + 2". Worked out where it is drawn and never saved, so a
+ * chat's name never reaches the stored layout. The phone applies the same
+ * rule (mobile/src/data/layout/tabs.ts).
+ */
+export function tabDisplayName(
+  tab: Pick<WorkspaceTab, "name" | "layout">,
+  sessionsById: ReadonlyMap<string, Session>,
+): string {
+  if (!isDefaultTabName(tab.name)) return tab.name;
+  const windows = readingOrder(tab.layout.tiles.filter((tile) => !isFilesWidget(tile.widget)))
+    .map((id) => sessionsById.get(id))
+    .filter((session): session is Session => session !== undefined);
+  const first = windows[0];
+  if (!first) return tab.name;
+  const title = sessionTitle(first);
+  return windows.length > 1 ? `${title} + ${windows.length - 1}` : title;
+}
+
+/**
+ * What a window's rename field starts with: the name someone gave it, never a
+ * title worked out for it (a chat's name, or a server-made "<host> - <folder>"
+ * name). The displayed title goes in as the placeholder instead, so a chat's
+ * name reaches the server only if someone types it.
+ */
+export function windowRenameDraft(session: Pick<Session, "name" | "host_name">): string {
+  return sessionOwnName(session) ?? "";
+}
+
+/**
+ * What submitting a window's rename field asks the server for: the new name,
+ * null to clear the name, or undefined to send nothing — the field still
+ * holds the name it started with, or the name already stored.
+ */
+export function windowRenameRequest(
+  session: Pick<Session, "name" | "host_name">,
+  draft: string,
+): string | null | undefined {
+  const next = draft.trim() || null;
+  if (next === session.name || next === sessionOwnName(session)) return undefined;
+  return next;
+}
+
+/**
+ * What a tab's rename field starts with: its stored name, or nothing when it
+ * has none of its own ("Tab N", which is drawn as its window's title). The
+ * label goes in as the placeholder.
+ */
+export function tabRenameDraft(tab: Pick<WorkspaceTab, "name">): string {
+  return isDefaultTabName(tab.name) ? "" : tab.name;
+}
+
+/** The longest tab name the strip stores. */
+export const MAX_TAB_NAME_CHARS = 64;
+
+/**
+ * The name to store from a tab's rename field, or undefined to store
+ * nothing: an empty field keeps the tab's name, and so does the stored name.
+ */
+export function tabRenameRequest(
+  tab: Pick<WorkspaceTab, "name">,
+  draft: string,
+): string | undefined {
+  const name = draft.trim().slice(0, MAX_TAB_NAME_CHARS);
+  if (!name || name === tab.name) return undefined;
+  return name;
 }
 
 /** Full context for a title's tooltip: host, path, and what is running. */

@@ -47,6 +47,8 @@ interface DraggableTabProps {
   dragValues: TabDragValues;
   dragging: boolean;
   index: number;
+  /** What the tab says: `tabDisplayName`, never saved. */
+  label: string;
   onAccessibleReorder: (toIndex: number) => void;
   onActions: () => void;
   onBeginDrag: (tabId: string, name: string, index: number, count: number) => void;
@@ -75,6 +77,7 @@ export function DraggableTab({
   dragValues,
   dragging,
   index,
+  label,
   onAccessibleReorder,
   onActions,
   onBeginDrag,
@@ -92,7 +95,7 @@ export function DraggableTab({
   const connected = active && tab.layout.tiles.length > 0;
   const dragEnabled = tabCount > 1;
   const tabAccessibilityLabel = [
-    tab.name,
+    label,
     ...(attention ? [attentionAccessibilityLabel(attention)] : []),
     ...(flag ? [flagSummaryLabel(flag)] : []),
   ].join(", ");
@@ -113,7 +116,7 @@ export function DraggableTab({
             event.absoluteX - dragValues.stripWindowLeft.value + dragValues.scrollX.value;
           dragValues.pointerOffset.value = contentPointer - index * TAB_STEP;
           dragValues.translationX.value = 0;
-          scheduleOnRN(onBeginDrag, tab.id, tab.name, index, tabCount);
+          scheduleOnRN(onBeginDrag, tab.id, label, index, tabCount);
         })
         .onUpdate((event) => {
           dragValues.pointerAbsoluteX.value = event.absoluteX;
@@ -135,14 +138,14 @@ export function DraggableTab({
           dragValues.activeFrom.value = -1;
           dragValues.activeTo.value = -1;
           dragValues.translationX.value = 0;
-          scheduleOnRN(onFinishDrag, tab.id, tab.name, index, destination, moved);
+          scheduleOnRN(onFinishDrag, tab.id, label, index, destination, moved);
         })
         .onFinalize((_event, success) => {
           if (success || dragValues.activeFrom.value !== index) return;
           dragValues.activeFrom.value = -1;
           dragValues.activeTo.value = -1;
           dragValues.translationX.value = 0;
-          scheduleOnRN(onCancelDrag, tab.name);
+          scheduleOnRN(onCancelDrag, label);
         }),
     [
       dragEnabled,
@@ -153,7 +156,7 @@ export function DraggableTab({
       onFinishDrag,
       onIndexChange,
       tab.id,
-      tab.name,
+      label,
       tabCount,
     ],
   );
@@ -301,7 +304,7 @@ export function DraggableTab({
             variant="label"
             weight="medium"
           >
-            {tab.name}
+            {label}
           </Text>
           {/* The owner's own mark, a solid dot where the automatic badge is a
               plate: the worst one behind the tab. */}
@@ -310,7 +313,7 @@ export function DraggableTab({
       </GestureDetector>
       {canClose ? (
         <Pressable
-          accessibilityLabel={`Close ${tab.name}`}
+          accessibilityLabel={`Close ${label}`}
           accessibilityRole="button"
           onPress={onClose}
           style={styles.closeButton}

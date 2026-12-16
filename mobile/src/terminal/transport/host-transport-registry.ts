@@ -29,6 +29,17 @@ function publishOwnership(shared: SharedHostTransport): void {
   for (const [id, listener] of shared.ownershipListeners) listener(id === shared.owner);
 }
 
+/**
+ * The shared connection to a host, if one is open, without retaining it:
+ * something to recognise the same connection by later.
+ */
+export function peekHostTransport(
+  options: Pick<HostTransportOptions, "hostId" | "hostIdentityPublicKey">,
+): StreamingHostTransport | null {
+  const key = `${activeDeviceIdentityAccount()}:${options.hostId}:${options.hostIdentityPublicKey}`;
+  return registry.get(key)?.transport ?? null;
+}
+
 /** One WKWebView/RTC control channel per host, shared by every mounted consumer. */
 export function retainHostTransport(
   options: Omit<HostTransportOptions, "bridge">,

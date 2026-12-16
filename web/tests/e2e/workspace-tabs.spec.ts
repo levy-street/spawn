@@ -1,6 +1,6 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import type { LayoutV3 } from "../../src/lib/tabs";
-import { HOST_ID, mockApp, WORKSPACE_ID, workspace } from "./app-mocks";
+import { HOST_ID, mockApp, session, WORKSPACE_ID, workspace } from "./app-mocks";
 
 const THREE_TABS: LayoutV3 = {
   version: 3,
@@ -370,7 +370,58 @@ test("the + asks what goes in the tab and where, then makes the tab and the wind
   const added = layoutPatches(store.requests.workspacePatches)[0] as LayoutV3;
   expect(added.tabs.map((tab) => tab.name)).toEqual(["Alpha", "Beta", "Gamma", "Tab 4"]);
   expect(added.active_tab).toBe(added.tabs[3]?.id);
-  await expect(strip.getByRole("tab", { name: "Tab 4" })).toHaveAttribute("aria-selected", "true");
+  // Stored as "Tab 4", it is drawn with its window's title (`tabDisplayName`):
+  // the new shell's folder and what runs in it.
+  await expect(strip.getByRole("tab", { name: "~ · zsh" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(strip.getByRole("tab").nth(3)).toHaveText("~ · zsh");
+});
+
+test("a tab never named shows its window's title; a named tab keeps its name", async ({ page }) => {
+  const ids = ["c1", "c2", "c3", "c4"].map((n) => `00000000-0000-4000-8000-0000000000${n}`);
+  const tile = (id: string, x: number) => ({ session_id: id, x, y: 0, w: 12, h: 24 });
+  const store = await mockApp(page, {
+    sessions: [
+      session({ id: ids[0], name: "palette" }),
+      session({ id: ids[1], name: "builder" }),
+      session({ id: ids[2], name: "api" }),
+      session({ id: ids[3], name: "worker" }),
+    ],
+    workspaces: [
+      workspace({
+        layout: {
+          version: 3,
+          active_tab: "tab-1",
+          tabs: [
+            { id: "tab-1", name: "Tab 1", layout: { version: 3, tiles: [tile(ids[0], 0)] } },
+            { id: "tab-2", name: "Builds", layout: { version: 3, tiles: [tile(ids[1], 0)] } },
+            {
+              id: "tab-3",
+              name: "Tab 3",
+              layout: { version: 3, tiles: [tile(ids[3], 12), tile(ids[2], 0)] },
+            },
+          ],
+        } satisfies LayoutV3,
+      }),
+    ],
+  });
+  await page.goto(`/w/${WORKSPACE_ID}`);
+  const strip = page.getByRole("tablist", { name: "Workspace tabs" });
+  // Its first window's name; a named tab's own; the first in reading order
+  // and a count of the rest.
+  await expect.poll(() => paintedOrder(strip)).toEqual(["palette", "Builds", "api + 1"]);
+
+  // Renaming an unnamed tab starts from nothing, its label only a
+  // placeholder: leaving the field untouched stores nothing.
+  await strip.getByRole("tab", { name: "palette" }).click();
+  const field = page.getByRole("textbox", { name: "Rename palette" });
+  await expect(field).toHaveValue("");
+  await expect(field).toHaveAttribute("placeholder", "palette");
+  await field.blur();
+  await expect(strip.getByRole("tab", { name: "palette" })).toBeVisible();
+  expect(layoutPatches(store.requests.workspacePatches)).toHaveLength(0);
 });
 
 test("dragging a tab down onto the canvas folds its windows into the open one", async ({

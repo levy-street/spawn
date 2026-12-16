@@ -35,6 +35,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { SessionStatusDot } from "@/components/ui/status";
 import { restartSessionAgent } from "@/components/workspace/agent-restart";
 import { AgentSwitcher } from "@/components/workspace/agent-switcher";
+import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import { useLostSessionRestart } from "@/hooks/useLostSessionRestart";
 import { useMarkSessionsSeen } from "@/hooks/useMarkSessionsSeen";
 import { usePendingLaunchDrain } from "@/hooks/usePendingLaunchDrain";
@@ -51,7 +52,12 @@ import { cachedListItem } from "@/lib/cached-list-item";
 import { askWindowHost } from "@/lib/conversation-inspect";
 import { remove as removeTile } from "@/lib/grid";
 import { isRestartConflict } from "@/lib/lost-session-restart";
-import { sessionAtShell, sessionTitle } from "@/lib/sessions";
+import {
+  sessionAtShell,
+  sessionTitle,
+  windowRenameDraft,
+  windowRenameRequest,
+} from "@/lib/sessions";
 import { type LayoutV3, tabOfSession, withTabTiles } from "@/lib/tabs";
 import { cn } from "@/lib/utils";
 
@@ -73,6 +79,7 @@ function updateSessionCaches(
 }
 
 export function SessionView({ sessionId }: { sessionId: string }) {
+  useChatTitlesVersion();
   const router = useRouter();
   const queryClient = useQueryClient();
   const [editingName, setEditingName] = useState(false);
@@ -267,8 +274,10 @@ export function SessionView({ sessionId }: { sessionId: string }) {
 
   const submitRename = () => {
     if (!session) return;
-    const next = draftName.trim() || null;
-    if (next === session.name) {
+    // The field starts with the window's own name, never its displayed title,
+    // so a chat's name (`lib/chat-titles.ts`) reaches the server only typed.
+    const next = windowRenameRequest(session, draftName);
+    if (next === undefined) {
       setEditingName(false);
       return;
     }
@@ -316,6 +325,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
             autoFocus
             aria-label="Session name"
             value={draftName}
+            placeholder={title}
             disabled={renameM.isPending}
             onChange={(event) => setDraftName(event.target.value)}
             onBlur={submitRename}
@@ -376,7 +386,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
         >
           <DropdownMenuItem
             onSelect={() => {
-              setDraftName(session.name ?? title);
+              setDraftName(windowRenameDraft(session));
               setEditingName(true);
             }}
           >

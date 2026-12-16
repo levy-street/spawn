@@ -10,6 +10,7 @@ import type { AgentOut } from "@/data/api/schemas/agents";
 import type { SessionOut } from "@/data/api/schemas/sessions";
 import { identifyAgent } from "@/data/selectors/agent";
 import { activityTone, sessionTitle } from "@/data/selectors/session";
+import { useChatTitlesVersion } from "@/data/stores/chat-titles";
 import { spacing } from "@/theme";
 
 export interface HostSessionListProps {
@@ -19,6 +20,8 @@ export interface HostSessionListProps {
 }
 
 export function HostSessionList({ agents, sessions, onOpen }: HostSessionListProps) {
+  // A chat name arriving from the host retitles the list.
+  useChatTitlesVersion();
   return (
     <View style={styles.section}>
       <SectionHeader

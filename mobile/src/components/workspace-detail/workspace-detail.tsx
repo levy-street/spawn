@@ -32,12 +32,13 @@ import {
 } from "@/components/workspace-detail/workspace-detail-states";
 import { WorkspaceHeader } from "@/components/workspace-detail/workspace-header";
 import { WorkspaceFolderSheet } from "@/components/workspaces/workspace-folder-sheet";
-import { canAddTab } from "@/data/layout/tabs";
+import { canAddTab, tabDisplayName, tabRenameChanges, tabRenameDraft } from "@/data/layout/tabs";
 import { canAddTile } from "@/data/layout/tiles";
 import { useWorkspaceDetail } from "@/data/queries/workspace-detail";
 import { sessionAgent } from "@/data/selectors/agent";
 import { sessionTitle } from "@/data/selectors/session";
 import { selectActiveTabId } from "@/data/selectors/workspace";
+import { useChatTitlesVersion } from "@/data/stores/chat-titles";
 import { useConnectionStore } from "@/data/stores/connection";
 import type { Host, Session, Workspace } from "@/data/types/domain";
 import type { Tile, WorkspaceTab } from "@/data/types/layout";
@@ -55,7 +56,7 @@ export interface WorkspaceDetailProps {
 
 type RenameTarget =
   | { kind: "workspace"; id: string; value: string }
-  | { kind: "tab"; id: string; value: string }
+  | { kind: "tab"; id: string; value: string; placeholder: string }
   | { kind: "session"; id: string; value: string };
 
 interface ConfirmationState {
@@ -90,6 +91,8 @@ export function WorkspaceDetail({
   const refreshDetail = detail.refresh;
   const detailRefreshing = detail.refreshing;
   const transports = useConnectionStore((state) => state.sessionTransports);
+  // A chat name arriving from a host redraws window and unnamed-tab titles.
+  useChatTitlesVersion();
   const dragProgress = useSharedValue(0);
   const progressEnvelopeRef = useRef("");
   const [selectedTabId, setSelectedTabId] = useState<string | null>(null);
@@ -305,11 +308,12 @@ export function WorkspaceDetail({
   const closeTab = useCallback(
     (tab: WorkspaceTab) => {
       if (!workspace) return;
+      const label = tabDisplayName(tab, sessionsById, agents);
       const close = () => {
         void run(
           () => actions.deleteTab(workspace, tab.id),
           () => setTabTarget(null),
-          `Closed ${tab.name}`,
+          `Closed ${label}`,
         );
       };
       if (!tab.layout.tiles.some((tile) => !tile.widget)) {
@@ -317,7 +321,7 @@ export function WorkspaceDetail({
         return;
       }
       setConfirmation({
-        title: `Close ${tab.name}?`,
+        title: `Close ${label}?`,
         description: "Every session in this tab will be killed and deleted.",
         confirmLabel: "Close tab",
         onConfirm: () => {
@@ -326,7 +330,7 @@ export function WorkspaceDetail({
         },
       });
     },
-    [actions, run, workspace],
+    [actions, agents, run, sessionsById, workspace],
   );
 
   const renderPage = useCallback(
@@ -417,6 +421,7 @@ export function WorkspaceDetail({
       >
         <TabStrip
           activeIndex={activeIndex}
+          agents={agents}
           addBusy={busy}
           canAdd={canAddTab(workspace.layout)}
           onActions={setTabTarget}
@@ -571,6 +576,7 @@ export function WorkspaceDetail({
               );
             }
           }}
+          tabLabel={(tab) => tabDisplayName(tab, sessionsById, agents)}
           tile={moveTile}
           visible={moveTile !== null}
           workspace={workspace}
@@ -578,7 +584,17 @@ export function WorkspaceDetail({
         <TabActionsSheet
           onDelete={closeTab}
           onDismiss={() => setTabTarget(null)}
-          onRename={(tab) => setRenameTarget({ kind: "tab", id: tab.id, value: tab.name })}
+          onRename={(tab) =>
+            // The tab's stored name (empty for "Tab N"), never the label it
+            // shows, which may be a chat's name: that is only the placeholder.
+            setRenameTarget({
+              kind: "tab",
+              id: tab.id,
+              value: tabRenameDraft(tab),
+              placeholder: tabDisplayName(tab, sessionsById, agents),
+            })
+          }
+          tabLabel={(tab) => tabDisplayName(tab, sessionsById, agents)}
           onReorder={(tab, offset) => {
             const index = workspace.layout.tabs.findIndex((candidate) => candidate.id === tab.id);
             actions.reorderTab(workspace, tab.id, index + offset);
@@ -606,11 +622,22 @@ export function WorkspaceDetail({
         <RenameDialog
           allowEmpty={renameTarget?.kind === "session"}
           initialValue={renameTarget?.value ?? ""}
+          {...(renameTarget?.kind === "tab" ? { placeholder: renameTarget.placeholder } : {})}
           loading={busy}
           maxLength={renameTarget?.kind === "tab" ? 64 : 128}
           onDismiss={() => setRenameTarget(null)}
           onSubmit={(value) => {
             if (!renameTarget) return;
+            if (renameTarget.kind === "tab") {
+              // The stored name submitted untouched saves nothing.
+              const tab = workspace.layout.tabs.find(
+                (candidate) => candidate.id === renameTarget.id,
+              );
+              if (!tab || !tabRenameChanges(tab, value)) {
+                setRenameTarget(null);
+                return;
+              }
+            }
             const operation = (() => {
               if (renameTarget.kind === "workspace")
                 return actions.renameWorkspace(workspace, value);

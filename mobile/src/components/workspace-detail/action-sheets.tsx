@@ -183,9 +183,22 @@ export interface MovePaneSheetProps {
   workspace: Workspace;
   onDismiss: () => void;
   onMove: (tabId: string) => void;
+  /** What each tab is called on screen (`tabDisplayName`); its name otherwise. */
+  tabLabel?: (tab: WorkspaceTab) => string;
 }
 
-export function MovePaneSheet({ visible, tile, workspace, onDismiss, onMove }: MovePaneSheetProps) {
+function storedTabName(tab: WorkspaceTab): string {
+  return tab.name;
+}
+
+export function MovePaneSheet({
+  visible,
+  tile,
+  workspace,
+  onDismiss,
+  onMove,
+  tabLabel = storedTabName,
+}: MovePaneSheetProps) {
   const sourceTabId = tile
     ? (workspace.layout.tabs.find((tab) =>
         tab.layout.tiles.some((candidate) => candidate.session_id === tile.session_id),
@@ -196,7 +209,7 @@ export function MovePaneSheet({ visible, tile, workspace, onDismiss, onMove }: M
         const canMove = canMovePaneToTab(workspace.layout, tile.session_id, tab.id);
         return {
           id: tab.id,
-          label: tab.name,
+          label: tabLabel(tab),
           disabled: !canMove,
           ...(canMove
             ? {}
@@ -294,12 +307,15 @@ export interface TabActionsSheetProps {
   onRename: (tab: WorkspaceTab) => void;
   onReorder: (tab: WorkspaceTab, offset: -1 | 1) => void;
   onDelete: (tab: WorkspaceTab) => void;
+  /** What the tab is called on screen (`tabDisplayName`); its name otherwise. */
+  tabLabel?: (tab: WorkspaceTab) => string;
 }
 
 export function TabActionsSheet({
   visible,
   tab,
   workspace,
+  tabLabel = storedTabName,
   onDismiss,
   onRename,
   onReorder,
@@ -352,7 +368,7 @@ export function TabActionsSheet({
       actions={actions}
       onDismiss={onDismiss}
       visible={visible && tab !== null}
-      {...(tab === null ? {} : { title: tab.name })}
+      {...(tab === null ? {} : { title: tabLabel(tab) })}
     />
   );
 }

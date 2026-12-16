@@ -127,6 +127,7 @@ jest.mock("@/theme", () => {
 function props(overrides: Partial<TerminalHeaderProps> = {}): TerminalHeaderProps {
   return {
     title: "Build",
+    ownName: "Build",
     hostName: "studio",
     cwd: "/Users/dev/spawn",
     foregroundCommand: "codex",
@@ -249,6 +250,60 @@ describe("TerminalHeader", () => {
     expect(input.onCopyMode).toHaveBeenCalledTimes(1);
     expect(input.onDiagnostics).toHaveBeenCalledTimes(1);
     expect(input.onKill).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("TerminalHeader rename", () => {
+  beforeEach(() => {
+    mockMenuProps = null;
+  });
+
+  function rename(): void {
+    mockMenuProps?.entries.find((entry) => entry.id === "rename")?.onPress?.();
+  }
+
+  test("starts from the window's own name, the title shown only as the placeholder", async () => {
+    await renderHeader(props({ title: "Fix the login flow", ownName: "" }));
+    await act(async () => rename());
+    const field = screen.getByLabelText("Session name");
+    expect(field).toHaveProp("value", "");
+    expect(field).toHaveProp("placeholder", "Fix the login flow");
+  });
+
+  test("a field left alone saves nothing while the title shown changes", async () => {
+    const onRename = jest.fn(async () => undefined);
+    const view = await renderHeader(props({ title: "Build", ownName: "Build", onRename }));
+    await act(async () => rename());
+    // While the field is open, the title shown moves on (a chat renamed).
+    const changed = props({ title: "Fix the login flow", ownName: "Build", onRename });
+    await view.rerender(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <TerminalHeader {...changed} />
+      </SafeAreaProvider>,
+    );
+    await act(async () => {
+      fireEvent(screen.getByLabelText("Session name"), "submitEditing");
+    });
+    expect(onRename).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("mock-dialog")).toBeNull();
+  });
+
+  test("a typed name is saved", async () => {
+    const onRename = jest.fn(async () => undefined);
+    await renderHeader(props({ title: "Fix the login flow", ownName: "", onRename }));
+    await act(async () => rename());
+    await act(async () => {
+      fireEvent.changeText(screen.getByLabelText("Session name"), " Deploy ");
+    });
+    await act(async () => {
+      fireEvent(screen.getByLabelText("Session name"), "submitEditing");
+    });
+    expect(onRename).toHaveBeenCalledWith("Deploy");
   });
 });
 
