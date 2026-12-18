@@ -17,7 +17,6 @@ import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { SessionFilesAside, SessionFilesPanel } from "@/components/files/session-files-aside";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
-import { agentDisplayName } from "@/components/icons/AgentIcon";
 import { SessionFlagOrb } from "@/components/session/session-flag-orb";
 import { SessionTranscriptsDialog } from "@/components/session/session-transcripts-dialog";
 import { ConnectionChip } from "@/components/terminal/ConnectionChip";
@@ -35,6 +34,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { SessionStatusDot } from "@/components/ui/status";
 import { restartSessionAgent } from "@/components/workspace/agent-restart";
 import { AgentSwitcher } from "@/components/workspace/agent-switcher";
+import { AgentUpdateChip } from "@/components/workspace/agent-update-chip";
 import { useChatTitlesVersion } from "@/hooks/useChatTitles";
 import { useLostSessionRestart } from "@/hooks/useLostSessionRestart";
 import { useMarkSessionsSeen } from "@/hooks/useMarkSessionsSeen";
@@ -439,26 +439,12 @@ export function SessionView({ sessionId }: { sessionId: string }) {
       <div className="flex min-h-0 flex-1">
         <div ref={watchLostSession} className="relative min-h-0 min-w-0 flex-1 @container/term">
           <div ref={attach} className="size-full" />
-          {agentNotice === "update_installed" &&
-            session.status === "running" &&
-            !sessionAtShell(session) && (
-              <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-2">
-                <div
-                  role="status"
-                  className="pointer-events-auto flex max-w-full items-center gap-2 rounded-lg border border-border bg-popover px-3 py-1.5 text-xs shadow-lg"
-                >
-                  <span className="truncate text-muted-foreground">
-                    {agentDisplayName(session.foreground_command)} installed an update.
-                  </span>
-                  <Button size="sm" disabled={restartM.isPending} onClick={() => restartM.mutate()}>
-                    <RotateCcw className="size-3.5" aria-hidden />
-                    {restartM.isPending
-                      ? "Restarting…"
-                      : `Restart ${agentDisplayName(session.foreground_command)}`}
-                  </Button>
-                </div>
-              </div>
-            )}
+          <AgentUpdateChip
+            session={session}
+            agentNotice={agentNotice}
+            restarting={restartM.isPending}
+            onRestart={() => restartM.mutate()}
+          />
           {(session.status === "exited" || session.status === "killed") && (
             <div className="absolute inset-0 z-20 grid place-items-center bg-background/75 backdrop-blur-[2px]">
               <div className="flex flex-col items-center gap-3 rounded-lg border border-border bg-popover p-4 shadow-lg">

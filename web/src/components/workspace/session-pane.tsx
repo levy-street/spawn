@@ -25,7 +25,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useDaemonConnection } from "@/components/hosts/DaemonConnectionsProvider";
-import { AgentIcon, agentDisplayName } from "@/components/icons/AgentIcon";
+import { AgentIcon } from "@/components/icons/AgentIcon";
 import { SessionFlagOrb } from "@/components/session/session-flag-orb";
 import { SessionTranscriptsDialog } from "@/components/session/session-transcripts-dialog";
 import { useLiveTerminal } from "@/components/terminal/LiveTerminalProvider";
@@ -58,6 +58,7 @@ import { cn } from "@/lib/utils";
 import { shellQuote } from "./agent-command";
 import { restartSessionAgent } from "./agent-restart";
 import { AgentSwitcher } from "./agent-switcher";
+import { AgentUpdateChip } from "./agent-update-chip";
 import { WhereChip } from "./where-chip";
 
 /** Trailing shortcut hint in a menu row — the gesture that does the same thing. */
@@ -599,38 +600,12 @@ export function SessionPane({
       {session ? (
         <div ref={watchLostSession} className="relative min-h-0 flex-1 @container/term">
           <div ref={attach} className="size-full" />
-          {agentNotice === "update_installed" &&
-            session.status === "running" &&
-            !sessionAtShell(session) && (
-              /* The agent's own status bar says it has updated itself and needs
-               relaunching. Offered here, over the pane, as the one click the
-               notice is asking for: quit, relaunch on the new version, resume
-               the conversation. Kept off the bottom rows, where the agent's
-               prompt and that status bar live. Only while an agent holds the
-               foreground: a notice left on screen by one that has quit names
-               nothing to restart. */
-              <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-2">
-                <div
-                  role="status"
-                  className="pointer-events-auto flex max-w-full items-center gap-2 rounded-lg border border-border bg-popover px-3 py-1.5 text-xs shadow-lg"
-                >
-                  <span className="truncate text-muted-foreground">
-                    {agentDisplayName(session.foreground_command)} installed an update.
-                  </span>
-                  <button
-                    type="button"
-                    disabled={restartM.isPending}
-                    onClick={() => restartM.mutate()}
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2.5 font-medium text-primary-foreground disabled:opacity-50"
-                  >
-                    <RotateCcw className="size-3.5" aria-hidden />
-                    {restartM.isPending
-                      ? "Restarting…"
-                      : `Restart ${agentDisplayName(session.foreground_command)}`}
-                  </button>
-                </div>
-              </div>
-            )}
+          <AgentUpdateChip
+            session={session}
+            agentNotice={agentNotice}
+            restarting={restartM.isPending}
+            onRestart={() => restartM.mutate()}
+          />
           {(session.status === "exited" || session.status === "killed") && (
             <div className="absolute inset-0 z-20 grid place-items-center bg-background/75 backdrop-blur-[2px]">
               <div className="flex max-w-xs flex-col items-center gap-3 rounded-lg border border-border bg-popover p-4 text-center shadow-lg">
