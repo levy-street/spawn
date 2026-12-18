@@ -3,6 +3,7 @@ import * as Linking from "expo-linking";
 import { AppState } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import type { AgentRestartResult } from "@/components/launcher/agent-restart";
+import { resetAgentUpdateDismissals } from "@/components/terminal-ui/agent-update-dismissals";
 import { LAUNCH_FOCUS_DELAY_MS } from "@/components/terminal-ui/launch-focus";
 import { resetPinnedCommandsCache } from "@/components/terminal-ui/pinned-commands";
 import {
@@ -43,6 +44,7 @@ jest.mock("expo-linking", () => ({
 }));
 
 interface MockHeaderProps {
+  onCopyMode?: () => void;
   onKill?: () => void;
   onRestart?: () => void;
 }
@@ -98,7 +100,13 @@ jest.mock("@/components/terminal-ui/session-target-sheets", () => ({
 jest.mock("@/components/terminal-ui/font-size-sheet", () => ({ FontSizeSheet: () => null }));
 jest.mock("@/components/terminal-ui/diagnostics-sheet", () => ({ DiagnosticsSheet: () => null }));
 jest.mock("@/components/terminal-ui/transcripts-sheet", () => ({ TranscriptsSheet: () => null }));
-jest.mock("@/components/terminal-ui/selection-toolbar", () => ({ SelectionToolbar: () => null }));
+let mockSelectionToolbar: { onCancel?: () => void; visible?: boolean } = {};
+jest.mock("@/components/terminal-ui/selection-toolbar", () => ({
+  SelectionToolbar: (props: { onCancel?: () => void; visible?: boolean }) => {
+    mockSelectionToolbar = props;
+    return null;
+  },
+}));
 jest.mock("@/components/terminal-ui/upload-progress-bar", () => ({
   UploadProgressBar: () => null,
 }));
@@ -175,6 +183,7 @@ interface MockSurfaceProps {
   onStateChange?: (state: "connecting" | "ready" | "failed") => void;
   onError?: (error: { code: string; message: string; retryable: boolean }) => void;
   onAttachResult?: (notRunning: boolean) => void;
+  onAgentNotice?: (notice: "update_installed" | "codex_no_daemon_refused" | null) => void;
 }
 
 let mockTerminalSurfaceProps: MockSurfaceProps = {};
@@ -270,12 +279,13 @@ interface OverlayOverrides {
   onKill?: () => Promise<void>;
   onRecheck?: () => Promise<SessionOut | null>;
   onRestart?: (expectedStartedAt?: string) => Promise<AgentRestartResult>;
+  session?: SessionOut;
 }
 
 async function renderOverlay(overrides: boolean | OverlayOverrides = false) {
   const options: OverlayOverrides =
     typeof overrides === "boolean" ? { focused: overrides } : overrides;
-  await render(
+  return await render(
     <SafeAreaProvider
       initialMetrics={{
         frame: { x: 0, y: 0, width: 390, height: 844 },
@@ -297,7 +307,7 @@ async function renderOverlay(overrides: boolean | OverlayOverrides = false) {
               plan: { kind: "shell" as const },
             }))
           }
-          session={session}
+          session={options.session ?? session}
         />
       </ThemeProvider>
     </SafeAreaProvider>,
@@ -819,5 +829,110 @@ describe("a restart this screen makes by itself", () => {
       jest.advanceTimersByTime(LAUNCH_FOCUS_DELAY_MS);
     });
     expect(mockFocus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the agent's 'Update installed' notice", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockTerminalSurfaceProps = {};
+    resetAgentUpdateDismissals();
+  });
+
+  const claude: SessionOut = { ...session, foreground_command: "claude" };
+
+  async function announce(notice: "update_installed" | null) {
+    await act(async () => {
+      mockTerminalSurfaceProps.onAgentNotice?.(notice);
+    });
+  }
+
+  test("is a compact chip with a secondary Restart and a Dismiss", async () => {
+    const onRestart = jest.fn(async () => ({
+      kind: "restarted" as const,
+      plan: { kind: "shell" as const },
+    }));
+    await renderOverlay({ session: claude, onRestart });
+    await announce("update_installed");
+    expect(screen.getByTestId("terminal-notice-compact")).toBeOnTheScreen();
+    expect(screen.getByText("Update installed")).toBeOnTheScreen();
+    expect(screen.getByLabelText("Claude Code installed an update.")).toBeOnTheScreen();
+    expect(screen.getByLabelText("Restart Claude Code")).toBeOnTheScreen();
+    expect(screen.getByLabelText("Dismiss")).toBeOnTheScreen();
+    await act(async () => {
+      fireEvent.press(screen.getByTestId("terminal-notice-action"));
+    });
+    await waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1));
+  });
+
+  test("Dismiss hides it for this run, through the notice going off and on, and touches nothing", async () => {
+    const onRestart = jest.fn(async () => ({
+      kind: "restarted" as const,
+      plan: { kind: "shell" as const },
+    }));
+    await renderOverlay({ session: claude, onRestart });
+    await announce("update_installed");
+    await act(async () => {
+      fireEvent.press(screen.getByLabelText("Dismiss"));
+    });
+    expect(screen.queryByText("Update installed")).toBeNull();
+    await announce(null);
+    await announce("update_installed");
+    expect(screen.queryByText("Update installed")).toBeNull();
+    expect(onRestart).not.toHaveBeenCalled();
+    expect(mockSendKey).not.toHaveBeenCalled();
+  });
+
+  test("a new run of the window (a new started_at) shows it again", async () => {
+    const first = await renderOverlay({ session: claude });
+    await announce("update_installed");
+    await act(async () => {
+      fireEvent.press(screen.getByLabelText("Dismiss"));
+    });
+    expect(screen.queryByText("Update installed")).toBeNull();
+    // Opened again on the same run, it stays dismissed.
+    await first.unmount();
+    const again = await renderOverlay({ session: claude });
+    await announce("update_installed");
+    expect(screen.queryByText("Update installed")).toBeNull();
+    await again.unmount();
+    await renderOverlay({
+      session: { ...claude, started_at: "2026-08-23T00:00:00Z" },
+    });
+    await announce("update_installed");
+    expect(screen.getByText("Update installed")).toBeOnTheScreen();
+  });
+
+  test("steps aside while the selection toolbar holds the top, and comes back after", async () => {
+    await renderOverlay({ session: claude });
+    await announce("update_installed");
+    expect(screen.getByText("Update installed")).toBeOnTheScreen();
+    await act(async () => {
+      mockHeaderProps.onCopyMode?.();
+    });
+    expect(mockSelectionToolbar.visible).toBe(true);
+    expect(screen.queryByText("Update installed")).toBeNull();
+    await act(async () => {
+      mockSelectionToolbar.onCancel?.();
+    });
+    expect(mockSelectionToolbar.visible).toBe(false);
+    expect(screen.getByText("Update installed")).toBeOnTheScreen();
+    // Dismissed, it does not come back when the selection ends.
+    await act(async () => {
+      fireEvent.press(screen.getByLabelText("Dismiss"));
+    });
+    await act(async () => {
+      mockHeaderProps.onCopyMode?.();
+    });
+    await act(async () => {
+      mockSelectionToolbar.onCancel?.();
+    });
+    expect(screen.queryByText("Update installed")).toBeNull();
+  });
+
+  test("shows nothing at a shell", async () => {
+    await renderOverlay({ session: { ...session, foreground_command: "zsh" } });
+    await announce("update_installed");
+    expect(screen.queryByText("Update installed")).toBeNull();
   });
 });

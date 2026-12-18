@@ -1,6 +1,6 @@
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
 import Animated, { useAnimatedStyle } from "react-native-reanimated";
@@ -8,6 +8,11 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { AgentRestartResult } from "@/components/launcher/agent-restart";
 import type { ShellCommandSink } from "@/components/launcher/shell-handoff";
 import { TerminalAccessoryBar } from "@/components/terminal-ui/accessory-bar";
+import {
+  agentUpdateRunKey,
+  dismissAgentUpdate,
+  isAgentUpdateDismissed,
+} from "@/components/terminal-ui/agent-update-dismissals";
 import { AttachmentSheet } from "@/components/terminal-ui/attachment-sheet";
 import { ConnectionStateOverlay } from "@/components/terminal-ui/connection-status";
 import { DiagnosticsSheet } from "@/components/terminal-ui/diagnostics-sheet";
@@ -241,6 +246,16 @@ export function TerminalOverlay({
   // the worker. The one notice so far asks for a restart, which is offered
   // right on it.
   const [agentNotice, setAgentNotice] = useState<AgentNotice | null>(null);
+  // "Update installed" stays on the agent's status bar for as long as it
+  // runs, so it can be dismissed: for this run of the agent in this window
+  // (session id + started_at), in memory for the app's life
+  // (`agent-update-dismissals.ts`). Nothing but the drawing changes.
+  const updateRun = agentUpdateRunKey(session.id, session.started_at);
+  const [, noteDismissal] = useReducer((count: number) => count + 1, 0);
+  const dismissUpdateNotice = (): void => {
+    dismissAgentUpdate(updateRun);
+    noteDismissal();
+  };
   const [restarting, setRestarting] = useState(false);
   // The next launch typed here was queued by a restart this screen made by
   // itself, and is typed without raising the keyboard.
@@ -710,14 +725,22 @@ export function TerminalOverlay({
         </View>
         {agentNotice === "update_installed" &&
         session.status === "running" &&
-        !isShellCommand(session.foreground_command) ? (
+        !isShellCommand(session.foreground_command) &&
+        !isAgentUpdateDismissed(updateRun) &&
+        // The selection toolbar (Copy / Cancel) takes the top of the
+        // terminal while it is up; a tap meant for Cancel must not restart.
+        !selectionVisible ? (
           <TerminalNotice
+            accessibilityMessage={`${updatedAgentName} installed an update.`}
             action={{
-              label: restarting ? "Restarting…" : `Restart ${updatedAgentName}`,
+              accessibilityLabel: restarting ? "Restarting…" : `Restart ${updatedAgentName}`,
+              label: restarting ? "Restarting…" : "Restart",
               disabled: restarting,
               onPress: restartFromHere,
             }}
-            message={`${updatedAgentName} installed an update.`}
+            compact
+            message="Update installed"
+            onDismiss={dismissUpdateNotice}
           />
         ) : (
           <TerminalNotice message={transfers.notice} />
