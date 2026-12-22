@@ -83,14 +83,26 @@ import {
   useHostListingPoll,
 } from "@/data/queries/files";
 import { qk } from "@/data/queryKeys";
+import { hostLiveStatus } from "@/data/selectors/host-live";
 import { useConnectionStore } from "@/data/stores/connection";
 import { useFileViewOptions } from "@/data/stores/explorer-prefs";
 import { useAppActive } from "@/lib/app-active";
 import { haptics } from "@/lib/haptics";
 import { HostTransportSurface } from "@/terminal/HostTransportSurface";
-import { HOST_CONSUMER_LIMIT_CODE } from "@/terminal/transport/host-ctl-codec";
-import type { HostTransport, TransportError, TransportState } from "@/terminal/transport/types";
+import {
+  HOST_CONSUMER_LIMIT_CODE,
+  HOST_CONSUMER_LIMIT_MESSAGE,
+} from "@/terminal/transport/host-ctl-codec";
+import { peekHostTransport } from "@/terminal/transport/host-transport-registry";
+import {
+  CONNECT_TIMEOUT_MESSAGE,
+  type HostTransport,
+  LOST_CONNECTION_MESSAGE,
+  type TransportError,
+  type TransportState,
+} from "@/terminal/transport/types";
 import { spacing, useTheme } from "@/theme";
+import { sizing } from "@/theme/sizing";
 
 /** Where the body asks to go. `ancestor` is a folder above this one: a breadcrumb, or Go to folder. */
 export interface FolderNavigation {
@@ -219,12 +231,47 @@ export function FileBrowserBody({
     setTransportError(null);
   }, [holdsChannel]);
 
+  /** A fresh channel for this folder: Try again, and the reopens below. */
+  const reopenChannel = useCallback(() => {
+    setTransport(null);
+    setTransportState("idle");
+    setTransportError(null);
+    setTransportGeneration((generation) => generation + 1);
+  }, []);
+
   const ready = holdsChannel && transport !== null && transportState === "ready";
   // While this folder has no channel, what the host's connection says about
-  // itself (no room, can't open, being replaced): the host card's words, and
-  // the browser's file browser says the same (`lib/host-live-status.ts`).
+  // itself (no room, can't open, being replaced, reconnecting): the host
+  // card's words, and the browser's file browser says the same
+  // (`lib/host-live-status.ts`).
   const hostProblem = useConnectionStore((current) => current.hostProblems[hostId] ?? null);
-  const waitingProblem = holdsChannel && !ready ? hostProblem : null;
+  const rootState = useConnectionStore((current) => current.hostTransports[hostId] ?? null);
+  const rootSeenReady = useConnectionStore((current) => current.hostsSeenReady[hostId] === true);
+  const hostConnection = hostLiveStatus(
+    { name: hostName, status: "online" },
+    { state: rootState, problem: hostProblem, seenReady: rootSeenReady },
+  );
+  const waitingProblem =
+    holdsChannel && !ready && hostConnection.reconnecting ? hostConnection.label : null;
+
+  // A failed channel is gone: it never hears its host's connection again. So
+  // while the app still tries that connection, the folder waits for it, and
+  // opens a new channel once on each return to the foreground and once each
+  // time the connection is ready again. It has no timer of its own.
+  const channelFailed = holdsChannel && transportState === "failed";
+  const rootTrying = rootState !== null && rootState !== "ready" && rootState !== "failed";
+  const rootWasReady = useRef(rootState === "ready");
+  useEffect(() => {
+    const becameReady = rootState === "ready" && !rootWasReady.current;
+    rootWasReady.current = rootState === "ready";
+    if (becameReady && channelFailed) reopenChannel();
+  }, [channelFailed, reopenChannel, rootState]);
+  const wasActive = useRef(appActive);
+  useEffect(() => {
+    const returned = appActive && !wasActive.current;
+    wasActive.current = appActive;
+    if (returned && channelFailed) reopenChannel();
+  }, [appActive, channelFailed, reopenChannel]);
   // Home is the same for every folder on a host, so a folder pushed over
   // another knows where it is before its own channel opens.
   const home = useHostHome(hostId, transport, ready);
@@ -571,28 +618,27 @@ export function FileBrowserBody({
   const chosenDeletable = useMemo(() => chosen.filter((entry) => !isLink(entry)), [chosen]);
   const everythingSelected = allShownSelected(selection, shown);
 
-  if (holdsChannel && transportState === "failed") {
+  // Waiting on a host's connection that is being rebuilt is not a dead end.
+  if (channelFailed && !rootTrying) {
     return (
       <View style={[styles.root, { backgroundColor: theme.colors.background }]}>
         <EmptyState
           action={
-            <Button
-              onPress={() => {
-                setTransport(null);
-                setTransportState("idle");
-                setTransportError(null);
-                setTransportGeneration((generation) => generation + 1);
-              }}
-              variant="outline"
-            >
+            <Button onPress={reopenChannel} variant="outline">
               Try again
             </Button>
           }
           description={
-            // Too many views is something the person can fix; say so.
-            transportError?.code === HOST_CONSUMER_LIMIT_CODE
-              ? transportError.message
-              : "The direct host connection could not be established."
+            <FailedChannelDescription
+              {...failedChannelMessage(
+                rootState,
+                hostProblem,
+                transportError ??
+                  (rootState === "failed"
+                    ? (peekHostTransport({ hostId, hostIdentityPublicKey })?.lastError ?? null)
+                    : null),
+              )}
+            />
           }
           icon="Unplug"
           title="Files unavailable"
@@ -708,7 +754,7 @@ export function FileBrowserBody({
       onTouchStart={notePollUse}
       style={[styles.root, { backgroundColor: theme.colors.background }]}
     >
-      {holdsChannel ? (
+      {holdsChannel && !channelFailed ? (
         <HostTransportSurface
           hostId={hostId}
           hostIdentityPublicKey={hostIdentityPublicKey}
@@ -937,6 +983,55 @@ export function FileBrowserBody({
   );
 }
 
+/** Words a failed channel can say to a person as they are. */
+const PERSON_FIT_CHANNEL_MESSAGES: ReadonlySet<string> = new Set([
+  HOST_CONSUMER_LIMIT_MESSAGE,
+  LOST_CONNECTION_MESSAGE,
+  CONNECT_TIMEOUT_MESSAGE,
+]);
+
+/**
+ * Why the folder has no channel: the host card's words when the host's
+ * connection itself has failed; the channel's own when they are fit for a
+ * person (too many views is something the person can fix); otherwise the
+ * plain sentence.
+ */
+function failedChannelMessage(
+  rootState: TransportState | null,
+  hostProblem: string | null,
+  error: TransportError | null,
+): { message: string; reason: string | null } {
+  if (rootState === "failed" && hostProblem) return { message: hostProblem, reason: null };
+  if (
+    error &&
+    (error.code === HOST_CONSUMER_LIMIT_CODE || PERSON_FIT_CHANNEL_MESSAGES.has(error.message))
+  )
+    return { message: error.message, reason: null };
+  // The plain sentence names the failure's code under it, so a failure no
+  // sentence knows yet can still be told apart. The code only: a fixed
+  // identifier, never the message or anything that carries an id.
+  const code = error?.code ?? null;
+  return {
+    message: "The direct host connection could not be established.",
+    reason: code !== null && /^[a-z0-9_]{1,64}$/u.test(code) ? code : null,
+  };
+}
+
+function FailedChannelDescription({ message, reason }: { message: string; reason: string | null }) {
+  return (
+    <View style={styles.failedCopy}>
+      <Text color="mutedForeground" style={[styles.centeredText, styles.failedText]} variant="body">
+        {message}
+      </Text>
+      {reason ? (
+        <Text color="mutedForeground" selectable style={styles.centeredText} variant="caption">
+          Reason: {reason}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 /** One line about the folder as a whole, above its rows: a refusal, a change, a limit. */
 function FolderNotice({
   action,
@@ -980,7 +1075,14 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     padding: spacing[6],
   },
+  centeredText: { textAlign: "center" },
   content: { flex: 1 },
+  // As the empty state sets its own description.
+  failedCopy: { gap: spacing[1], maxWidth: sizing.emptyState.bodyMaxWidth },
+  failedText: {
+    fontSize: sizing.type.emptyStateBody.fontSize,
+    lineHeight: sizing.type.emptyStateBody.lineHeight,
+  },
   filter: { flex: 1 },
   footer: { padding: spacing[4], textAlign: "center" },
   notice: {
