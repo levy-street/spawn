@@ -169,7 +169,10 @@ regressions run there and in native Windows CI using the daemon's lockfile.
 Signing environments,
 exact-commit checks and release evidence remain required.
 Linux CI uses disposable PostgreSQL 16 and Redis 7 fixtures and a networkless
-systemd VM. `SPAWN_E2E_WORKERS=2` leaves resources for the browser test server.
+systemd VM.
+CI's Bun version is the root `package.json` `packageManager` field, which the
+setup action reads; without it the runner takes the newest Bun, and a new
+release can fail master for everyone. Raise it on purpose, in its own change. `SPAWN_E2E_WORKERS=2` leaves resources for the browser test server.
 Dispatch `test.yml` with `arm64_only=true` for native ARM64 binary validation
 without publication; the Ubuntu 22.04 build preserves the glibc 2.35 floor.
 The former pool controllers and machine installers in `scripts/ci/` are retired
