@@ -23,6 +23,8 @@ import {
   CANNOT_OPEN_MESSAGE,
   HOST_NO_ROOM_MESSAGE,
   type HostTransport,
+  LOST_CONNECTION_MESSAGE,
+  type TransportState,
 } from "@/terminal/transport/types";
 import { ThemeProvider } from "@/theme";
 
@@ -30,28 +32,81 @@ let mockTransport: HostTransport | null = null;
 let mockFocused = true;
 let mockSurfaceState = "ready";
 const mockSurfaceMounts = jest.fn();
+/** The mounted surface's callbacks, to speak for its channel; null once it unmounts. */
+let mockSurface: {
+  onStateChange(state: string): void;
+  onError?(error: { code: string; message: string; retryable: boolean }): void;
+} | null = null;
 
 jest.mock("@/terminal/HostTransportSurface", () => {
   const ReactModule = jest.requireActual<typeof import("react")>("react");
   return {
     HostTransportSurface: ({
+      onError,
       onStateChange,
       onTransport,
     }: {
+      onError?(error: { code: string; message: string; retryable: boolean }): void;
       onStateChange(state: string): void;
       onTransport(transport: unknown): void;
     }) => {
       ReactModule.useEffect(() => {
         mockSurfaceMounts();
+        mockSurface = { onStateChange, ...(onError ? { onError } : {}) };
         onTransport(mockTransport);
         onStateChange(mockSurfaceState);
-      }, [onStateChange, onTransport]);
+        return () => {
+          mockSurface = null;
+        };
+      }, [onError, onStateChange, onTransport]);
       return null;
     },
   };
 });
 
 jest.mock("@react-navigation/native", () => ({ useIsFocused: () => mockFocused }));
+
+/** The app in front or not, as `useAppActive` reads AppState. */
+const mockAppActive = { value: true, listeners: new Set<() => void>() };
+jest.mock("@/lib/app-active", () => {
+  const ReactModule = jest.requireActual<typeof import("react")>("react");
+  return {
+    useAppActive: () =>
+      ReactModule.useSyncExternalStore(
+        (listener: () => void) => {
+          mockAppActive.listeners.add(listener);
+          return () => mockAppActive.listeners.delete(listener);
+        },
+        () => mockAppActive.value,
+      ),
+  };
+});
+
+async function setAppActive(value: boolean) {
+  await act(async () => {
+    mockAppActive.value = value;
+    for (const listener of mockAppActive.listeners) listener();
+  });
+}
+
+/** What the host's own connection (DaemonConnections) publishes to the store. */
+async function setRoot(state: TransportState, problem: string | null = null) {
+  await act(async () => {
+    useConnectionStore.getState().setHostTransport("host-1", state);
+    useConnectionStore.getState().setHostProblem("host-1", problem);
+  });
+}
+
+/** The Files channel's own word, as HostTransportSurface passes it on. */
+async function channelSays(
+  state: TransportState,
+  error?: { code: string; message: string; retryable: boolean },
+) {
+  await act(async () => {
+    if (error) mockSurface?.onError?.(error);
+    mockSurface?.onStateChange(state);
+  });
+}
 
 interface MockListProps<T> {
   data: readonly T[];
@@ -166,11 +221,12 @@ async function openFolderActions() {
 
 afterEach(() => {
   for (const client of clients.splice(0)) client.clear();
-  useConnectionStore.getState().setHostProblem("host-1", null);
+  useConnectionStore.getState().removeHost("host-1");
 });
 
 beforeEach(() => {
   resetExplorerPrefs();
+  mockAppActive.value = true;
   mockFocused = true;
   mockSurfaceState = "ready";
   mockSurfaceMounts.mockClear();
@@ -914,5 +970,173 @@ describe("FileBrowserBody", () => {
     await fireEvent.press(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText("aaa-new")).toBeOnTheScreen();
     expect(screen.queryByText("This folder changed on dream.")).toBeNull();
+  });
+});
+
+describe("FileBrowserBody, when its channel fails", () => {
+  const SRC = `${HOME}/src`;
+  const SIGNAL_FAILED = "The host signalling connection failed.";
+  const GENERIC = "The direct host connection could not be established.";
+  const srcHost = () =>
+    fakeHost({ folders: { [HOME]: homeFolder(), [SRC]: [fileEntry(SRC, "main.rs")] } });
+
+  test("a root that fails while it is rebuilt after the background, then comes back, ends in the folder, listed", async () => {
+    mockTransport = srcHost().transport;
+    await setRoot("ready");
+    const { onOpenFolder } = await renderBody({ path: SRC });
+    await screen.findByText("main.rs");
+    await fireEvent(screen.getByTestId("file-row-main.rs"), "longPress");
+    expect(screen.getByText("1 selected")).toBeOnTheScreen();
+
+    // Away past the three-second retire: the root is closed, the channel waits on it.
+    await setAppActive(false);
+    await setRoot("closed");
+    await channelSays("connecting");
+    // Back: the root reopens, and this time its signalling fails.
+    await setAppActive(true);
+    await setRoot("signalling");
+    await setRoot("failed", SIGNAL_FAILED);
+    await channelSays("failed", {
+      code: "signal_failed",
+      message: SIGNAL_FAILED,
+      retryable: false,
+    });
+    expect(screen.getByText("Files unavailable")).toBeOnTheScreen();
+    expect(screen.getByText(SIGNAL_FAILED)).toBeOnTheScreen();
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(1);
+
+    // The host's Retry: while the root rebuilds the folder says so, and opens
+    // again once the root is ready.
+    await setRoot("closed");
+    await setRoot("signalling");
+    expect(screen.queryByText("Files unavailable")).toBeNull();
+    expect(screen.getByText("Reconnecting to dream…")).toBeOnTheScreen();
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(1);
+    await setRoot("ready");
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("main.rs")).toBeOnTheScreen();
+    expect(screen.queryByText("Files unavailable")).toBeNull();
+    expect(screen.queryByText("Reconnecting to dream…")).toBeNull();
+    // In the same folder, as Try again leaves it.
+    expect(onOpenFolder).not.toHaveBeenCalled();
+    expect(screen.getByText("1 selected")).toBeOnTheScreen();
+  });
+
+  test("a channel that failed on its own says why, and reopens once when the app comes back", async () => {
+    mockTransport = srcHost().transport;
+    await setRoot("ready");
+    await renderBody({ path: SRC });
+    await screen.findByText("main.rs");
+    await channelSays("failed", {
+      code: "connect_timeout",
+      message: LOST_CONNECTION_MESSAGE,
+      retryable: false,
+    });
+    expect(screen.getByText("Files unavailable")).toBeOnTheScreen();
+    expect(screen.getByText(LOST_CONNECTION_MESSAGE)).toBeOnTheScreen();
+
+    await setAppActive(false);
+    await setRoot("closed");
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(1);
+    await setAppActive(true);
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(2);
+    await setRoot("signalling");
+    await setRoot("ready");
+    // The reopened channel is not failed: the root's ready adds nothing.
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("main.rs")).toBeOnTheScreen();
+  });
+
+  test("a root that fails for good ends in Files unavailable with the root's sentence, and Try again still works", async () => {
+    mockTransport = srcHost().transport;
+    await setRoot("ready");
+    await renderBody({ path: SRC });
+    await screen.findByText("main.rs");
+    await setRoot("failed", SIGNAL_FAILED);
+    await channelSays("failed", {
+      code: "signal_failed",
+      message: SIGNAL_FAILED,
+      retryable: false,
+    });
+    expect(screen.getByText("Files unavailable")).toBeOnTheScreen();
+    expect(screen.getByText(SIGNAL_FAILED)).toBeOnTheScreen();
+    expect(screen.queryByText(GENERIC)).toBeNull();
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(1);
+
+    await fireEvent.press(screen.getByRole("button", { name: "Try again" }));
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("main.rs")).toBeOnTheScreen();
+  });
+
+  test("the plain sentence names an unknown failure's code under it; a sentence for people does not", async () => {
+    mockTransport = srcHost().transport;
+    await setRoot("ready");
+    await renderBody({ path: SRC });
+    await screen.findByText("main.rs");
+    await channelSays("failed", {
+      code: "host_consumer_protocol",
+      message: "Host tool channel sent an invalid event.",
+      retryable: false,
+    });
+    expect(screen.getByText(GENERIC)).toBeOnTheScreen();
+    expect(screen.getByText("Reason: host_consumer_protocol")).toBeOnTheScreen();
+    expect(screen.queryByText("Host tool channel sent an invalid event.")).toBeNull();
+
+    await fireEvent.press(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("main.rs");
+    await channelSays("failed", {
+      code: "connect_timeout",
+      message: LOST_CONNECTION_MESSAGE,
+      retryable: false,
+    });
+    expect(screen.getByText(LOST_CONNECTION_MESSAGE)).toBeOnTheScreen();
+    expect(screen.queryByText(/^Reason:/u)).toBeNull();
+  });
+
+  test("no reopen while the folder does not hold its channel, and one per return or ready", async () => {
+    mockTransport = srcHost().transport;
+    await setRoot("ready");
+    const view = await renderBody({ path: SRC });
+    const rerender = (active: boolean) =>
+      view.rerender(
+        <SafeAreaProvider initialMetrics={METRICS}>
+          <QueryClientProvider client={view.queryClient}>
+            <ThemeProvider>
+              <FileBrowserBody
+                active={active}
+                hostId="host-1"
+                hostIdentityPublicKey="pk"
+                hostName="dream"
+                onOpenFolder={view.onOpenFolder}
+                path={SRC}
+              />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+    await screen.findByText("main.rs");
+    await channelSays("failed");
+
+    // Out of view: neither a return nor the root's ready opens anything.
+    await rerender(false);
+    await setAppActive(false);
+    await setAppActive(true);
+    await setRoot("connecting");
+    await setRoot("ready");
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(1);
+
+    // Back in view it opens as it always has; failing again, the root's next
+    // ready reopens it once, and a channel that fails again waits for the next.
+    await rerender(true);
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(2);
+    await channelSays("failed");
+    await setRoot("reconnecting");
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(2);
+    await setRoot("ready");
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(3);
+    await channelSays("failed");
+    await setRoot("ready");
+    expect(mockSurfaceMounts).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("Files unavailable")).toBeOnTheScreen();
   });
 });
