@@ -3,9 +3,13 @@ import { AppState, Image, StyleSheet } from "react-native";
 import WebView, { type WebViewMessageEvent } from "react-native-webview";
 import { subscribeRetirementReason } from "@/data/realtime/lifecycle";
 import { deviceIdentityGeneration, subscribeDeviceIdentityAccount } from "@/lib/crypto/identity";
+import { WORKER_NOT_READY_CODE } from "@/terminal/transport/bridge";
 import { HostControlTransportError } from "@/terminal/transport/host-ctl-codec";
 import { createHostConsumerTransport } from "@/terminal/transport/host-transport";
-import { retainHostTransport } from "@/terminal/transport/host-transport-registry";
+import {
+  retainHostTransport,
+  retryWorkerDocument,
+} from "@/terminal/transport/host-transport-registry";
 import type {
   HostTransport,
   HostTransportOptions,
@@ -14,6 +18,7 @@ import type {
   WorkerDiagnostic,
 } from "@/terminal/transport/types";
 import { isWorkerBootstrapNavigation, WORKER_BASE_URL } from "@/terminal/worker/navigation-policy";
+import { WorkerDocument } from "@/terminal/worker/worker-document";
 import { TERMINAL_WORKER_HTML } from "@/terminal/worker/worker-html";
 import { opacity, spacing } from "@/theme";
 import terminalWorkerAsset from "../../assets/terminal/worker.html";
@@ -54,7 +59,8 @@ function HostTransportInstance({
   onWorking,
 }: HostTransportSurfaceProps): React.JSX.Element | null {
   const webViewRef = useRef<WebView>(null);
-  const workerLoaded = useRef(false);
+  const [workerDocument] = useState(() => new WorkerDocument());
+  const [documentKey, setDocumentKey] = useState(0);
   const retiredForBackground = useRef(false);
   const callbacks = useRef({ onTransport, onStateChange, onError, onDiagnostic, onWorking });
   callbacks.current = { onTransport, onStateChange, onError, onDiagnostic, onWorking };
@@ -82,9 +88,21 @@ function HostTransportInstance({
   useEffect(() => lease.subscribeOwnership(setOwnsWorker), [lease]);
   useEffect(() => {
     if (!ownsWorker) return;
-    workerLoaded.current = false;
-    return bridge.attach(sendToWorker, false);
-  }, [bridge, ownsWorker, sendToWorker]);
+    const detach = bridge.attach(sendToWorker, false);
+    const end = workerDocument.begin({
+      mount: setDocumentKey,
+      spent: () => bridge.documentFailed(sendToWorker),
+    });
+    // Reopened after its loads were spent (a Retry, a new approval).
+    const unsubscribe = rootTransport.on("state", (state) => {
+      if (state === "signalling") workerDocument.retry();
+    });
+    return () => {
+      unsubscribe();
+      end();
+      detach();
+    };
+  }, [bridge, ownsWorker, rootTransport, sendToWorker, workerDocument]);
 
   useEffect(() => {
     callbacks.current.onTransport(transport);
@@ -95,7 +113,10 @@ function HostTransportInstance({
       transport.on("working", () => callbacks.current.onWorking?.()),
     ];
     callbacks.current.onStateChange?.(transport.state);
-    if (transport !== rootTransport) void transport.open().catch(() => {});
+    if (transport !== rootTransport) {
+      retryWorkerDocument(rootTransport);
+      void transport.open().catch(() => {});
+    }
     return () => {
       for (const unsubscribe of unsubscribers) unsubscribe();
       if (transport !== rootTransport) transport.close();
@@ -113,6 +134,8 @@ function HostTransportInstance({
 
   const openTransport = useCallback((): void => {
     void rootTransport.open().catch((error: unknown) => {
+      // Closed by whoever reopens it (the background, a lost document).
+      if (error instanceof HostControlTransportError && error.code === "connection_closed") return;
       // A coded rejection (device_not_trusted above all) keeps its code:
       // rewrapping it generically is what hid the approval ceremony.
       callbacks.current.onError?.({
@@ -136,7 +159,8 @@ function HostTransportInstance({
     const subscription = AppState.addEventListener("change", (nextState) => {
       if (nextState === "inactive") return;
       if (nextState === "background") {
-        if (!workerLoaded.current || backgroundDeadline !== null || retiredForBackground.current)
+        workerDocument.enterBackground();
+        if (!workerDocument.loaded || backgroundDeadline !== null || retiredForBackground.current)
           return;
         backgroundDeadline = Date.now() + 3_000;
         backgroundTimer = setTimeout(retireBackground, 3_000);
@@ -150,10 +174,13 @@ function HostTransportInstance({
       // connection before foreground reopening even if its timer never ran.
       if (backgroundDeadline !== null && Date.now() >= backgroundDeadline) retireBackground();
       backgroundDeadline = null;
-      // Its document lost while the app was away and not loaded since: the
-      // connection is prepared as at mount, and opens when the reload loads.
-      if (retiredForBackground.current && !workerLoaded.current) rootTransport.prepare?.();
-      if (!retiredForBackground.current || !workerLoaded.current) return;
+      // Back without a document: it is loaded afresh, and the connection is
+      // prepared as at mount and opens when it loads.
+      if (workerDocument.enterForeground()) {
+        if (rootTransport.state === "failed") rootTransport.close();
+        rootTransport.prepare?.();
+      }
+      if (!retiredForBackground.current || !workerDocument.loaded) return;
       retiredForBackground.current = false;
       openTransport();
     });
@@ -162,9 +189,10 @@ function HostTransportInstance({
       backgroundDeadline = null;
       subscription.remove();
     };
-  }, [openTransport, rootTransport]);
+  }, [openTransport, rootTransport, workerDocument]);
 
   const handleMessage = (event: WebViewMessageEvent): void => {
+    if (!workerDocument.isCurrent(documentKey)) return;
     try {
       bridge.receive(event.nativeEvent.data);
     } catch (error) {
@@ -174,6 +202,21 @@ function HostTransportInstance({
         retryable: false,
       });
     }
+  };
+
+  const handleProcessLost = (): void => {
+    // Removing a WebView reports its process lost as well.
+    if (!workerDocument.isCurrent(documentKey)) return;
+    if (workerDocument.loaded) {
+      rootTransport.close();
+      bridge.setReady(sendToWorker, false);
+      // A first load again: the connection is prepared as at mount, whenever
+      // the document is loaded now (also while `inactive`), so that a spent
+      // row fails it. In the background both wait for the return.
+      if (AppState.currentState !== "background") rootTransport.prepare?.();
+      else retiredForBackground.current = true;
+    }
+    workerDocument.didLose();
   };
 
   if (!ownsWorker) return null;
@@ -187,6 +230,7 @@ function HostTransportInstance({
 
   return (
     <WebView
+      key={documentKey}
       ref={webViewRef}
       source={source}
       style={styles.hiddenWorker}
@@ -208,7 +252,14 @@ function HostTransportInstance({
       onOpenWindow={() => undefined}
       onMessage={handleMessage}
       onLoad={() => {
-        workerLoaded.current = true;
+        if (!workerDocument.isCurrent(documentKey)) return;
+        workerDocument.didLoad();
+        // Loaded after all, once its loads were spent.
+        if (
+          rootTransport.state === "failed" &&
+          rootTransport.lastError?.code === WORKER_NOT_READY_CODE
+        )
+          rootTransport.close();
         if (AppState.currentState === "active") {
           bridge.setReady(sendToWorker, true);
           // Opened now: the next background retires it as usual.
@@ -222,18 +273,11 @@ function HostTransportInstance({
           bridge.setReady(sendToWorker, true);
         }
       }}
-      onContentProcessDidTerminate={() => {
-        workerLoaded.current = false;
-        rootTransport.close();
-        bridge.setReady(sendToWorker, false);
-        webViewRef.current?.reload();
-        // The reload is a first load again: the connection is prepared as at
-        // mount, so a document that never loads fails after a minute rather
-        // than leaving nothing to happen. Behind the app it waits for the
-        // return, as a retired connection does.
-        if (AppState.currentState === "active") rootTransport.prepare?.();
-        else retiredForBackground.current = true;
+      onError={() => {
+        if (workerDocument.isCurrent(documentKey)) workerDocument.didFail();
       }}
+      onContentProcessDidTerminate={handleProcessLost}
+      onRenderProcessGone={handleProcessLost}
     />
   );
 }

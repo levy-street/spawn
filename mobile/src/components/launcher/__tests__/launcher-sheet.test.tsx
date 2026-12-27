@@ -4,6 +4,8 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import type { LaunchRequest, WidgetRequest } from "@/components/launcher/launch-orchestrator";
 import { LauncherSheet } from "@/components/launcher/launcher-sheet";
+import type { HostTransportSurfaceProps } from "@/terminal/HostTransportSurface";
+import { WORKER_NOT_READY_CODE, WORKER_NOT_READY_MESSAGE } from "@/terminal/transport/bridge";
 import { ThemeProvider } from "@/theme";
 import { makeAgent, makeHost, makeSession, makeTab, makeWorkspace } from "./fixtures";
 
@@ -29,7 +31,13 @@ let mockData: {
   sessions: ReturnType<typeof makeSession>[];
 };
 
-jest.mock("@/terminal/HostTransportSurface", () => ({ HostTransportSurface: () => null }));
+let mockSurface: Pick<HostTransportSurfaceProps, "onError" | "onStateChange"> = {};
+jest.mock("@/terminal/HostTransportSurface", () => ({
+  HostTransportSurface: (props: typeof mockSurface) => {
+    mockSurface = props;
+    return null;
+  },
+}));
 
 function mockHostUpdateDialog({ onNotNow, visible }: { onNotNow?(): void; visible: boolean }) {
   if (!visible) return null;
@@ -213,6 +221,24 @@ describe("adding a window", () => {
     await act(() => fireEvent.press(screen.getByTestId("launcher-where-browse")));
     expect(screen.getByText(`Folder for ${agent.name}`)).toBeTruthy();
     expect(screen.queryByText("Choose a host")).toBeNull();
+  });
+
+  test("the folder picker stops saying the connection could not start once it is tried again", async () => {
+    await renderSheet();
+    await act(() => fireEvent.press(screen.getByTestId(`launcher-choice-${agent.id}`)));
+    await act(() => fireEvent.press(screen.getByTestId("launcher-where-browse")));
+    await act(() => {
+      mockSurface.onStateChange?.("failed");
+      mockSurface.onError?.({
+        code: WORKER_NOT_READY_CODE,
+        message: WORKER_NOT_READY_MESSAGE,
+        retryable: false,
+      });
+    });
+    expect(screen.getByText(WORKER_NOT_READY_MESSAGE)).toBeTruthy();
+    await act(() => mockSurface.onStateChange?.("connecting"));
+    expect(screen.queryByText(WORKER_NOT_READY_MESSAGE)).toBeNull();
+    expect(screen.getByText("Connecting to host…")).toBeTruthy();
   });
 
   test("with several hosts, choosing a folder asks which machine first", async () => {

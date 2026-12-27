@@ -7,6 +7,7 @@ import {
   serializeNativeMessage,
   serializeWorkerMessage,
   TERMINAL_BRIDGE_VERSION,
+  WORKER_NOT_READY_MESSAGE,
   WorkerBridge,
   WorkerEventCoalescer,
 } from "@/terminal/transport/bridge";
@@ -21,7 +22,7 @@ describe("terminal worker bridge", () => {
     bridge.setReady(jest.fn(), true);
     await Promise.resolve();
     expect(ready).not.toHaveBeenCalled();
-    expect(() => bridge.send({ v: 1, type: "close" })).toThrow("not ready");
+    expect(() => bridge.send({ v: 1, type: "close" })).toThrow(WORKER_NOT_READY_MESSAGE);
     expect(sender).not.toHaveBeenCalled();
     bridge.setReady(sender, true);
     await waiting;

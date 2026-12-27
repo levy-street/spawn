@@ -15,7 +15,9 @@ import {
   type NativeToWorkerMessage,
   parseWorkerMessage,
   TERMINAL_BRIDGE_VERSION,
+  WORKER_NOT_READY_CODE,
   WORKER_NOT_READY_MESSAGE,
+  WorkerDocumentError,
   type WorkerToNativeMessage,
 } from "@/terminal/transport/bridge";
 import {
@@ -109,15 +111,9 @@ const SLOW_RETRY_MS = 5 * 60_000;
 /** Replacements in a row, without a working connection, at which the person
  *  is told that SPAWN D cannot open terminals on the host. */
 const STALLED_AFTER_REBUILDS = 3;
-/** How long a connection waits for its worker's document to load before it
- *  fails. A WebView created by an account switch can take most of a minute
- *  to load on a busy device (#201: 36 to 45 s on hosted simulators). */
-const WORKER_DOCUMENT_TIMEOUT_MS = 60_000;
 /** A network change makes a waiting quick reconnect attempt early at most
  *  this often per connection. */
 const EARLY_ATTEMPT_FLOOR_MS = 30_000;
-/** A timer this much past its time was held by a suspended app, not slow. */
-const SUSPENDED_TIMER_SLACK_MS = 5_000;
 const CONNECTION_LOST: TransportError = {
   code: "connection_lost",
   message: "The host connection was lost. Retry the request when it reconnects.",
@@ -224,7 +220,6 @@ class WebViewHostTransport implements StreamingHostTransport {
   #prepareEpoch = 0;
   #pinUnsubscribe: (() => void) | null = null;
   #preparePromise: Promise<void> | null = null;
-  #documentTimer: ReturnType<typeof setTimeout> | null = null;
   #workerStarted = false;
   #cachedConfig: CachedRtcConfig | null = null;
   #activeRtcSessionId: string | null = null;
@@ -341,45 +336,17 @@ class WebViewHostTransport implements StreamingHostTransport {
   /**
    * The signalling socket opens before the worker's document has loaded, and
    * can be open a long time before it does (#201). Meanwhile no frame goes to
-   * the worker (`#handleSignalFrame`) and `open` waits for the document. One
-   * that has not loaded within WORKER_DOCUMENT_TIMEOUT_MS fails the
-   * connection with the bridge's own words.
+   * the worker (`#handleSignalFrame`) and `open` waits for the document. The
+   * surface that owns the WebView loads it again when it must
+   * (`worker-document.ts`); once its loads are spent the connection fails.
    */
   #awaitWorkerDocument(epoch: number): void {
-    const { bridge } = this.options;
-    if (!bridge.whenReady) return;
-    this.#armDocumentTimer(epoch);
-    // A retired document rejects; whoever retired it closed this connection
-    // first, which clears the timer.
-    bridge.whenReady().then(
-      () => {
-        if (epoch === this.#prepareEpoch) this.#clearDocumentTimer();
-      },
-      () => {},
-    );
-  }
-
-  #armDocumentTimer(epoch: number): void {
-    this.#clearDocumentTimer();
-    const due = Date.now() + WORKER_DOCUMENT_TIMEOUT_MS;
-    this.#documentTimer = setTimeout(() => {
-      this.#documentTimer = null;
-      if (epoch !== this.#prepareEpoch || this.#workerStarted) return;
-      // The runtime holds timers while the app is suspended and runs the
-      // overdue ones on return. A document left loading behind the app (the
-      // background rule waits for it to load) had no minute: it gets one now.
-      if (Date.now() - due > SUSPENDED_TIMER_SLACK_MS) {
-        this.#armDocumentTimer(epoch);
-        return;
-      }
-      this.#fail("worker_not_ready", WORKER_NOT_READY_MESSAGE);
-    }, WORKER_DOCUMENT_TIMEOUT_MS);
-  }
-
-  #clearDocumentTimer(): void {
-    if (this.#documentTimer === null) return;
-    clearTimeout(this.#documentTimer);
-    this.#documentTimer = null;
+    // A retired document rejects too; whoever retired it closed this
+    // connection.
+    this.options.bridge.whenReady?.().catch((error: unknown) => {
+      if (epoch === this.#prepareEpoch && error instanceof WorkerDocumentError)
+        this.#fail(WORKER_NOT_READY_CODE, WORKER_NOT_READY_MESSAGE);
+    });
   }
 
   networkChanged(): void {
@@ -570,7 +537,6 @@ class WebViewHostTransport implements StreamingHostTransport {
     this.#parentUnsubscribe?.();
     this.#parentUnsubscribe = null;
     this.#clearConnectWatchdog();
-    this.#clearDocumentTimer();
     this.#clearReconnectTimer();
     this.#connectDeadline = null;
     // Reopening (Retry, or coming back to the foreground) starts a fresh

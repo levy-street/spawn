@@ -8,6 +8,8 @@ import { DEVICE_NOT_TRUSTED_CODE, invalidateDeviceHostTrust } from "@/data/trust
 import { useHostApprovalWatch } from "@/data/trust/use-host-approval-watch";
 import { useChatTitleSync } from "@/terminal/chat-title-sync";
 import { HostTransportSurface } from "@/terminal/HostTransportSurface";
+import { WORKER_NOT_READY_MESSAGE } from "@/terminal/transport/bridge";
+import { HostControlTransportError } from "@/terminal/transport/host-ctl-codec";
 import type { HostTransport } from "@/terminal/transport/types";
 
 /**
@@ -43,11 +45,12 @@ function DaemonSurface({
       if (!current) return;
       setHostProblem(hostId, null);
       current.close();
-      void current
-        .open()
-        .catch((error: unknown) =>
-          setHostProblem(hostId, error instanceof Error ? error.message : "Connection failed."),
-        );
+      void current.open().catch((error: unknown) => {
+        // Closed by whoever reopens it (the background, a lost document).
+        if (error instanceof HostControlTransportError && error.code === "connection_closed")
+          return;
+        setHostProblem(hostId, error instanceof Error ? error.message : "Connection failed.");
+      });
     });
     return () => removeHost(hostId);
   }, [hostId, removeHost, setHostProblem, setHostRetry]);
@@ -73,6 +76,12 @@ function DaemonSurface({
           setHostProblem(hostId, null);
           setAwaitingApproval(false);
         }
+        // Its worker's document is being loaded again.
+        if (
+          next !== "failed" &&
+          useConnectionStore.getState().hostProblems[hostId] === WORKER_NOT_READY_MESSAGE
+        )
+          setHostProblem(hostId, null);
         setHostTransport(hostId, next);
       }}
       onError={(error) => {

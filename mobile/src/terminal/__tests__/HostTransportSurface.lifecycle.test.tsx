@@ -256,7 +256,9 @@ test("a worker loaded in the background waits for foreground, including after pr
   expect(transport.open).toHaveBeenCalledTimes(1);
   await act(() => worker().props.onContentProcessDidTerminate());
   expect(transport.close).toHaveBeenCalledTimes(2);
-  expect(worker().reload).toHaveBeenCalledTimes(1);
+  // Loaded again in a new WebView, never with `reload()`.
+  await act(() => jest.advanceTimersByTime(2_000));
+  expect(mockWorkers).toHaveLength(2);
   await appState("background");
   await act(() => worker().props.onLoad());
   expect(transport.open).toHaveBeenCalledTimes(1);
@@ -272,12 +274,14 @@ test("a document lost in the foreground is prepared again at once, as at mount, 
     await act(() => worker().props.onLoad());
     expect(transport.prepare).toHaveBeenCalledTimes(1);
     await act(() => worker().props.onContentProcessDidTerminate());
-    expect(worker().reload).toHaveBeenCalledTimes(1);
     expect(transport.prepare).toHaveBeenCalledTimes(2);
     expect(transport.close.mock.invocationCallOrder[0]).toBeLessThan(
       transport.prepare.mock.invocationCallOrder[1] ?? 0,
     );
     expect(transport.open).toHaveBeenCalledTimes(1);
+    await act(() => jest.advanceTimersByTime(2_000));
+    expect(mockWorkers).toHaveLength(2);
+    expect(mockWorkers.every(({ reload }) => reload.mock.calls.length === 0)).toBe(true);
     await act(() => worker().props.onLoad());
     expect(transport.open).toHaveBeenCalledTimes(2);
   } finally {

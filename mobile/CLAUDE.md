@@ -234,10 +234,19 @@ at production. `SPAWN_DEV_MOBILE=0` leaves Metro out of an onboarding run.
   The root's signalling socket opens before that document loads, and an
   account switch on a busy phone can keep it loading for most of a minute
   (#201): until the worker has started, no signalling frame (the server's
-  25-second keepalive among them) is sent to it. A root whose document has
-  not loaded a minute after it was prepared fails with "Terminal worker
-  document is not ready."; a minute the runtime held while the app was
-  suspended starts again on return instead.
+  25-second keepalive among them) is sent to it. A host or terminal surface
+  loads its document again (`worker/worker-document.ts`) when it has not
+  loaded within 50 seconds, reports an error or loses its process: three loads
+  in a row, 2 and 8 seconds between them, always in a new WebView with a new
+  `key`. Never `reload()`: WebKit restores nothing for a page made from inline
+  HTML whose process is gone, and reports nothing. A document that stayed
+  loaded for a minute starts a fresh row, at once. Nothing is loaded in the
+  background; returning without a document starts a fresh row, and so do Retry
+  and a tool or terminal opened on the failed connection
+  (`retryWorkerDocument`). Events of a replaced WebView are ignored by key.
+  Until the row is spent screens show their connecting state; then the root
+  fails with `worker_not_ready` ("SPAWN D couldn't start its connection on
+  this device…"), or the terminal alone says `terminal_not_ready`.
   Native acceptance selects an iPhone runtime matching the active Xcode simulator
   SDK; an explicit `--device UUID` opts into another installed runtime.
   Identity retirement repeats five account-switch round trips with live WebViews,
