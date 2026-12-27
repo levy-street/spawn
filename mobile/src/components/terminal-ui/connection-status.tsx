@@ -8,6 +8,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Text } from "@/components/ui/text";
 import { useConnectionStore } from "@/data/stores/connection";
 import { DEVICE_NOT_TRUSTED_CODE } from "@/data/trust/device-trust";
+import { TERMINAL_NOT_READY_CODE, WORKER_NOT_READY_CODE } from "@/terminal/transport/bridge";
 import {
   CANNOT_OPEN_CODE,
   type TransportError,
@@ -127,7 +128,7 @@ export interface ConnectionStateOverlayProps {
 
 export function ConnectionStateOverlay({
   state,
-  error,
+  error: reported,
   hasEverBeenReady,
   sharedConnectionUnavailable = false,
   sharedConnectionReady = false,
@@ -142,6 +143,12 @@ export function ConnectionStateOverlay({
   const hostRetry = useConnectionStore((current) =>
     hostId === undefined ? null : (current.hostRetries[hostId] ?? null),
   );
+  // A worker document that could not be loaded is a failure only until it is
+  // being loaded again.
+  const documentError =
+    reported?.code === WORKER_NOT_READY_CODE || reported?.code === TERMINAL_NOT_READY_CODE;
+  const documentFailed = documentError && (state === "failed" || state === "closed");
+  const error = documentError && !documentFailed ? null : reported;
   const transient =
     !hasEverBeenReady &&
     !error &&
@@ -166,7 +173,7 @@ export function ConnectionStateOverlay({
   const untrusted = error?.code === DEVICE_NOT_TRUSTED_CODE || awaitingApproval;
   const retryable = state === "failed" || state === "closed" || error?.retryable === true;
   const compact = hasEverBeenReady || openingOnReadyHost;
-  const paused = compact && sharedConnectionUnavailable && !untrusted;
+  const paused = compact && sharedConnectionUnavailable && !untrusted && !documentFailed;
   // The host's connection, not this terminal, is what is not working: the
   // terminal's own Retry cannot help, the host's can (the browser offers it
   // here too).
@@ -175,7 +182,7 @@ export function ConnectionStateOverlay({
     sharedConnectionUnavailable &&
     !paused &&
     !notRunningNotice &&
-    error?.code === CANNOT_OPEN_CODE;
+    (error?.code === CANNOT_OPEN_CODE || error?.code === WORKER_NOT_READY_CODE);
 
   return (
     <View
@@ -236,7 +243,7 @@ export function ConnectionStateOverlay({
             Approve this device
           </Button>
         ) : null}
-        {retryable && !sharedConnectionUnavailable ? (
+        {retryable && (!sharedConnectionUnavailable || error?.code === TERMINAL_NOT_READY_CODE) ? (
           <Button onPress={onRetry} size="sm" variant="outline">
             Retry
           </Button>

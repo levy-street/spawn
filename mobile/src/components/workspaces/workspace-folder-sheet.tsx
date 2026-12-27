@@ -17,6 +17,7 @@ import { qk } from "@/data/queryKeys";
 import { sortHosts } from "@/data/selectors/host";
 import { haptics } from "@/lib/haptics";
 import { HostTransportSurface } from "@/terminal/HostTransportSurface";
+import { WORKER_NOT_READY_MESSAGE } from "@/terminal/transport/bridge";
 import type { HostTransport, TransportState } from "@/terminal/transport/types";
 import { borderWidth, opacity, spacing, useTheme } from "@/theme";
 
@@ -172,7 +173,12 @@ export function WorkspaceFolderSheet({
           hostId={host.id}
           hostIdentityPublicKey={host.host_public_key}
           onError={(cause) => setError(cause.message)}
-          onStateChange={setTransportState}
+          onStateChange={(next) => {
+            setTransportState(next);
+            // Its worker's document is being loaded again.
+            if (next !== "failed")
+              setError((current) => (current === WORKER_NOT_READY_MESSAGE ? null : current));
+          }}
           onTransport={setTransport}
         />
       ) : null}

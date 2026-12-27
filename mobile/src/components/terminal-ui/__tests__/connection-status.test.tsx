@@ -294,3 +294,43 @@ describe("a terminal that has been ready, whose host does not run its session (#
     expect(screen.getByTestId("connection-state-reconnecting").props["pointerEvents"]).toBe("none");
   });
 });
+
+describe("a terminal whose connection could not be started on this device", () => {
+  const HOST = "00112233-4455-6677-8899-aabbccddeeff";
+  const failure = (code: string) => ({ code, message: "Could not start.", retryable: false });
+
+  test.each([
+    ["worker_not_ready", "failed", "host"],
+    ["terminal_not_ready", "closed", "terminal"],
+  ] as const)(
+    "%s offers the Retry that loads it again, also once it has drawn, and is not said meanwhile",
+    async (code, state, owner) => {
+      const retries = { host: jest.fn(), terminal: jest.fn() };
+      useConnectionStore.getState().setHostRetry(HOST, retries.host);
+      const overlay = (next: "failed" | "closed" | "reconnecting") => (
+        <ThemeProvider>
+          <ConnectionStateOverlay
+            error={failure(code)}
+            hasEverBeenReady
+            hostId={HOST}
+            onRetry={retries.terminal}
+            sharedConnectionUnavailable
+            state={next}
+          />
+        </ThemeProvider>
+      );
+      const view = await render(overlay(state));
+      try {
+        expect(screen.getByText("Could not start.")).toBeOnTheScreen();
+        await fireEvent.press(screen.getByText("Retry"));
+        expect(retries[owner]).toHaveBeenCalledTimes(1);
+        await view.rerender(overlay("reconnecting"));
+        expect(screen.queryByText("Could not start.")).toBeNull();
+        expect(screen.queryByText("Retry")).toBeNull();
+      } finally {
+        await view.unmount();
+        useConnectionStore.getState().setHostRetry(HOST, null);
+      }
+    },
+  );
+});

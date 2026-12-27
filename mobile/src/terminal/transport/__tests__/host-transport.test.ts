@@ -9,7 +9,12 @@ import * as deviceTrust from "@/data/trust/device-trust";
 import { createHostPinStore, type HostPin } from "@/data/trust/host-pins";
 import { randomBytes } from "@/lib/crypto/bootstrap";
 import type { NativeToWorkerMessage, WorkerToNativeMessage } from "@/terminal/transport/bridge";
-import { decodeBridgeBytes, encodeBridgeBytes, WorkerBridge } from "@/terminal/transport/bridge";
+import {
+  decodeBridgeBytes,
+  encodeBridgeBytes,
+  WORKER_NOT_READY_MESSAGE,
+  WorkerBridge,
+} from "@/terminal/transport/bridge";
 import { HOST_FILE_MAX_BYTES, HOST_STREAM_CHUNK_BYTES } from "@/terminal/transport/host-ctl-codec";
 import { createHostTransport } from "@/terminal/transport/host-transport";
 import type {
@@ -766,6 +771,7 @@ describe("HostTransport signalling", () => {
         sent,
         load: () => bridge.setReady(sender, true),
         unload: () => bridge.setReady(sender, false),
+        giveUp: () => bridge.documentFailed(sender),
         emit: (message: WorkerToNativeMessage) => bridge.receive(JSON.stringify(message)),
       };
     }
@@ -827,7 +833,7 @@ describe("HostTransport signalling", () => {
       }
     });
 
-    test("a document that never loads fails the connection in the bridge's own words after a minute", async () => {
+    test("a document whose loads are spent fails the connection, and reopening waits for the next load", async () => {
       jest.useFakeTimers();
       const worker = lateDocument();
       const signal = new FakeSignal();
@@ -835,51 +841,35 @@ describe("HostTransport signalling", () => {
       try {
         // As the host surface does once it holds the worker, before any load.
         transport.prepare?.();
+        const opened = transport.open().then(
+          () => null,
+          (error: unknown) => error,
+        );
         await jest.advanceTimersByTimeAsync(0);
         signal.emit(HOST_RTC_CONFIG);
-        await jest.advanceTimersByTimeAsync(25_000);
-        signal.emit(KEEPALIVE);
-        await jest.advanceTimersByTimeAsync(25_000);
-        signal.emit(KEEPALIVE);
-        await jest.advanceTimersByTimeAsync(9_999);
+        // However long it takes: the surface decides when the loads are spent.
+        await jest.advanceTimersByTimeAsync(180_000);
         expect(transport.state).toBe("signalling");
         expect(errors).toEqual([]);
-        await jest.advanceTimersByTimeAsync(1);
+        worker.giveUp();
+        await jest.advanceTimersByTimeAsync(0);
         expect(transport.state).toBe("failed");
         expect(errors).toEqual([
-          {
-            code: "worker_not_ready",
-            message: "Terminal worker document is not ready.",
-            retryable: false,
-          },
+          { code: "worker_not_ready", message: WORKER_NOT_READY_MESSAGE, retryable: false },
         ]);
+        expect(await opened).toMatchObject({ code: "worker_not_ready" });
         expect(worker.sent).toEqual([]);
-      } finally {
-        transport.close();
-        jest.useRealTimers();
-      }
-    });
 
-    test("a minute held by a suspended app starts again on return instead of failing at once", async () => {
-      jest.useFakeTimers();
-      const worker = lateDocument();
-      const signal = new FakeSignal();
-      const { transport, errors } = lateTransport(worker.bridge, signal);
-      try {
-        transport.prepare?.();
-        await jest.advanceTimersByTimeAsync(30_000);
-        // Suspended for two minutes: the clock moves on, the timers do not.
-        jest.setSystemTime(Date.now() + 120_000);
-        // Back in the app, the overdue timer runs, two minutes late.
-        await jest.advanceTimersByTimeAsync(30_000);
+        transport.close();
+        const reopened = transport.open();
+        await jest.advanceTimersByTimeAsync(0);
         expect(transport.state).toBe("signalling");
-        expect(errors).toEqual([]);
-        // The document gets its minute from the return.
-        await jest.advanceTimersByTimeAsync(59_999);
-        expect(transport.state).toBe("signalling");
-        await jest.advanceTimersByTimeAsync(1);
-        expect(transport.state).toBe("failed");
-        expect(errors.map((error) => error.code)).toEqual(["worker_not_ready"]);
+        worker.load();
+        await jest.advanceTimersByTimeAsync(0);
+        signal.emit(HOST_RTC_CONFIG);
+        greet(worker);
+        await reopened;
+        expect(transport.state).toBe("ready");
       } finally {
         transport.close();
         jest.useRealTimers();
@@ -907,7 +897,7 @@ describe("HostTransport signalling", () => {
         expect(errors).toEqual([
           {
             code: "worker_bridge",
-            message: "Terminal worker document is not ready.",
+            message: WORKER_NOT_READY_MESSAGE,
             retryable: false,
           },
         ]);

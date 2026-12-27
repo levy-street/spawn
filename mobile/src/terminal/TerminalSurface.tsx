@@ -6,6 +6,7 @@ import {
   useImperativeHandle,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
 import {
@@ -23,6 +24,8 @@ import { deviceIdentityGeneration, subscribeDeviceIdentityAccount } from "@/lib/
 import {
   BridgeProtocolError,
   TERMINAL_BRIDGE_VERSION,
+  TERMINAL_NOT_READY_CODE,
+  TERMINAL_NOT_READY_MESSAGE,
   WorkerBridge,
   type WorkerToNativeMessage,
 } from "@/terminal/transport/bridge";
@@ -39,6 +42,7 @@ import type {
   WorkerDiagnostic,
 } from "@/terminal/transport/types";
 import { isWorkerBootstrapNavigation, WORKER_BASE_URL } from "@/terminal/worker/navigation-policy";
+import { WorkerDocument } from "@/terminal/worker/worker-document";
 import { TERMINAL_WORKER_HTML } from "@/terminal/worker/worker-html";
 import { useTheme } from "@/theme";
 import terminalWorkerAsset from "../../assets/terminal/worker.html";
@@ -140,7 +144,8 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
     const webViewRef = useRef<WebView>(null);
     const bridge = useMemo(() => new WorkerBridge(), []);
     const initialTheme = useRef(theme.terminal);
-    const workerLoaded = useRef(false);
+    const [workerDocument] = useState(() => new WorkerDocument());
+    const [documentKey, setDocumentKey] = useState(0);
     const retiredForBackground = useRef(false);
     const claimsOnOpen = useRef(claimDisplay);
     const currentRun = useRef(run);
@@ -238,6 +243,22 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
       return detach;
     }, [bridge]);
 
+    useEffect(
+      () =>
+        workerDocument.begin({
+          mount: setDocumentKey,
+          spent: () => {
+            transport.close();
+            callbacks.current.onError?.({
+              code: TERMINAL_NOT_READY_CODE,
+              message: TERMINAL_NOT_READY_MESSAGE,
+              retryable: true,
+            });
+          },
+        }),
+      [transport, workerDocument],
+    );
+
     useEffect(() => {
       callbacks.current.onTransport?.(transport);
       // Opening a session takes its display, silently: the screen someone is
@@ -280,6 +301,9 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
 
     const openTransport = useCallback((): void => {
       void transport.open().catch((error: unknown) => {
+        // Closed by whoever reopens it (the background, a lost document).
+        if (error instanceof HostControlTransportError && error.code === "connection_closed")
+          return;
         // A coded rejection (device_not_trusted above all) keeps its code:
         // rewrapping it generically is what hid the approval ceremony.
         callbacks.current.onError?.({
@@ -303,7 +327,8 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
       const subscription = AppState.addEventListener("change", (nextState) => {
         if (nextState === "inactive") return;
         if (nextState === "background") {
-          if (!workerLoaded.current || backgroundDeadline !== null || retiredForBackground.current)
+          workerDocument.enterBackground();
+          if (!workerDocument.loaded || backgroundDeadline !== null || retiredForBackground.current)
             return;
           backgroundDeadline = Date.now() + 3_000;
           backgroundTimer = setTimeout(retireBackground, 3_000);
@@ -317,7 +342,9 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
         // connection before foreground reopening even if its timer never ran.
         if (backgroundDeadline !== null && Date.now() >= backgroundDeadline) retireBackground();
         backgroundDeadline = null;
-        if (!retiredForBackground.current || !workerLoaded.current) return;
+        // Back without a document: it is loaded afresh, and opens when it loads.
+        if (workerDocument.enterForeground()) transport.prepare?.();
+        if (!retiredForBackground.current || !workerDocument.loaded) return;
         retiredForBackground.current = false;
         openTransport();
       });
@@ -326,7 +353,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
         backgroundDeadline = null;
         subscription.remove();
       };
-    }, [openTransport, transport]);
+    }, [openTransport, transport, workerDocument]);
 
     useEffect(() => {
       send({ v: TERMINAL_BRIDGE_VERSION, type: "set-theme", theme: theme.terminal });
@@ -445,6 +472,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
     );
 
     const handleMessage = (event: WebViewMessageEvent): void => {
+      if (!workerDocument.isCurrent(documentKey)) return;
       try {
         bridge.receive(event.nativeEvent.data);
       } catch (error) {
@@ -460,9 +488,23 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
     };
 
     const handleLoad = (): void => {
-      workerLoaded.current = true;
-      if (AppState.currentState === "active") openTransport();
-      else retiredForBackground.current = true;
+      if (!workerDocument.isCurrent(documentKey)) return;
+      workerDocument.didLoad();
+      retiredForBackground.current = AppState.currentState !== "active";
+      if (!retiredForBackground.current) openTransport();
+    };
+
+    const handleProcessLost = (): void => {
+      // Removing a WebView reports its process lost as well.
+      if (!workerDocument.isCurrent(documentKey)) return;
+      if (workerDocument.loaded) {
+        transport.close();
+        callbacks.current.onContentProcessTerminated?.();
+        // A first load again, prepared as at mount; in the background, on return.
+        if (AppState.currentState !== "background") transport.prepare?.();
+        else retiredForBackground.current = true;
+      }
+      workerDocument.didLose();
     };
 
     const fileWorkerUrl = USE_FILE_WORKER_FALLBACK
@@ -474,6 +516,7 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
 
     return (
       <WebView
+        key={documentKey}
         ref={webViewRef}
         source={source}
         style={[styles.surface, { backgroundColor: theme.terminal.background }, style]}
@@ -499,12 +542,11 @@ const TerminalSurfaceInstance = forwardRef<TerminalSurfaceHandle, TerminalSurfac
         onMessage={handleMessage}
         onLoad={handleLoad}
         onLayout={() => fitGate.requestFit()}
-        onContentProcessDidTerminate={() => {
-          workerLoaded.current = false;
-          transport.close();
-          callbacks.current.onContentProcessTerminated?.();
-          webViewRef.current?.reload();
+        onError={() => {
+          if (workerDocument.isCurrent(documentKey)) workerDocument.didFail();
         }}
+        onContentProcessDidTerminate={handleProcessLost}
+        onRenderProcessGone={handleProcessLost}
       />
     );
   },

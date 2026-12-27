@@ -29,6 +29,7 @@ const mockLease = {
 };
 jest.mock("@/terminal/transport/host-transport-registry", () => ({
   retainHostTransport: () => mockLease,
+  retryWorkerDocument: () => {},
 }));
 jest.mock("react-native-webview", () => ({ __esModule: true, default: () => null }));
 

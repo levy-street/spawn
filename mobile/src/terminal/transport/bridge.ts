@@ -13,8 +13,15 @@ export const TERMINAL_BRIDGE_VERSION = 1 as const;
 export const BRIDGE_EVENT_BATCH_MS = 8;
 export const BRIDGE_EVENT_BATCH_BYTES = 32 * 1024;
 export const BRIDGE_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
-/** What a send to a worker whose document has not loaded yet is told. */
-export const WORKER_NOT_READY_MESSAGE = "Terminal worker document is not ready.";
+/** The host worker's document could not be loaded: the code of the failure and
+ *  what the person reads. A send to a document that is not there says it too. */
+export const WORKER_NOT_READY_CODE = "worker_not_ready";
+export const WORKER_NOT_READY_MESSAGE =
+  "SPAWN D couldn't start its connection on this device. Try again, or close and reopen the app.";
+/** The same for the document one terminal is drawn in. */
+export const TERMINAL_NOT_READY_CODE = "terminal_not_ready";
+export const TERMINAL_NOT_READY_MESSAGE =
+  "SPAWN D couldn't show this terminal on this device. Try again, or close and reopen the app.";
 /**
  * Whether a tap on a path printed in the output offers to open it on the host
  * (`worker-paths.js`, `useTerminalPathLinks`). Off until it has been run on a
@@ -256,6 +263,14 @@ export class BridgeProtocolError extends Error {
   }
 }
 
+/** Its owner gave up loading the worker's document (`WorkerBridge.documentFailed`). */
+export class WorkerDocumentError extends BridgeProtocolError {
+  constructor() {
+    super(WORKER_NOT_READY_MESSAGE);
+    this.name = "WorkerDocumentError";
+  }
+}
+
 interface BridgeRecord extends Record<string, unknown> {
   v?: unknown;
   type?: unknown;
@@ -445,6 +460,12 @@ export class WorkerBridge {
     else this.#clearReadiness();
   }
 
+  /** The owner's loads are spent: whoever waits for the document is told. One
+   *  asking later waits again, for the load its asking starts. */
+  documentFailed(sender: (raw: string) => void): void {
+    if (this.#sender === sender && !this.#ready) this.#clearReadiness(new WorkerDocumentError());
+  }
+
   whenReady(): Promise<void> {
     if (!this.#sender)
       return Promise.reject(new BridgeProtocolError("Terminal worker is not attached."));
@@ -456,8 +477,8 @@ export class WorkerBridge {
     return this.#readiness;
   }
 
-  #clearReadiness(): void {
-    this.#rejectReady?.(new BridgeProtocolError("Terminal worker document was retired."));
+  #clearReadiness(error = new BridgeProtocolError("Terminal worker document was retired.")): void {
+    this.#rejectReady?.(error);
     this.#readiness = null;
     this.#resolveReady = null;
     this.#rejectReady = null;

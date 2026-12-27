@@ -31,6 +31,7 @@ import { identifyAgent, sortAgents } from "@/data/selectors/agent";
 import { displayPath, placeReasonLabel, suggestPlaces } from "@/data/selectors/places";
 import { haptics } from "@/lib/haptics";
 import { HostTransportSurface } from "@/terminal/HostTransportSurface";
+import { WORKER_NOT_READY_MESSAGE } from "@/terminal/transport/bridge";
 import type { HostTransport, TransportState } from "@/terminal/transport/types";
 import { borderWidth, spacing, useTheme } from "@/theme";
 import { sizing } from "@/theme/sizing";
@@ -478,7 +479,12 @@ export function LauncherSheet({
             hostId={pickerHost.id}
             hostIdentityPublicKey={pickerHost.host_public_key}
             onError={(transportError) => setError(transportError.message)}
-            onStateChange={setHostTransportState}
+            onStateChange={(next) => {
+              setHostTransportState(next);
+              // Its worker's document is being loaded again.
+              if (next !== "failed")
+                setError((current) => (current === WORKER_NOT_READY_MESSAGE ? null : current));
+            }}
             onTransport={handleTransport}
           />
         ) : null}

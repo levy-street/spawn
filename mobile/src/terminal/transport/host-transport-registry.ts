@@ -1,7 +1,11 @@
 import { activeDeviceIdentityAccount, subscribeDeviceIdentityAccount } from "@/lib/crypto/identity";
-import { WorkerBridge } from "@/terminal/transport/bridge";
+import { WORKER_NOT_READY_CODE, WorkerBridge } from "@/terminal/transport/bridge";
 import { createHostTransport } from "@/terminal/transport/host-transport";
-import type { HostTransportOptions, StreamingHostTransport } from "@/terminal/transport/types";
+import type {
+  HostTransport,
+  HostTransportOptions,
+  StreamingHostTransport,
+} from "@/terminal/transport/types";
 
 interface SharedHostTransport {
   readonly bridge: WorkerBridge;
@@ -38,6 +42,17 @@ export function peekHostTransport(
 ): StreamingHostTransport | null {
   const key = `${activeDeviceIdentityAccount()}:${options.hostId}:${options.hostIdentityPublicKey}`;
   return registry.get(key)?.transport ?? null;
+}
+
+/**
+ * A screen opened, or tried again, on a connection whose worker document could
+ * not be loaded asks for the connection again; its surface then loads the
+ * document again (`worker-document.ts`).
+ */
+export function retryWorkerDocument(transport: HostTransport): void {
+  if (transport.state !== "failed" || transport.lastError?.code !== WORKER_NOT_READY_CODE) return;
+  transport.close();
+  void transport.open().catch(() => {});
 }
 
 /** One WKWebView/RTC control channel per host, shared by every mounted consumer. */

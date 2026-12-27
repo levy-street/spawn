@@ -12,6 +12,7 @@ import { HostControlTransportError } from "@/terminal/transport/host-ctl-codec";
 import {
   type HostTransportLease,
   retainHostTransport,
+  retryWorkerDocument,
 } from "@/terminal/transport/host-transport-registry";
 import { SessionUploadCoordinator } from "@/terminal/transport/session-upload";
 import type {
@@ -149,6 +150,7 @@ class WebViewSessionTransport implements SessionTransport {
     );
     this.#setState("connecting");
     const shared = this.#lease.shared;
+    retryWorkerDocument(shared.transport);
     this.#subscriptions.push(
       shared.bridge.onMessage((message) => {
         if (activeDeviceIdentityAccount() !== this.#accountId) return;
@@ -267,7 +269,12 @@ class WebViewSessionTransport implements SessionTransport {
     this.#lease = null;
     this.#uploadCoordinator.close();
     this.#setState("closed");
-    this.#rejectOpen?.(new Error("Terminal view closed before becoming ready."));
+    this.#rejectOpen?.(
+      new HostControlTransportError(
+        "connection_closed",
+        "Terminal view closed before becoming ready.",
+      ),
+    );
     this.#settleOpening();
   }
   write(bytes: Uint8Array): void {
