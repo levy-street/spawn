@@ -1,14 +1,19 @@
 //! `spawnd doctor`: ordered, actionable local health checks.
 //!
 //! Two halves, so that neither can drift on its own. `Facts::gather` looks:
-//! it only reads, and it asks the code the daemon itself runs on — its routes
-//! (`routes.rs`), its sign-in handshake (`ws::ask_sign_in`), its instance
-//! discovery, provenance, service state and update conditions — never a copy.
-//! The judges below turn those facts into verdicts and do nothing else, so
-//! every verdict is a unit test. The list in `checks!` is the whole report:
-//! a check added there without a failing case does not compile under test,
-//! and `scripts/test-doctor.sh` holds the whole command to a healthy daemon
-//! and real server, where nothing may fail or warn.
+//! it repairs nothing and changes no setting, credential or daemon, though the
+//! shared code it runs leaves the traces it always does — loading credentials
+//! creates `.credentials.lock` and removes stale temporary files, and asking
+//! whether updates can be installed creates the release store's directories and
+//! writes and deletes a probe file in them. It asks the code the daemon itself
+//! runs on — its routes (`routes.rs`), its sign-in handshake
+//! (`ws::ask_sign_in`), its instance discovery, provenance, service state and
+//! update conditions — never a copy. The judges below turn those facts into
+//! verdicts and do nothing else, so every verdict is a unit test. The list in
+//! `checks!` is the whole report: a check added there without a failing case
+//! does not compile under test, and `scripts/test-doctor.sh` holds the whole
+//! command to a healthy daemon and real server, where nothing may fail or
+//! warn.
 //!
 //! A failure or a warning always carries the fix, and a fix is only ever the
 //! remedy for what was measured. What cannot be told is a skip that says so.
@@ -241,6 +246,8 @@ struct Facts {
     pair: Pair,
     /// Judged for the running daemon; `None` without one.
     self_update: Option<Result<(), BlockReason>>,
+    /// Its environment could be read, so a setting there would have shown.
+    daemon_env_seen: bool,
     release: ReleaseState,
     /// The daemon's own rules for the credential directory and file;
     /// `None` when there is no file.
@@ -439,6 +446,7 @@ impl Facts {
             },
             (None, None, None) => Pair::Nothing,
         };
+        let daemon_env = live.and_then(|state| crate::update::daemon_env(state.pid));
         Self {
             named,
             credentials,
@@ -458,7 +466,10 @@ impl Facts {
                 name: status.name,
             },
             pair,
-            self_update: live_exe.as_deref().map(crate::update::instance_capability),
+            self_update: live_exe
+                .as_deref()
+                .map(|exe| crate::update::instance_capability(exe, daemon_env.as_ref())),
+            daemon_env_seen: daemon_env.is_some(),
             release: match &server {
                 None => ReleaseState::NoServer,
                 Some(server) => probe_release(server, &build).await,
@@ -507,6 +518,15 @@ impl Facts {
         } else {
             "stop the daemon that was started by hand, then start it again".into()
         }
+    }
+
+    /// Task Scheduler denied what sessions need; a restart asks it again and
+    /// is denied again.
+    fn switch_manager(&self) -> String {
+        format!(
+            "{} (it offers the Run watchdog instead)",
+            self.command("possess")
+        )
     }
 
     fn reinstall(&self) -> String {
@@ -673,25 +693,22 @@ fn live_connection(facts: &Facts) -> Verdict {
 fn background_service(facts: &Facts) -> Verdict {
     let service = &facts.service;
     let pid = match facts.heartbeat {
-        Heartbeat::Fresh { pid, .. } => Some(pid),
+        Heartbeat::Fresh { pid, .. } | Heartbeat::Stale(pid) => Some(pid),
         _ => None,
     };
     if matches!(facts.credentials, Credentials::Absent) && !service.installed {
         return skip(NOT_SET_UP);
     }
+    if service.needs_fallback && (service.running || pid.is_some()) {
+        return fail(
+            service
+                .drift
+                .as_deref()
+                .unwrap_or("Task Scheduler cannot keep sessions alive"),
+            facts.switch_manager(),
+        );
+    }
     if service.running {
-        if service.needs_fallback {
-            return fail(
-                service
-                    .drift
-                    .as_deref()
-                    .unwrap_or("Task Scheduler cannot keep sessions alive"),
-                format!(
-                    "{} (it offers the Run watchdog instead)",
-                    facts.command("possess")
-                ),
-            );
-        }
         if let Some(drift) = &service.drift {
             return fail(drift, &service.restart);
         }
@@ -810,7 +827,7 @@ fn worker_binary(facts: &Facts) -> Verdict {
         }
         Pair::Live(PairVerdict::Refusing) => fail(
             "the running daemon refuses new sessions: its spawn-worker does not match it",
-            format!("{}; if that does not clear it: {}", facts.restart(), facts.command("update")),
+            format!("{}\nIf that does not clear it: {}", facts.restart(), facts.command("update")),
         ),
         Pair::Live(PairVerdict::Replaced) => fail(
             "the running daemon's binary was replaced on disk; the worker beside it is another build's",
@@ -830,12 +847,15 @@ fn worker_binary(facts: &Facts) -> Verdict {
 fn self_update(facts: &Facts) -> Verdict {
     let reason = match &facts.self_update {
         None => return skip("no daemon is running to judge"),
+        Some(Ok(())) if !facts.daemon_env_seen => {
+            return ok("nothing found that stops the running daemon from updating itself; whether SPAWND_NO_SELF_UPDATE is set for it can't be seen from here")
+        }
         Some(Ok(())) => return ok("the running daemon can update itself"),
         Some(Err(reason)) => *reason,
     };
     let code = reason.as_str();
     match reason {
-        BlockReason::Disabled => skip("turned off by SPAWND_NO_SELF_UPDATE"),
+        BlockReason::Disabled => skip("turned off by SPAWND_NO_SELF_UPDATE in the daemon's environment"),
         BlockReason::UnsupportedTarget => skip("SPAWN D publishes no builds for this platform"),
         BlockReason::Unwritable => warn(
             format!("the install directory isn't writable ({code}); updates are skipped"),
@@ -857,6 +877,13 @@ fn self_update(facts: &Facts) -> Verdict {
             format!("the running daemon doesn't say which release it is ({code}); updates are skipped"),
             facts.command("possess"),
         ),
+        BlockReason::TaskBreakawayUnconfirmed if facts.service.needs_fallback => warn(
+            format!("Task Scheduler denied what sessions need to survive a restart ({code}); updates are skipped"),
+            facts.switch_manager(),
+        ),
+        BlockReason::TaskBreakawayUnconfirmed if matches!(facts.heartbeat, Heartbeat::Stale(_)) => {
+            skip("the daemon has stopped reporting; see daemon heartbeat")
+        }
         BlockReason::TaskBreakawayUnconfirmed => warn(
             format!("Task Scheduler hasn't confirmed that sessions survive a restart ({code}); updates are skipped"),
             facts.restart(),
@@ -1335,6 +1362,7 @@ fn plain(output: &DoctorOutput) -> String {
             };
             let _ = writeln!(text, "  {marker:<4} {:<20} {}", check.name, check.detail);
             if let Some(fix) = &check.fix {
+                let fix = fix.replace('\n', "\n              ");
                 let _ = writeln!(text, "       ↳ fix: {fix}");
             }
         }
@@ -1395,6 +1423,7 @@ mod tests {
             },
             pair: Pair::Live(PairVerdict::Matches),
             self_update: Some(Ok(())),
+            daemon_env_seen: true,
             release: ReleaseState::Current,
             storage: Some(Ok(())),
             media: Media::Reply,
@@ -1507,6 +1536,15 @@ mod tests {
                     Fail,
                     "spawnd possess",
                 ),
+                (
+                    |f| {
+                        f.service.running = false;
+                        f.service.needs_fallback = true;
+                        f.heartbeat = Heartbeat::Stale(7);
+                    },
+                    Fail,
+                    "spawnd possess",
+                ),
                 (|f| f.service.linger = Some(false), Warn, "loginctl enable-linger"),
             ],
             CheckId::DaemonHeartbeat => vec![
@@ -1588,6 +1626,14 @@ mod tests {
                     |f| f.self_update = Some(Err(BlockReason::TaskBreakawayUnconfirmed)),
                     Warn,
                     "RESTART",
+                ),
+                (
+                    |f| {
+                        f.self_update = Some(Err(BlockReason::TaskBreakawayUnconfirmed));
+                        f.service.needs_fallback = true;
+                    },
+                    Warn,
+                    "spawnd possess",
                 ),
             ],
             CheckId::Version => vec![
@@ -1700,6 +1746,40 @@ mod tests {
                 verdict.fix.map(|fix| (id.name(), fix))
             })
             .collect()
+    }
+
+    /// After sleep the process is alive and its heartbeat old, and a Windows
+    /// control pipe may not answer yet.
+    #[test]
+    fn a_daemon_that_stopped_reporting_is_not_called_stopped() {
+        let mut facts = healthy();
+        facts.heartbeat = Heartbeat::Stale(7);
+        facts.service.running = false;
+        facts.self_update = Some(Err(BlockReason::TaskBreakawayUnconfirmed));
+        let service = background_service(&facts);
+        assert_eq!(service.status, CheckStatus::Warn, "{}", service.detail);
+        assert!(
+            service.detail.contains("alive (pid 7)"),
+            "{}",
+            service.detail
+        );
+        assert_eq!(daemon_heartbeat(&facts).status, CheckStatus::Fail);
+        assert_eq!(self_update(&facts).status, CheckStatus::Skip);
+    }
+
+    #[test]
+    fn an_environment_that_cannot_be_read_is_not_vouched_for() {
+        let mut facts = healthy();
+        facts.daemon_env_seen = false;
+        let verdict = self_update(&facts);
+        assert_eq!(verdict.status, CheckStatus::Ok);
+        assert!(
+            verdict.detail.contains("can't be seen"),
+            "{}",
+            verdict.detail
+        );
+        facts.self_update = Some(Err(BlockReason::Disabled));
+        assert_eq!(self_update(&facts).status, CheckStatus::Skip);
     }
 
     /// One cause, one objection: a server that is down, missing a page or in

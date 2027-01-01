@@ -179,8 +179,12 @@ through `ws.rs`, reads credentials through `creds.rs`, judges the pair as
 `status` does, asks `update.rs` whether *that instance's* build can update,
 and takes routes from `routes.rs`. A second way of asking the same question is
 how it once failed healthy hosts on routes that did not exist. It examines
-the instances `status` would, names them, and only reads — not even a missing
-config directory is created.
+the instances `status` would, names them, and repairs nothing: no setting,
+credential or daemon changes, and a missing config directory is not created.
+It is not free of writes, because the shared code is not: loading credentials
+creates `.credentials.lock` and removes stale temporary files, and asking
+whether updates can be installed creates the release store's directories and
+writes and deletes a probe file there.
 
 A failure or a warning carries the remedy for what was measured; `login`,
 `possess` and `reset` only when that is the remedy, so a 404, a 5xx and a

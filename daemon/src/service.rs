@@ -943,8 +943,8 @@ pub fn manager_answers() -> bool {
 
 /// The command that restarts an installed service's daemon. `spawnd
 /// reconnect` is not it: a live daemon only redials the server on that. One
-/// line, because the person may be typing it in a SPAWN D terminal this
-/// daemon serves.
+/// line wherever one exists, because the person may be typing it in a SPAWN D
+/// terminal this daemon serves.
 pub fn restart_command(config_dir: &Path) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -960,9 +960,19 @@ pub fn restart_command(config_dir: &Path) -> String {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let dir = config_dir.display();
-        format!("spawnd --config-dir \"{dir}\" disconnect; spawnd --config-dir \"{dir}\" reconnect")
+        stop_then_start(config_dir)
     }
+}
+
+/// Two commands on two lines, as cmd and PowerShell share no separator. The
+/// first ends every SPAWN D terminal's connection, so the second could not be
+/// typed in one.
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
+fn stop_then_start(config_dir: &Path) -> String {
+    let dir = config_dir.display();
+    format!(
+        "in a normal terminal window, not a SPAWN D one, run these one after the other:\nspawnd --config-dir \"{dir}\" disconnect\nspawnd --config-dir \"{dir}\" reconnect"
+    )
 }
 
 /// The command that starts a stopped daemon, or `None` where `spawnd
@@ -1369,6 +1379,19 @@ mod tests {
         // number here would lower it.
         assert!(unit.contains("LimitNOFILE=65536:infinity"));
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn a_two_step_restart_needs_no_shell_separator() {
+        let text = stop_then_start(Path::new("/c/account"));
+        let commands: Vec<_> = text.lines().skip(1).collect();
+        assert_eq!(
+            commands,
+            [
+                "spawnd --config-dir \"/c/account\" disconnect",
+                "spawnd --config-dir \"/c/account\" reconnect",
+            ]
+        );
     }
 
     #[test]

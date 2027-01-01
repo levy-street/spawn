@@ -166,7 +166,7 @@ pub(crate) fn selected_dirs(explicit_config: bool) -> Result<Vec<PathBuf>> {
 }
 
 /// The same instances, without creating or validating a directory: `doctor`
-/// only looks, and a base it may not use is something to report (#84).
+/// sets nothing up, and a base it may not use is something to report (#84).
 pub(crate) fn selected_paths(explicit_config: bool) -> Result<Vec<PathBuf>> {
     let accounts = account_dirs(explicit_config)?;
     if accounts.is_empty() {

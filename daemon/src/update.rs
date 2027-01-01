@@ -10,7 +10,7 @@
 //! that does not register within its probation window is pointed back at it.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -687,15 +687,49 @@ pub fn capability() -> Capability {
 
 /// Whether the daemon running as `daemon_exe` can update itself: the
 /// daemon's own conditions, judged from a shell. `capability` is the daemon
-/// speaking for itself; here the launch path and the worker are that
-/// daemon's, never those of the command asking (#118).
-pub(crate) fn instance_capability(daemon_exe: &Path) -> Result<(), BlockReason> {
+/// speaking for itself; here the launch path, the worker and the environment
+/// are that daemon's, never those of the command asking (#118). Settings in an
+/// environment that could not be read are taken as unset.
+pub(crate) fn instance_capability(
+    daemon_exe: &Path,
+    daemon_env: Option<&DaemonEnv>,
+) -> Result<(), BlockReason> {
     evaluate_with(
+        |name| daemon_env.and_then(|env| env.get(OsStr::new(name)).cloned()),
         Mode::Cli,
         install::provenance_of(daemon_exe).is_legacy(),
         daemon_exe.with_file_name(crate::platform::executable_name("spawn-worker")),
     )
     .map(drop)
+}
+
+pub(crate) type DaemonEnv = HashMap<OsString, OsString>;
+
+/// The environment a running daemon was started with, where the system shows
+/// it to the daemon's own user: on Linux.
+pub(crate) fn daemon_env(pid: u32) -> Option<DaemonEnv> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // Empty while a process is between two programs: nothing was seen.
+        let raw = fs::read(format!("/proc/{pid}/environ"))
+            .ok()
+            .filter(|raw| !raw.is_empty())?;
+        Some(
+            raw.split(|byte| *byte == 0)
+                .filter_map(|entry| {
+                    let at = entry.iter().position(|byte| *byte == b'=')?;
+                    let text = |bytes| OsStr::from_bytes(bytes).to_owned();
+                    Some((text(&entry[..at]), text(&entry[at + 1..])))
+                })
+                .collect(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// The daemon release the server offers, as a shell command judges it.
@@ -974,7 +1008,7 @@ async fn apply_guarded(
     let release = obtain_release(&client, server_origin, request, &plan, &preconditions).await?;
 
     let _selection_lock = install::lock_instance(&preconditions.layout, &preconditions.config_dir)
-        .map_err(|_| UpdateFailure::new(UpdateStage::Precondition, "busy"))?;
+        .map_err(|error| lock_failure(&error))?;
     if install::probation_marker_path(&preconditions.layout, &preconditions.config_dir).exists() {
         return Err(UpdateFailure::new(UpdateStage::Precondition, "busy"));
     }
@@ -1991,20 +2025,36 @@ fn acquire_from(flag: &AtomicBool) -> Result<UpdatePermit<'_>, UpdateFailure> {
         .map_err(|_| UpdateFailure::new(UpdateStage::Precondition, "busy"))
 }
 
+/// Only a lock another process holds is an update under way; anything else is
+/// wrong with this host, and its cause is logged beside the stable code.
+fn lock_failure(error: &anyhow::Error) -> UpdateFailure {
+    if error.is::<install::LockHeld>() {
+        return UpdateFailure::new(UpdateStage::Precondition, "busy");
+    }
+    tracing::warn!(stage = "precondition", error = %format!("{error:#}"), "could not lock this instance's release");
+    UpdateFailure::new(UpdateStage::Precondition, "lock_failed")
+}
+
 /// Everything an update needs to be true of this instance and this host.
 fn evaluate_preconditions(mode: Mode) -> Result<Preconditions, BlockReason> {
     // A daemon still launching from the shared pair could not move into the
     // store at startup; a shell command re-registers it, the daemon must not.
     let legacy_launch = mode == Mode::Daemon && install::provenance().is_legacy();
-    evaluate_with(mode, legacy_launch, crate::worker_backend::worker_bin())
+    evaluate_with(
+        |name| std::env::var_os(name),
+        mode,
+        legacy_launch,
+        crate::worker_backend::worker_bin(),
+    )
 }
 
 fn evaluate_with(
+    env: impl Fn(&str) -> Option<OsString>,
     mode: Mode,
     legacy_launch: bool,
     worker: PathBuf,
 ) -> Result<Preconditions, BlockReason> {
-    let disabled = std::env::var_os("SPAWND_NO_SELF_UPDATE").is_some_and(|value| !value.is_empty());
+    let disabled = env("SPAWND_NO_SELF_UPDATE").is_some_and(|value| !value.is_empty());
     let config_dir = crate::config::config_dir().map_err(|_| BlockReason::Unwritable)?;
     let layout = install::layout_for_instance(&config_dir).map_err(|_| BlockReason::Unwritable)?;
     let current = install::selected(&layout, &config_dir).ok().flatten();
@@ -2021,10 +2071,7 @@ fn evaluate_with(
                 })
         })
         .unwrap_or(ReleaseVariant::own());
-    let variant = configured_variant_from(
-        std::env::var_os(RELEASE_VARIANT_ENV).as_deref(),
-        own_variant,
-    );
+    let variant = configured_variant_from(env(RELEASE_VARIANT_ENV).as_deref(), own_variant);
     classify_preconditions(
         disabled,
         store_writable(&layout),

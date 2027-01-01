@@ -720,7 +720,7 @@
     },
     {
       "file": "src/install.rs",
-      "line": 1213,
+      "line": 1223,
       "field": "launch",
       "source": "tracing::info!(\n        release = release.id(),\n        launch = %launch_path(&layout, config_dir).display(),\n        \"this instance now runs from the release store\"\n    )",
       "why": "Local immutable-release executable launch path."

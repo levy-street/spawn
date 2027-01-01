@@ -1150,3 +1150,44 @@ fn an_update_beside_another_is_not_called_a_failure() {
         assert!(!line.contains("failed"), "{line}");
     }
 }
+
+#[test]
+fn only_a_held_lock_is_an_update_under_way() {
+    let tmp = tempdir().unwrap();
+    let layout = Layout::at(tmp.path().join("install"));
+    let config = tmp.path().join("config");
+    let held = install::lock_instance(&layout, &config).unwrap();
+    let failure = lock_failure(&install::lock_instance(&layout, &config).err().unwrap());
+    assert!(failure.is_busy());
+    assert_eq!(failure.to_string(), "precondition: busy");
+    drop(held);
+
+    let lock = layout.instance_dir(&config).join("selection.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let failure = lock_failure(&install::lock_instance(&layout, &config).err().unwrap());
+    assert!(!failure.is_busy());
+    assert_eq!(failure.to_string(), "precondition: lock_failed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_setting_is_read_from_the_daemons_environment() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .env("SPAWND_NO_SELF_UPDATE", "a=b")
+        .spawn()
+        .unwrap();
+    // `spawn` can return a moment before the child's environment shows.
+    let env = (0..200).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        daemon_env(child.id())
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(
+        env.unwrap().get(OsStr::new("SPAWND_NO_SELF_UPDATE")),
+        Some(&OsString::from("a=b"))
+    );
+    assert!(std::env::var_os("SPAWND_NO_SELF_UPDATE").is_none());
+}

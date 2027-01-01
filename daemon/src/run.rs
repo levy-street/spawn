@@ -4833,6 +4833,7 @@ fn yaml_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[allow(clippy::items_after_test_module, reason = "a move churns too much")]
 #[cfg(test)]
 mod tests {
     use super::*;

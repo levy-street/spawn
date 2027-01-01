@@ -89,6 +89,11 @@ printf '%s\n' "== product vocabulary guard =="
 scripts/check-product-vocabulary.sh --self-test
 scripts/check-product-vocabulary.sh
 
+printf '%s\n' "== daemon lints =="
+# `--all-targets` covers the tests, as the Windows workflow's clippy does.
+(cd daemon && cargo clippy --locked --all-targets -- -D warnings)
+(cd daemon && cargo clippy --locked --all-targets --features diagnostics -- -D warnings)
+
 printf '%s\n' "== daemon tests =="
 # The emulator's real-terminal proof drives the web workspace's xterm.js.
 # Naming it makes the proof required here, where the workspace is installed,

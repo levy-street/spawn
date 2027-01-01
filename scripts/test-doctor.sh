@@ -185,6 +185,8 @@ connected_since() {
 start_daemon
 since="$(connected_since)"
 doctor healthy
+# The daemon's own environment decides, never the shell doctor runs in.
+SPAWND_NO_SELF_UPDATE=1 doctor healthy
 [[ "$(connected_since)" == "$since" ]] || update_test_die "doctor's sign-in check cost the daemon its connection"
 run_spawnd doctor >"$UPDATE_FIXTURE/report.txt"
 grep -qF "account-one" "$UPDATE_FIXTURE/report.txt" || update_test_die "the text report does not name the instance"
@@ -216,9 +218,15 @@ PY
 printf '%s\n' "test-doctor: PASS it examines the instances it says it does"
 
 update_test_stop_daemon
-# With no daemon and no service to start one, that is what there is to fix; the
-# two checks that read the daemon have nothing to read.
-doctor broken "background service=fail" "daemon heartbeat=skip" "self-update ready=skip"
+# With no daemon and no service to start one, that is what there is to fix, and
+# the checks that read the daemon have nothing to read. Without a user systemd
+# bus (a container, `sudo`) the service can't be asked about, so the missing
+# heartbeat is what there is to report.
+if [[ "$(uname -s)" != "Linux" ]] || systemctl --user show --property=Version >/dev/null 2>&1; then
+  doctor broken "background service=fail" "daemon heartbeat=skip" "self-update ready=skip"
+else
+  doctor broken "background service=skip" "daemon heartbeat=fail" "self-update ready=skip"
+fi
 start_daemon
 doctor healthy
 printf '%s\n' "test-doctor: PASS a stopped daemon is the only thing reported"

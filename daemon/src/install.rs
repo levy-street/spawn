@@ -848,6 +848,11 @@ pub fn layout_for_instance(config_dir: &Path) -> Result<Layout> {
 // Per-instance selection
 // ---------------------------------------------------------------------------
 
+/// Another process holds the instance's selection lock.
+#[derive(Debug, thiserror::Error)]
+#[error("another process is changing this instance's release")]
+pub struct LockHeld;
+
 /// Serialize selection changes from installers and updater processes. The
 /// file is separate from the pointer and closes (unlocking) on every error.
 pub struct InstanceLock(fs::File);
@@ -869,8 +874,13 @@ pub fn lock_instance(layout: &Layout, config_dir: &Path) -> Result<InstanceLock>
         .create(true)
         .truncate(false)
         .open(instance.join("selection.lock"))?;
-    file.try_lock()
-        .context("another process is changing this instance's release")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(LockHeld.into()),
+        Err(fs::TryLockError::Error(error)) => {
+            return Err(error).context("locking this instance's release")
+        }
+    }
     Ok(InstanceLock(file))
 }
 
