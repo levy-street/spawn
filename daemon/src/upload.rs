@@ -2525,6 +2525,8 @@ mod tests {
                 outcome => panic!("commit/cancel race had an ambiguous outcome: {outcome:?}"),
             }
         }
+        // A commit that won removes its temporary name in the background.
+        wait_for_upload_drain(&hub).await;
         assert!(std::fs::read_dir(tmp.path()).unwrap().all(|entry| !entry
             .unwrap()
             .file_name()
