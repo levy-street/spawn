@@ -139,15 +139,33 @@ and stderr, and failures with credentials redacted. Setup failures report a
 failed `runner-error` event to the fixture and still fail the job; product cases
 are not retried or accepted when setup fails.
 
-The app's first iOS `simctl launch` has hung on hosted Macs for its whole 120
-seconds, with the home screen showing and nothing logged by the app. The cause
-is unknown. A simulator restart was tried on hosted runs for both Settings and
+Before the first iOS launch the runner gives a hosted Mac room, because a freshly
+booted simulator can swamp it. In the capture of a launch that hung for its whole
+120 seconds (2027-01-01: 3 CPUs, load average 376, 129 processes running, 0%
+idle) the simulator had accepted the request to open the app, and two minutes
+later the app still had no process.
+
+- The fixture, which starts before the build, puts `.metadata_never_index` in the
+  hosted Mac's temporary directory, above the build output, so that Spotlight
+  leaves it alone (`spotlight_marker` in `fixture-lifecycle.jsonl`).
+- After `bootstatus`, the runner disables and boots out three simulator services
+  the app does not use: `amsengagementd`, `passd` and `managedappdistributiond`.
+  A failure is recorded as `stopped_services` in `native-platform.json` and
+  changes nothing else. The host's own services are not touched.
+- After installation and before the fixture starts its daemon, the runner samples
+  `top` every few seconds until two samples in a row show at least 20% idle CPU
+  and at most 10 running processes, or 8 minutes have passed. It goes on either
+  way. `settle-timeline.txt` holds the time, load, running count and idle
+  percentage of every sample, and `settled` in `native-platform.json` the outcome.
+
+None of this is a proven cure, and the launch keeps its 120 seconds and its
+single attempt. A simulator restart was tried on hosted runs for both Settings and
 our app, and the next launch hung both times. So a hung launch fails setup, and the
 runner first spends at most about four minutes on separate `launch-hung-*`
 files in the evidence folder:
 
 - `-processes.txt`, `-host.txt`, `-launchctl.txt`: the busiest processes by CPU
-  and memory (executables only, never arguments), load and memory pressure, the
+  and memory (name and path of the executable, never arguments), load and memory pressure, the
   simulator's jobs, and whether the installed app has a process;
 - `-sample-*.txt`: a three-second `sample` of the still hanging `simctl`, and of
   the app, SpringBoard, `launchd_sim` and CoreSimulatorService where they exist

@@ -68,6 +68,28 @@ def write_json(path: Path, value: Any, *, private: bool = False) -> None:
     temporary.replace(path)
 
 
+def keep_spotlight_out() -> bool | None:
+    """Ask Spotlight to leave a hosted Mac's temporary directory unindexed.
+
+    The app is built in a new directory below it, and indexing that output
+    competed with the simulator for three CPUs. This fixture starts before the
+    build, and the build refuses a directory that exists, so the marker goes
+    one level up. Nowhere but on a hosted Mac is anything written.
+    """
+    directory = os.environ.get("RUNNER_TEMP")
+    if (
+        sys.platform != "darwin"
+        or os.environ.get("GITHUB_ACTIONS") != "true"
+        or not directory
+    ):
+        return None
+    try:
+        (Path(directory) / ".metadata_never_index").touch()
+    except OSError:
+        return False
+    return True
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -911,6 +933,9 @@ async def run(args: argparse.Namespace) -> None:
             "native acceptance only permits loopback or the Android host alias"
         )
     fixture = Fixture(args)
+    marked = keep_spotlight_out()
+    if marked is not None:
+        fixture.lifecycle("spotlight_marker", written=marked)
     server = None
     task = None
     try:

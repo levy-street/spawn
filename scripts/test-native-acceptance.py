@@ -186,6 +186,37 @@ class ShortBackgroundAttempts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [1, 2])
 
 
+class SpotlightMarker(unittest.TestCase):
+    def test_only_a_hosted_mac_gets_a_marker_in_its_temporary_directory(self):
+        hosted = {"GITHUB_ACTIONS": "true"}
+        for platform, environment, expected in (
+            ("darwin", hosted, True),
+            ("darwin", {}, None),
+            ("linux", hosted, None),
+        ):
+            with (
+                self.subTest(platform=platform, environment=environment),
+                tempfile.TemporaryDirectory() as directory,
+                patch.object(fixture_module.sys, "platform", platform),
+                patch.dict(
+                    os.environ, {**environment, "RUNNER_TEMP": directory}, clear=True
+                ),
+            ):
+                self.assertEqual(fixture_module.keep_spotlight_out(), expected)
+                self.assertEqual(
+                    (Path(directory) / ".metadata_never_index").exists(),
+                    expected is True,
+                )
+
+    def test_a_marker_that_cannot_be_written_is_not_fatal(self):
+        environment = {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": "/nonexistent/temp"}
+        with (
+            patch.object(fixture_module.sys, "platform", "darwin"),
+            patch.dict(os.environ, environment),
+        ):
+            self.assertIs(fixture_module.keep_spotlight_out(), False)
+
+
 class FixtureBoundaries(unittest.IsolatedAsyncioTestCase):
     def test_lifecycle_interval_uses_retained_callbacks_after_the_case_start(self):
         before = {"launchId": "same-process", "lifecycleSequence": 3}

@@ -57,6 +57,23 @@ CAPTURE_RAW_LIMIT = 32 * 1024 * 1024
 CAPTURE_TEXT_LIMIT = 262_144
 CAPTURE_LOG_LIMIT = 3 * 1024 * 1024
 TOP_PROCESSES = 25
+# Simulator services the app does not use, stopped after boot. In the capture
+# of a hung launch (2027-01-01) they logged thousands of failed requests or
+# were respawned every ten seconds. Nothing the product path may use belongs
+# here: not trustd, securityd, apsd, nsurlsessiond or mobileassetd, for example.
+UNUSED_SIMULATOR_SERVICES = ("com.apple.amsengagementd", "com.apple.passd", "com.apple.managedappdistributiond")
+SERVICE_COMMAND_SECONDS = 10
+# Before the fixture starts, the runner waits for a booted simulator's first
+# burst of work to end. In that capture 129 processes were waiting for 3 CPUs,
+# 0% was idle, and the app's launch never got its turn. Calm is judged from
+# what `top` measures between two samples; the load average lags by minutes.
+SETTLE_SECONDS = 480
+SETTLE_INTERVAL_SECONDS = 5
+SETTLE_SAMPLE_SECONDS = 20
+SETTLE_IDLE_PERCENT = 20
+SETTLE_RUNNING_PROCESSES = 10
+SETTLE_CALM_SAMPLES = 2
+SETTLE_UNREADABLE_SAMPLES = 3
 SIMULATOR_LOG_PREDICATE = (
     'process IN {"SpringBoard", "runningboardd", "launchd_sim", "installd", "trustd", "amfid", "backboardd"}'
     ' OR process BEGINSWITH "SPAWND" OR subsystem BEGINSWITH "com.apple.FrontBoard"'
@@ -343,16 +360,83 @@ class Runner:
             if selected[1]["state"] != "Booted":
                 self.simctl("boot", self.device)
             self.simctl("bootstatus", self.device, "-b", timeout=SIMULATOR_BOOT_TIMEOUT_SECONDS)
+            self.platform_phase(platform_info, "stopping_unused_services")
+            platform_info["stopped_services"] = self.stop_unused_services()
             self.platform_phase(platform_info, "installing")
             # Installation exceeded the default 120s on a cold hosted run.
             # Give setup one larger bounded attempt; product cases are not retried.
             self.simctl("install", self.device, str(artifact), timeout=SIMULATOR_INSTALL_TIMEOUT_SECONDS)
+            self.platform_phase(platform_info, "settling")
+            platform_info["settled"] = self.settle()
         self.platform_phase(platform_info, "starting_fixture")
         self.start_fixture()
         self.platform_phase(platform_info, "launching")
         self.first_launch()
         self.platform_phase(platform_info, "launched")
         self.event("launch", platform_info)
+
+    def stop_unused_services(self) -> dict[str, str]:
+        """Stop UNUSED_SIMULATOR_SERVICES in the validated simulator, best effort."""
+        outcomes: dict[str, str] = {}
+        if not self.device or self.device != self.validated_device:
+            return outcomes
+        for label in UNUSED_SIMULATOR_SERVICES:
+            results = []
+            # Disabled first, so that nothing starts it again once it is out.
+            for action in ("disable", "bootout"):
+                try:
+                    text, outcome = bounded_output(["xcrun", "simctl", "spawn", self.device, "launchctl",
+                        action, f"user/{os.getuid()}/{label}"], SERVICE_COMMAND_SECONDS)
+                    detail = "" if outcome == "exit 0" else " " + " ".join(text.split())[:200]
+                except Exception as error:
+                    outcome, detail = type(error).__name__, ""
+                results.append(f"{action}: {outcome}{detail}")
+            outcomes[label] = self.redact("; ".join(results))
+        return outcomes
+
+    def settle(self) -> dict[str, object]:
+        """Wait, never longer than SETTLE_SECONDS, until the Mac has CPU to spare.
+
+        Each sample is a line of settle-timeline.txt. Whatever happens here,
+        setup goes on.
+        """
+        started = time.monotonic()
+        deadline = started + SETTLE_SECONDS
+        calm = unreadable = samples = 0
+        outcome = "limit reached"
+        try:
+            with (self.args.output / "settle-timeline.txt").open("w", buffering=1) as timeline:
+                timeline.write("seconds load-1m running-processes idle-percent\n")
+                while time.monotonic() < deadline:
+                    # The first sample of `top` covers the time since boot.
+                    text, ended = bounded_output(["top", "-l", "2", "-s", "2", "-n", "0"],
+                        min(SETTLE_SAMPLE_SECONDS, deadline - time.monotonic()))
+                    samples += 1
+                    load, running, idle = (re.findall(pattern, text) for pattern in (
+                        r"Load Avg: ([\d.]+)", r"Processes: .*?(\d+) running", r"([\d.]+)% idle"))
+                    at = round(time.monotonic() - started)
+                    if len(running) >= 2 and len(idle) >= 2:
+                        unreadable = 0
+                        timeline.write(f"{at} {load[-1] if load else '?'} {running[-1]} {idle[-1]}\n")
+                        quiet = (float(idle[-1]) >= SETTLE_IDLE_PERCENT
+                            and int(running[-1]) <= SETTLE_RUNNING_PROCESSES)
+                        calm = calm + 1 if quiet else 0
+                    else:
+                        calm = 0
+                        timeline.write(f"{at} ? ? ? (top: {ended})\n")
+                        # Too slow an answer is a busy Mac; a useless one is not.
+                        unreadable += ended != "timed out"
+                    if calm >= SETTLE_CALM_SAMPLES:
+                        outcome = "calm"
+                        break
+                    if unreadable >= SETTLE_UNREADABLE_SAMPLES:
+                        outcome = "top gave no readings"
+                        break
+                    time.sleep(max(0, min(SETTLE_INTERVAL_SECONDS, deadline - time.monotonic())))
+                timeline.write(f"# {outcome}\n")
+        except Exception as error:
+            outcome = f"{type(error).__name__}: {self.redact(str(error))}"[:200]
+        return {"outcome": outcome, "seconds": round(time.monotonic() - started), "samples": samples}
 
     def first_launch(self) -> None:
         """Launch the app at setup; on iOS, collect what the system was doing.
@@ -439,8 +523,8 @@ class Runner:
             "by memory": sorted(rows, key=lambda row: int(row[5]), reverse=True)[:TOP_PROCESSES],
             "sampled when a launch hangs": [row for row in rows if self.sampled_process(row[6])],
         }
-        return f"{len(rows)} processes: pid ppid stat etime %cpu rss-KiB executable\n" + "".join(
-            f"\n== {title}\n" + "".join("  ".join(row) + "\n" for row in group)
+        return f"{len(rows)} processes: pid ppid stat etime %cpu rss-KiB name executable\n" + "".join(
+            f"\n== {title}\n" + "".join("  ".join([*row[:6], row[-1].rsplit("/", 1)[-1], *row[6:]]) + "\n" for row in group)
             for title, group in groups.items())
 
     def capture_logs(self, prefix: str, began: datetime, ended: datetime | None, deadline: float) -> None:

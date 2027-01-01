@@ -82,6 +82,8 @@ class NativeRunnerSetup(unittest.TestCase):
         # Setup tests run no host commands; the capture tests restore these.
         self.runner.capture_state = Mock(return_value=[])
         self.runner.capture_logs = Mock()
+        self.runner.stop_unused_services = Mock(return_value={})
+        self.runner.settle = Mock(return_value={"outcome": "calm"})
 
     def completed(self, command, **kwargs):
         if command[:4] == ("xcrun", "simctl", "list", "devices"):
@@ -205,7 +207,8 @@ class NativeRunnerSetup(unittest.TestCase):
         ])
         self.assertEqual(
             [record["phase"] for record in self.records() if "phase" in record],
-            ["selected", "booting", "installing", "starting_fixture", "launching", "launched"],
+            ["selected", "booting", "stopping_unused_services", "installing", "settling",
+             "starting_fixture", "launching", "launched"],
         )
 
     def test_ios_app_launch_that_times_out_or_is_refused_fails_setup_without_a_retry(self):
@@ -815,7 +818,7 @@ class NativeRunnerSetup(unittest.TestCase):
         sampled = [command[1] for command, _ in calls if command[0] == "sample"]
         self.assertEqual(sorted(sampled[1:]), ["210", "220", "230", "240"])
         by_cpu = self.evidence()["launch-hung-processes.txt"].split("== by CPU\n")[1]
-        self.assertIn("SpringBoard", by_cpu.splitlines()[0])
+        self.assertEqual(by_cpu.splitlines()[0].split()[6], "SpringBoard")
         self.runner.event.assert_called_once()
         self.assertEqual(self.runner.event.call_args.args[0], "runner-error")
         # The launch was still hanging when it was sampled, and is gone now.
@@ -933,6 +936,105 @@ class NativeRunnerSetup(unittest.TestCase):
         self.assertEqual(module.bounded_output([sys.executable, "-c", "print('done')"], 30), ("done\n", "exit 0"))
         short = module.shorten("a" * 5000 + "z" * 5000, 900)
         self.assertTrue(short.startswith("a" * 600) and short.endswith("z" * 300) and len(short) < 1000)
+
+    def top(self, running, idle, load="50.00"):
+        """Two samples as `top -l 2` prints them; only the second one counts."""
+        return "".join(f"Processes: 700 total, {count} running, 500 sleeping, 2600 threads \n"
+                       f"Load Avg: {load}, 228.92, 117.88 \n"
+                       f"CPU usage: 50.0% user, 9.0% sys, {free}% idle \n\n"
+                       for count, free in ((3, 99.0), (running, idle)))
+
+    def settling(self, answers, seconds=2):
+        """Settle on a clock of its own; the last of `answers` repeats."""
+        self.runner.settle = module.Runner.settle.__get__(self.runner)
+        now, limits = [1000.0], []
+
+        def bounded(command, limit):
+            limits.append((command, limit))
+            now[0] += min(seconds, limit)
+            answer = answers[min(len(limits), len(answers)) - 1]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with patch.object(module, "bounded_output", side_effect=bounded), \
+                patch.object(module.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(module.time, "sleep", side_effect=lambda wait: now.__setitem__(0, now[0] + wait)):
+            result = self.runner.settle()
+        self.assertTrue(all(command[0] == "top" for command, _ in limits))
+        return result, now[0] - 1000, self.evidence("settle-timeline.txt").get("settle-timeline.txt")
+
+    def test_settling_ends_early_after_two_calm_samples_in_a_row(self):
+        busy, calm = (self.top(129, 0.0), "exit 0"), (self.top(4, 60.5), "exit 0")
+        result, elapsed, timeline = self.settling([busy, calm, busy, calm, calm, busy])
+        self.assertEqual((result["outcome"], result["samples"]), ("calm", 5))
+        self.assertLess(elapsed, 60)
+        self.assertEqual(timeline.splitlines()[1:], [
+            "2 50.00 129 0.0", "9 50.00 4 60.5", "16 50.00 129 0.0", "23 50.00 4 60.5", "30 50.00 4 60.5",
+            "# calm"])
+
+    def test_settling_on_a_mac_that_stays_busy_ends_at_its_limit(self):
+        for name, answer in {
+            "many running": (self.top(40, 50.0), "exit 0"),
+            "no idle CPU": (self.top(3, 1.0), "exit 0"),
+            "top too slow": ("", "timed out"),
+        }.items():
+            with self.subTest(name):
+                result, elapsed, timeline = self.settling([answer], seconds=20)
+                self.assertEqual(result["outcome"], "limit reached")
+                self.assertLessEqual(elapsed, module.SETTLE_SECONDS)
+                self.assertEqual(len(timeline.splitlines()), result["samples"] + 2)
+
+    def test_settling_never_fails_setup(self):
+        result, elapsed, _ = self.settling([("unknown option", "exit 1")])
+        self.assertEqual(result["outcome"], "top gave no readings")
+        self.assertLess(elapsed, 60)
+        result, _, _ = self.settling([FileNotFoundError("top")])
+        self.assertIn("FileNotFoundError", result["outcome"])
+        self.runner.args.output = self.runner.args.output / "missing"
+        self.assertIn("FileNotFoundError", self.runner.settle()["outcome"])
+
+    def stopping(self, answer):
+        self.runner.stop_unused_services = module.Runner.stop_unused_services.__get__(self.runner)
+        with patch.object(module, "bounded_output", side_effect=answer) as bounded:
+            outcomes = self.runner.stop_unused_services()
+        return outcomes, [call.args for call in bounded.call_args_list]
+
+    def test_unused_services_are_stopped_only_in_the_validated_simulator(self):
+        for device, validated in ((None, None), (DEVICE, None), ("other", DEVICE)):
+            with self.subTest(device=device, validated=validated):
+                self.runner.device, self.runner.validated_device = device, validated
+                self.assertEqual(self.stopping(lambda *args: ("", "exit 0")), ({}, []))
+        self.runner.device = self.runner.validated_device = DEVICE
+        outcomes, calls = self.stopping(lambda *args: ("", "exit 0"))
+        self.assertEqual(set(outcomes), {
+            "com.apple.amsengagementd", "com.apple.passd", "com.apple.managedappdistributiond"})
+        self.assertEqual(len(calls), 6)
+        for command, limit in calls:
+            self.assertEqual(command[:5], ["xcrun", "simctl", "spawn", DEVICE, "launchctl"])
+            self.assertIn(command[5], {"disable", "bootout"})
+            self.assertRegex(command[6], r"^user/\d+/com\.apple\.[a-z]+$")
+            self.assertEqual(limit, module.SERVICE_COMMAND_SECONDS)
+
+    def test_a_service_that_cannot_be_stopped_is_recorded_and_setup_goes_on(self):
+        self.runner.device = self.runner.validated_device = DEVICE
+        outcomes, calls = self.stopping([
+            ("", "exit 0"), ("Boot-out failed: 5: fixture-secret\n", "exit 5"),
+            OSError("no xcrun"), ("", "timed out"), ("", "exit 0"), ("", "exit 0")])
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(outcomes["com.apple.amsengagementd"],
+                         "disable: exit 0; bootout: exit 5 Boot-out failed: 5: [REDACTED]")
+        self.assertIn("disable: OSError; bootout: timed out", outcomes["com.apple.passd"])
+
+    def test_ios_setup_records_both_steps_and_goes_on_from_either(self):
+        self.runner.stop_unused_services = Mock(return_value={"com.apple.passd": "disable: exit 5"})
+        self.runner.settle = Mock(return_value={"outcome": "limit reached"})
+        steps, error = self.setup_steps()
+        self.assertIsNone(error)
+        self.assertEqual([step[0] for step in steps].count("launch"), 1)
+        platform = json.loads((self.runner.args.output / "native-platform.json").read_text())
+        self.assertEqual(platform["settled"], {"outcome": "limit reached"})
+        self.assertEqual(platform["stopped_services"], {"com.apple.passd": "disable: exit 5"})
 
     def test_bootstrap_from_replacement_fixture_is_rejected(self):
         self.runner.control.side_effect = lambda path, body=None: (

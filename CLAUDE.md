@@ -144,8 +144,10 @@ log line, and the lifecycle log records how long it took.
 After fixture readiness, native app boot has a separate 180-second budget;
 a first boot that failed only because a request to the fixture got no answer
 gets one relaunch inside it, and the release gate warns about it. Any other
-failed boot fails at once. A first iOS `simctl launch` that hangs also fails,
-after at most about four minutes of bounded, redacted `launch-hung-*` captures.
+failed boot fails at once. Before the fixture activates, an iOS run stops three
+unused simulator services and waits up to 8 minutes for the Mac to be calm;
+neither can fail the run. A first iOS `simctl launch` that hangs fails, after
+at most about four minutes of bounded, redacted `launch-hung-*` captures.
 The app retries an unanswered first bootstrap request (a refusal still fails
 at once); the last attempt is scheduled to start within 60 seconds of the
 first, and each attempt can wait out its 15-second request timeout, so
