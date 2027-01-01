@@ -144,21 +144,6 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(lines[0].startswith("::warning::ios native acceptance passed after"))
         self.assertIn("got no answer%0A::error::injected", lines[0])
 
-    def test_a_simulator_restart_is_kept_in_the_summary_and_announced(self):
-        value = report("ios")
-        value["simulator_restarted_after"] = "simctl launch timed out after 120 seconds"
-        self.write("ios", value)
-        printed = io.StringIO()
-        with patch("sys.stdout", printed):
-            result = self.verify()
-        self.assertEqual(
-            result["reports"]["ios"]["simulator_restarted_after"],
-            value["simulator_restarted_after"],
-        )
-        self.assertEqual(gate.validate_aggregate(result, CANDIDATE, BASELINE), result)
-        (line,) = printed.getvalue().splitlines()
-        self.assertTrue(line.startswith("::warning::ios native acceptance passed after restarting"))
-
     def test_missing_platform_and_duplicate_platform_refuse(self):
         (self.directory / "android" / "evidence.json").unlink()
         with self.assertRaisesRegex(ValueError, "absent"):

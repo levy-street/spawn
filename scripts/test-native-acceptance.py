@@ -726,52 +726,6 @@ class FixtureBoundaries(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["launch_id"], "second-launch")
         self.assertIn("got no answer", report["boot_relaunched_after"])
 
-    def record_restart(self):
-        self.fixture.record(
-            {
-                "type": "native-command",
-                "status": "passed",
-                "details": {
-                    "candidate_commit": self.fixture.candidate,
-                    "values": {
-                        "action": "simulator-restart",
-                        "result": {"error": "simctl launch timed out"},
-                    },
-                },
-            }
-        )
-
-    async def test_a_simulator_restart_extends_the_boot_wait_and_is_in_the_evidence(self):
-        self.configure_boot()
-        self.fixture.events.clear()
-        self.fixture.args.transport = "direct"
-        with patch.object(suite, "NATIVE_BOOT_TIMEOUT_SECONDS", 0.3):
-            run = asyncio.create_task(suite.exercise(self.fixture))
-            await asyncio.sleep(0.1)
-            self.record_restart()
-            await asyncio.sleep(0.7)
-            self.assertFalse(run.done())
-            self.record_boot("passed", "after-restart")
-            with self.assertRaisesRegex(AssertionError, "direct-only smoke"):
-                await asyncio.wait_for(run, 5)
-        report = json.loads((self.fixture.output / "evidence.json").read_text())
-        self.assertEqual(report["launch_id"], "after-restart")
-        self.assertEqual(report["simulator_restarted_after"], "simctl launch timed out")
-        self.assertEqual(self.relaunches(), [])
-
-    async def test_a_restarted_simulator_whose_app_never_boots_still_fails(self):
-        self.configure_boot()
-        self.fixture.events.clear()
-        self.record_restart()
-        with (
-            patch.object(suite, "NATIVE_BOOT_TIMEOUT_SECONDS", 0.1),
-            patch.object(suite, "SIMULATOR_RESTART_TIMEOUT_SECONDS", 0.2),
-        ):
-            with self.assertRaisesRegex(AssertionError, "native app never booted"):
-                await asyncio.wait_for(suite.exercise(self.fixture), 5)
-        report = json.loads((self.fixture.output / "evidence.json").read_text())
-        self.assertIn("simulator_restarted_after", report)
-
     async def test_a_second_failed_boot_still_fails_without_another_relaunch(self):
         self.configure_boot(("failed", "second-launch"))
         with self.assertRaisesRegex(AssertionError, "native app boot failed"):

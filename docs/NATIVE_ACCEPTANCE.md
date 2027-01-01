@@ -139,17 +139,30 @@ and stderr, and failures with credentials redacted. Setup failures report a
 failed `runner-error` event to the fixture and still fail the job; product cases
 are not retried or accepted when setup fails.
 
-One setup step has a recovery. On starved hosted Macs the app's first
-`simctl launch` has hung for its whole 120 seconds with the home screen showing
-and nothing logged by the app. Only such a timeout, and only while the fixture
-has no event from the app, makes the runner shut that simulator down, boot it,
-wait for `bootstatus` and launch once more. A launch that returns an error, a
-second failure, and any launch inside a case fail as before. The runner reports
-the restart to the fixture first, which gives the boot up to 660 seconds more
-and records `simulator_restarted_after` in `evidence.json`; the release gate
-keeps it in `acceptance.json` and prints it as a workflow warning. Each step is
-also in `native-runner.jsonl`. Whether a restart cures the hang is not proven:
-the one hosted try, on an earlier launch of Settings, hung again.
+The app's first iOS `simctl launch` has hung on hosted Macs for its whole 120
+seconds, with the home screen showing and nothing logged by the app. The cause
+is unknown. A simulator restart was tried on hosted runs for both Settings and
+our app, and the next launch hung both times. So a hung launch fails setup, and the
+runner first spends at most about four minutes on separate `launch-hung-*`
+files in the evidence folder:
+
+- `-processes.txt`, `-host.txt`, `-launchctl.txt`: the busiest processes by CPU
+  and memory (executables only, never arguments), load and memory pressure, the
+  simulator's jobs, and whether the installed app has a process;
+- `-sample-*.txt`: a three-second `sample` of the still hanging `simctl`, and of
+  the app, SpringBoard, `launchd_sim` and CoreSimulatorService where they exist
+  and can be read without `sudo`;
+- `-simulator.log`, `-system.log`: the simulator's and the host's unified logs
+  since the launch began, for the system services involved and not only our app.
+
+Each command is bounded in time and size, and each file is redacted, including
+environment variables and argument lists. `native-runner.jsonl` records how each
+capture ended. No capture failure replaces the launch timeout, which is reported
+to the fixture before the slow captures. After a first launch that worked, the
+runner writes the same files without the samples and `top` as `launch-healthy-*`
+for comparison: the state in at most about 5 seconds right after the launch, and
+the logs of that launch in at most about 10 seconds once the run is over. A file
+cut off by its limit says so in its first line. Other launches capture nothing.
 
 The controller records fixed startup phases and redacted local failures in
 `native.log`, even when fixture event reporting is unavailable. The bounded
@@ -158,8 +171,7 @@ recording tokens or request content. Provisioning gives the fixture daemon
 180 seconds to register (`daemon_registered` in `fixture-lifecycle.jsonl`
 records how long it took; the macOS runner hashes the unoptimized pair into
 its release store before the daemon's first log line). Once provisioning is
-ready, app boot has its own 180-second limit. The runner launches the app once,
-or once more after a simulator restart (above).
+ready, app boot has its own 180-second limit. The runner launches the app once.
 When the first boot report fails because one of the app's requests to the
 fixture got no answer (`ControlUnanswered`; on a loaded runner the fixture once
 answered the app's device request after 20 seconds, past the app's 15-second

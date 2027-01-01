@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -19,11 +23,6 @@ import uuid
 APP_ID = "dev.spawnd.acceptance"
 SIMULATOR_BOOT_TIMEOUT_SECONDS = 300
 SIMULATOR_INSTALL_TIMEOUT_SECONDS = 600
-SIMULATOR_COMMAND_TIMEOUT_SECONDS = 120
-# How long the runner tries to tell a slow fixture that it is about to restart
-# the simulator. The suite must hear of it inside its own 180-second boot limit,
-# of which the hung launch has already used SIMULATOR_COMMAND_TIMEOUT_SECONDS.
-RESTART_REPORT_TIMEOUT_SECONDS = 40
 # iOS backgrounds the app by bringing the home screen forward, as Android
 # presses Home. SpringBoard is already running once the simulator has booted.
 # The lane used to launch Settings instead, warmed up once at setup, but that
@@ -45,6 +44,31 @@ CLEANUP_RECORD_TIMEOUT_SECONDS = 30
 CLEANUP_RECORD_POLL_SECONDS = 0.5
 DIAGNOSTIC_STREAM_LIMIT = 32_768
 ACCESSIBILITY_DUMP_LIMIT = 262_144
+# What the runner collects when the app's first iOS launch hangs, and, without
+# the samples, after one that worked, to compare. Every command has a limit in
+# time and size, and the whole capture ends at its own deadline.
+HUNG_CAPTURE_SECONDS = 240
+HUNG_STATE_SECONDS = 35
+HUNG_SAMPLE_SECONDS = 20
+HUNG_LOG_SECONDS = 60
+HEALTHY_STATE_SECONDS = 5
+HEALTHY_LOG_SECONDS = 10
+CAPTURE_RAW_LIMIT = 32 * 1024 * 1024
+CAPTURE_TEXT_LIMIT = 262_144
+CAPTURE_LOG_LIMIT = 3 * 1024 * 1024
+TOP_PROCESSES = 25
+SIMULATOR_LOG_PREDICATE = (
+    'process IN {"SpringBoard", "runningboardd", "launchd_sim", "installd", "trustd", "amfid", "backboardd"}'
+    ' OR process BEGINSWITH "SPAWND" OR subsystem BEGINSWITH "com.apple.FrontBoard"'
+    ' OR sender CONTAINS "FrontBoard" OR messageType == error OR messageType == fault'
+)
+HOST_LOG_PREDICATE = (
+    'process CONTAINS "CoreSimulator" OR process IN {"simctl", "launchd_sim", "syspolicyd", "amfid", "trustd"}'
+    ' OR process BEGINSWITH "SimRender" OR process BEGINSWITH "SimMetal"'
+    ' OR subsystem BEGINSWITH "com.apple.CoreSimulator" OR subsystem BEGINSWITH "com.apple.Metal"'
+    ' OR sender CONTAINS "ParavirtGPU" OR (process == "kernel" AND'
+    ' (eventMessage CONTAINS[c] "GPU" OR eventMessage CONTAINS[c] "AMFI"))'
+)
 
 
 def local_origin(value: str) -> str:
@@ -59,6 +83,77 @@ def timed_out(error: OSError) -> bool:
     """Whether a fixture request got no answer in time; a refusal is an answer."""
     reason = error.reason if isinstance(error, urllib.error.URLError) else error
     return isinstance(reason, TimeoutError)
+
+
+def scrub(value: str) -> str:
+    """Remove environment variables and argument lists from system output."""
+    value = re.sub(r"(?im)\b(environment|arguments|argv|args)\b(\W{0,4}[:=]).*$", r"\1\2 [REMOVED]", value)
+    return re.sub(r'(\b(?:[A-Z][A-Z0-9]*_[A-Z0-9_]+|PATH|HOME|USER|LOGNAME|SHELL|PWD|TMPDIR)"?\s*=>?\s*)'
+                  r'(?:"[^"\n]*"|\S+)', r"\1[REMOVED]", value)
+
+
+def shorten(value: str, limit: int) -> str:
+    """Keep the beginning and the end: a log window starts with the launch."""
+    data = value.encode()
+    if len(data) <= limit:
+        return value
+    head, tail = limit * 2 // 3, limit // 3
+    return (data[:head].decode(errors="ignore") + f"\n[... {len(data) - head - tail} bytes left out ...]\n"
+            + data[-tail:].decode(errors="ignore"))
+
+
+def bounded_output(args: list[str], limit: float) -> tuple[str, str]:
+    """A command's output and how it ended, never longer than `limit` seconds."""
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = time.monotonic() + limit
+        outcome = None
+        try:
+            while process.poll() is None:
+                if time.monotonic() >= deadline:
+                    outcome = "timed out"
+                elif os.fstat(output.fileno()).st_size > CAPTURE_RAW_LIMIT:
+                    outcome = "too much output"
+                if outcome:
+                    break
+                time.sleep(0.05)
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        # The child shares this file's offset, so read without moving it.
+        data = os.pread(output.fileno(), CAPTURE_RAW_LIMIT, 0)
+    if outcome or len(data) == CAPTURE_RAW_LIMIT:
+        # The cut may run through a secret, which would no longer be recognized.
+        data = data[:data.rfind(b"\n") + 1]
+    return data.decode(errors="replace"), outcome or f"exit {process.returncode}"
+
+
+def run_holding(args: tuple[str, ...], timeout: int, on_timeout) -> subprocess.CompletedProcess:
+    """Like subprocess.run, but a command that hangs is still alive in on_timeout."""
+    process = subprocess.Popen(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException as error:
+        try:
+            if isinstance(error, subprocess.TimeoutExpired):
+                on_timeout(process, error)
+        except Exception:
+            pass  # Diagnostics never replace the timeout.
+        finally:
+            process.kill()
+            try:
+                process.communicate(timeout=10)
+            except Exception:
+                pass
+        raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, args, stdout, stderr)
+    return subprocess.CompletedProcess(args, 0, stdout, stderr)
 
 
 class Runner:
@@ -76,6 +171,7 @@ class Runner:
         self.device = args.device
         self.validated_device: str | None = None
         self.secrets = [self.ready["token"]]
+        self.healthy_launch: tuple[datetime, datetime] | None = None
         for server in self.ready.get("iceServers", []):
             self.secrets.extend(str(server[key]) for key in ("username", "credential") if key in server)
         self.args.output.mkdir(parents=True, exist_ok=True)
@@ -115,7 +211,7 @@ class Runner:
                 "platform": self.args.platform,
                 "values": {"action": action, "result": result}}})
 
-    def command(self, *args: str, timeout: int = 120) -> str:
+    def command(self, *args: str, timeout: int = 120, on_timeout=None) -> str:
         started = time.monotonic()
         record = {"command": list(args), "timeout_seconds": timeout, "device": self.device}
         self.diagnostic({**record, "status": "started"})
@@ -127,7 +223,10 @@ class Runner:
             return self.redact(value or "")[-DIAGNOSTIC_STREAM_LIMIT:]
 
         try:
-            result = subprocess.run(args, text=True, capture_output=True, timeout=timeout, check=True)
+            if on_timeout:
+                result = run_holding(args, timeout, on_timeout)
+            else:
+                result = subprocess.run(args, text=True, capture_output=True, timeout=timeout, check=True)
         except (OSError, subprocess.SubprocessError) as error:
             self.diagnostic({**record, "status": "failed", "error_type": type(error).__name__,
                 "error": self.redact(str(error)), "returncode": getattr(error, "returncode", None),
@@ -155,8 +254,8 @@ class Runner:
     def adb(self, *args: str) -> str:
         return self.command("adb", "-s", self.device, *args)
 
-    def simctl(self, *args: str, timeout: int = SIMULATOR_COMMAND_TIMEOUT_SECONDS) -> str:
-        return self.command("xcrun", "simctl", *args, timeout=timeout)
+    def simctl(self, *args: str, timeout: int = 120, **options) -> str:
+        return self.command("xcrun", "simctl", *args, timeout=timeout, **options)
 
     def require_fixture_identity(self, state: dict) -> None:
         if (state.get("runId") != self.ready["runId"]
@@ -251,49 +350,155 @@ class Runner:
         self.platform_phase(platform_info, "starting_fixture")
         self.start_fixture()
         self.platform_phase(platform_info, "launching")
-        self.first_launch(platform_info)
+        self.first_launch()
         self.platform_phase(platform_info, "launched")
         self.event("launch", platform_info)
 
-    def first_launch(self, info: dict) -> None:
-        """Launch the app at setup, restarting a simulator whose launch hangs.
+    def first_launch(self) -> None:
+        """Launch the app at setup; on iOS, collect what the system was doing.
 
-        On starved hosted Macs the first launch has hung for its whole limit
-        with the home screen showing and nothing logged by the app. Only that
-        gets one restart and one more launch. An error from the launch is an
-        answer, and an app that has reported anything to the fixture has run:
-        a second launch keeps its storage and could hide a first-launch fault.
+        On hosted Macs this launch has hung for its whole limit with the home
+        screen showing and nothing logged by the app. Nothing is retried.
         """
+        if self.args.platform != "ios" or not self.device or self.device != self.validated_device:
+            self.launch()
+            return
+        began = datetime.now()
+        self.launch(on_timeout=lambda process, error: self.capture_hung_launch(began, process, error))
         try:
-            self.launch()
-        except subprocess.TimeoutExpired as error:
-            if self.args.platform != "ios" or not self.device or self.device != self.validated_device:
-                raise
-            deadline = time.monotonic() + RESTART_REPORT_TIMEOUT_SECONDS
-            status = self.retry_timeouts(lambda: self.control("status"), deadline)
-            self.require_fixture_identity(status)
-            if status.get("events"):
-                raise
-            reason = self.redact(str(error))
-            # The suite waits longer for the boot and keeps this in its
-            # evidence. Hearing it twice changes nothing.
-            self.retry_timeouts(lambda: self.event("simulator-restart", {"error": reason}), deadline)
-            info["simulator_restarted_after"] = reason
-            self.platform_phase(info, "restarting_simulator")
-            try:
-                self.simctl("shutdown", self.device)
-            except subprocess.CalledProcessError:
-                pass  # Already shut down; if it is not, the boot below fails.
-            self.simctl("boot", self.device)
-            self.simctl("bootstatus", self.device, "-b", timeout=SIMULATOR_BOOT_TIMEOUT_SECONDS)
-            self.platform_phase(info, "launching_after_restart")
-            self.launch()
+            # The logs of this window are read after the run, not beside it.
+            self.healthy_launch = (began, datetime.now())
+            self.capture_state("launch-healthy", time.monotonic() + HEALTHY_STATE_SECONDS)
+        except Exception:
+            pass
 
-    def launch(self) -> None:
+    def capture_hung_launch(self, began: datetime, launch: subprocess.Popen, error: Exception) -> None:
+        deadline = time.monotonic() + HUNG_CAPTURE_SECONDS
+        processes = []
+        try:
+            processes = self.capture_state("launch-hung", time.monotonic() + HUNG_STATE_SECONDS, top=True)
+        except Exception:
+            pass
+        try:
+            # The suite's own boot limit ends during this capture. Told now, it
+            # records this failure rather than an app that never booted.
+            self.event("runner-error", {"error": self.redact(str(error))}, status="failed")
+        except Exception:
+            pass
+        targets = {"simctl": launch.pid}
+        for pid, path in processes:
+            name = self.sampled_process(path)
+            if name:
+                targets.setdefault(name, pid)
+        for name, pid in targets.items():
+            with tempfile.TemporaryDirectory() as directory:
+                report = Path(directory) / "sample.txt"
+                self.capture(f"launch-hung-sample-{name}.txt",
+                    [["sample", str(pid), "3", "-mayDie", "-file", str(report)]],
+                    min(deadline, time.monotonic() + HUNG_SAMPLE_SECONDS), report=report)
+        self.capture_logs("launch-hung", began, None, min(deadline, time.monotonic() + HUNG_LOG_SECONDS))
+        returncode = launch.poll()
+        self.diagnostic({"hung_launch_after_capture":
+            "still running" if returncode is None else f"exit {returncode}"})
+
+    def sampled_process(self, path: str) -> str | None:
+        if f"/Devices/{self.device}/data/Containers/Bundle/Application/" in path:
+            return "app"
+        name = path.rsplit("/", 1)[-1]
+        if name in {"SpringBoard", "launchd_sim"}:
+            return name
+        return "CoreSimulatorService" if name.endswith("CoreSimulatorService") else None
+
+    def capture_state(self, prefix: str, deadline: float, *, top: bool = False) -> list[tuple[int, str]]:
+        """Host load, processes and simulator jobs; returns each pid with its path."""
+        # `comm` is the executable alone: arguments can hold credentials.
+        listing = self.capture(f"{prefix}-processes.txt",
+            [["ps", "-A", "-ww", "-o", "pid,ppid,stat,etime,pcpu,rss,comm"]], deadline,
+            limit=5, render=self.busiest)
+        host = [["uptime"], ["sysctl", "hw.ncpu", "hw.memsize", "vm.loadavg", "vm.swapusage",
+                "kern.memorystatus_vm_pressure_level"], ["vm_stat"], ["memory_pressure", "-Q"]]
+        if top:
+            host.append(["top", "-l", "2", "-n", str(TOP_PROCESSES), "-o", "cpu",
+                "-stats", "pid,cpu,mem,state,command"])
+        self.capture(f"{prefix}-host.txt", host, deadline, limit=10)
+        self.capture(f"{prefix}-launchctl.txt",
+            [["xcrun", "simctl", "spawn", self.device, "launchctl", "list"]], deadline, limit=10)
+        return [(int(row[0]), row[6]) for row in self.process_rows(listing)]
+
+    @staticmethod
+    def process_rows(listing: str) -> list[list[str]]:
+        rows = [line.split(None, 6) for line in listing.splitlines()]
+        return [row for row in rows if len(row) == 7 and row[0].isdigit()]
+
+    def busiest(self, listing: str) -> str:
+        rows = self.process_rows(listing)
+        apps = [row for row in rows if self.sampled_process(row[6]) == "app"]
+        groups = {
+            "installed app": apps or [["none"]],
+            "by CPU": sorted(rows, key=lambda row: float(row[4]), reverse=True)[:TOP_PROCESSES],
+            "by memory": sorted(rows, key=lambda row: int(row[5]), reverse=True)[:TOP_PROCESSES],
+            "sampled when a launch hangs": [row for row in rows if self.sampled_process(row[6])],
+        }
+        return f"{len(rows)} processes: pid ppid stat etime %cpu rss-KiB executable\n" + "".join(
+            f"\n== {title}\n" + "".join("  ".join(row) + "\n" for row in group)
+            for title, group in groups.items())
+
+    def capture_logs(self, prefix: str, began: datetime, ended: datetime | None, deadline: float) -> None:
+        window = ["--style", "compact", "--start",
+            (began - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")]
+        if ended:
+            window += ["--end", (ended + timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S")]
+        sources = {
+            "simulator": ["xcrun", "simctl", "spawn", self.device, "log", "show", *window,
+                "--predicate", SIMULATOR_LOG_PREDICATE],
+            # By its path: zsh has a `log` of its own, and so may a runner's PATH.
+            "system": ["/usr/bin/log", "show", *window, "--predicate", HOST_LOG_PREDICATE],
+        }
+        # Side by side, so that a slow one cannot use up the other's time.
+        threads = [threading.Thread(target=self.capture, daemon=True,
+            args=(f"{prefix}-{name}.log", [command], deadline), kwargs={"size": CAPTURE_LOG_LIMIT})
+            for name, command in sources.items()]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0, deadline - time.monotonic()) + 5)
+
+    def capture(self, name: str, commands: list[list[str]], deadline: float, *,
+                limit: float = HUNG_CAPTURE_SECONDS, size: int = CAPTURE_TEXT_LIMIT, render=None,
+                report: Path | None = None) -> str:
+        """Write one redacted evidence file; returns the raw output and never raises."""
+        started = time.monotonic()
+        raw, written, outcomes = [], [], []
+        try:
+            for command in commands:
+                remaining = min(limit, deadline - time.monotonic())
+                try:
+                    if remaining <= 0:
+                        raise TimeoutError("no time left")
+                    text, outcome = bounded_output(command, remaining)
+                except Exception as error:
+                    text, outcome = "", f"{type(error).__name__}: {error}"
+                if report and report.exists():
+                    with report.open("rb") as file:
+                        text += file.read(CAPTURE_RAW_LIMIT).decode(errors="replace")
+                raw.append(text)
+                outcomes.append(f"{Path(command[0]).name}: {outcome}")
+                written.append(f"# {outcomes[-1]}\n" + (render(text) if render else text))
+            (self.args.output / name).write_text(shorten(scrub(self.redact("\n".join(written))), size))
+        except Exception as error:
+            outcomes.append(f"{type(error).__name__}: {error}")
+        try:
+            self.diagnostic({"launch_capture": name, "outcomes": outcomes,
+                "elapsed_seconds": round(time.monotonic() - started, 3)})
+        except Exception:
+            pass
+        return "\n".join(raw)
+
+    def launch(self, on_timeout=None) -> None:
         if self.args.platform == "android":
             self.adb("shell", "am", "start", "-W", "-n", APP_ID + "/.MainActivity")
         else:
-            self.simctl("launch", self.device, APP_ID)
+            self.simctl("launch", self.device, APP_ID, **({"on_timeout": on_timeout} if on_timeout else {}))
 
     def screenshot(self, label: str, *, timeout: int = 120) -> str:
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", label)[:80]
@@ -490,6 +695,12 @@ class Runner:
                 except Exception:
                     if not failure_in_flight:
                         raise
+            if self.healthy_launch:
+                try:
+                    self.capture_logs("launch-healthy", *self.healthy_launch,
+                        time.monotonic() + HEALTHY_LOG_SECONDS)
+                except Exception:
+                    pass
 
 
 def main() -> None:
