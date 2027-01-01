@@ -292,6 +292,36 @@ async def test_daemon_pre_register_frame_gets_invalid_frame(client):
     ]
 
 
+async def test_doctor_probe_is_answered_without_touching_the_live_daemon(client):
+    # `spawnd doctor` asks whether a token is accepted with this exchange
+    # (`ws::ask_sign_in`), from beside the daemon that is using the token.
+    user_id, _ = await _signup(client, "ws-daemon-doctor@example.com")
+    host_id = await _create_host(user_id)
+    token = auth.issue_daemon_token(host_id, user_id)
+    live = FakeDaemonWebSocket(authorization=f"Bearer {token}")
+    task = asyncio.create_task(daemon_ws(live, token=None))  # type: ignore[arg-type]
+    live.queue_text({"type": "register", "version": "test"})
+    await _wait_until(lambda: any(frame.get("type") == "registered" for frame in _sent_json(live)))
+    conn = get_broker().get_daemon_for_host(host_id)
+
+    probe = FakeDaemonWebSocket(authorization=f"Bearer {token}")
+    probe.queue_text({"type": "doctor.probe"})
+    probe.queue_disconnect()
+    await daemon_ws(probe, token=None)  # type: ignore[arg-type]
+
+    assert [frame["code"] for frame in _sent_json(probe)] == ["invalid_frame"]
+    assert conn is not None
+    assert get_broker().get_daemon_for_host(host_id) is conn
+    assert live.closed is None and not task.done()
+    async with get_sessionmaker()() as session:
+        host = await session.get(Host, host_id)
+        assert host is not None
+        assert host.status == "online"
+        assert host.last_disconnect_at is None
+    live.queue_disconnect()
+    await asyncio.wait_for(task, timeout=1)
+
+
 async def test_daemon_register_rejects_invalid_capability_shapes(client):
     user_id, _ = await _signup(client, "ws-daemon-invalid-capability@example.com")
     host_id = await _create_host(user_id)

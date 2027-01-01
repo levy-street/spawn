@@ -675,7 +675,7 @@ pub async fn run(server_cli: Option<String>, _args: RunArgs) -> Result<()> {
     // Prefer the explicit --server flag, then $SPAWN_SERVER_URL (already
     // wired into clap), then the URL we logged in against.
     let server_url = config::server_url_for_instance(server_cli, stored.server_url.as_deref())?;
-    let ws_url = config::ws_url(&server_url)?;
+    let ws_url = crate::routes::ws_url(&server_url)?;
     let live_credentials = LiveCredentialSnapshot::initial(stored, &server_url)?;
 
     // The actor processes inputs lazily as they arrive; startup opens no support storage.
@@ -4833,6 +4833,7 @@ fn yaml_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[allow(clippy::items_after_test_module, reason = "a move churns too much")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4988,7 +4989,7 @@ mod tests {
         assert_eq!(start.elapsed(), elapsed + slow_write);
         assert!(last_error().next_attempt_at.is_none());
 
-        let ws_url = config::ws_url(&origin).unwrap();
+        let ws_url = crate::routes::ws_url(&origin).unwrap();
         let registry = SessionRegistry::new();
         let mut revoked = RevocationSet::new();
         let connect = async {
@@ -5154,7 +5155,7 @@ mod tests {
             .unwrap();
         let origin =
             url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let ws_url = config::ws_url(&origin).unwrap();
+        let ws_url = crate::routes::ws_url(&origin).unwrap();
         let host = Uuid::new_v4();
         let record = credential_record(1, 1, "first", host, origin.as_str(), 1, &[]);
         let next = credential_record(2, 2, "second", host, origin.as_str(), 1, &[]);
@@ -7496,7 +7497,7 @@ mod tests {
             .expect("bind local websocket");
         let address = listener.local_addr().unwrap();
         let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
-        let ws_url = config::ws_url(&server_url).unwrap();
+        let ws_url = crate::routes::ws_url(&server_url).unwrap();
         let registered_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_registered_state = Arc::clone(&registered_state);
         let (registered_tx, registered_rx) = oneshot::channel();
@@ -7877,7 +7878,7 @@ mod tests {
             .expect("bind local websocket");
         let address = listener.local_addr().unwrap();
         let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
-        let ws_url = config::ws_url(&server_url).unwrap();
+        let ws_url = crate::routes::ws_url(&server_url).unwrap();
         let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let server = tokio::spawn(async move {
             for connection_index in 0..2 {
@@ -8012,7 +8013,7 @@ mod tests {
             .expect("bind local websocket");
         let address = listener.local_addr().unwrap();
         let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
-        let ws_url = config::ws_url(&server_url).unwrap();
+        let ws_url = crate::routes::ws_url(&server_url).unwrap();
         let (observed_tx, observed_rx) = oneshot::channel();
         let (close_tx, close_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
@@ -8287,7 +8288,7 @@ mod tests {
             .expect("bind local websocket");
         let address = listener.local_addr().unwrap();
         let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
-        let ws_url = config::ws_url(&server_url).unwrap();
+        let ws_url = crate::routes::ws_url(&server_url).unwrap();
 
         let host_id = Uuid::from_u128(10);
         let host_seed = [9u8; 32];
@@ -8495,7 +8496,7 @@ mod tests {
             .expect("bind local websocket");
         let address = listener.local_addr().unwrap();
         let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
-        let ws_url = config::ws_url(&server_url).unwrap();
+        let ws_url = crate::routes::ws_url(&server_url).unwrap();
         let (registered_tx, registered_rx) = oneshot::channel();
         let (closed_tx, closed_rx) = oneshot::channel();
         let registered_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -8665,7 +8666,7 @@ mod tests {
             .expect("bind local websocket");
         let address = listener.local_addr().unwrap();
         let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
-        let ws_url = config::ws_url(&server_url).unwrap();
+        let ws_url = crate::routes::ws_url(&server_url).unwrap();
         let registered_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_registered_state = Arc::clone(&registered_state);
         let (registered_tx, registered_rx) = oneshot::channel();
@@ -8832,7 +8833,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
-        let ws_url = config::ws_url(&server_url).unwrap();
+        let ws_url = crate::routes::ws_url(&server_url).unwrap();
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_hdr_async(tcp, SelectDaemonSubprotocol)
@@ -9606,7 +9607,7 @@ mod tests {
             .expect("bind local websocket");
         let address = listener.local_addr().unwrap();
         let server_url = url::Url::parse(&format!("http://{address}")).unwrap();
-        let ws_url = config::ws_url(&server_url).unwrap();
+        let ws_url = crate::routes::ws_url(&server_url).unwrap();
         let host_id = Uuid::from_u128(30);
 
         let (frame_tx, mut frames) = mpsc::unbounded_channel::<(u8, serde_json::Value)>();

@@ -65,7 +65,9 @@ src/
                  service.rs + service/ (launchd/systemd dispatch, Windows Task
                  Scheduler/Run watchdog and control pipe), …
   tui.rs         shared TTY/NO_COLOR presentation: the live step frame
-                 (`Ui`), panels, logo, and the single-line `Spinner`
+                 (`Ui`), panels, logo, and the single-line `Spinner`; plain
+                 ASCII on a Windows console that may not draw the rest, and
+                 no log line written into a live spinner (`LogStderr`)
   support_log.rs the support log: a second, bounded, sanitised record the
                  daemon writes for itself — see "The support log"; its tests
                  live in support_log_tests.rs; support_log_policy.json is the single
@@ -83,8 +85,11 @@ src/
   state.rs       atomic local daemon heartbeat contract (`state.json`)
   status.rs      human/JSON status across local account instances, each
                  described by the daemon running for it, never by the command
-  doctor.rs      the ordered 15-check local health report, per instance, plus
-                 the Windows agent-shell dependency diagnostic
+  doctor.rs      the ordered local health report, per instance: facts
+                 gathered with the daemon's own code, then one pure judgement
+                 per check — see "What doctor may say"
+  routes.rs      every server route the daemon calls, and the only file that
+                 may spell one; held to proto/daemon-routes.json
   lifecycle.rs   reconnect, disconnect, logout, and local reset commands
   version.rs     the version the daemon reports; build.rs stamps the source
                  commit into it (0.1.0+g<commit>)
@@ -138,6 +143,12 @@ vendor/          exact upstream crate sources for narrowly documented patches;
   operation: only a channel admitted through an authenticated device pair
   (`rtc_pair.rs`) answers it, and a legacy protocol-1 host channel, which has
   no device behind it, refuses it with `pair_required` and never advertises it.
+- A server route: a constant in `routes.rs` and an entry in
+  `proto/daemon-routes.json`. A test there fails on a route spelled in any
+  other file, and `server/tests/test_daemon_routes.py` fails when the server
+  stops serving one.
+- A `doctor` check: a line in the `checks!` list in `doctor.rs`. It does not
+  compile under test until `broken` has a failing case for it.
 - Anything both binaries need: `sessiond/`; anything tests or the browser
   need too: the `lib.rs` surface.
 - Wire changes: daemon frames must stay compatible with
@@ -154,6 +165,39 @@ Nothing but `register` goes out on a control websocket before the server's
 `invalid_frame` and a warning. The sessions' forwarder sinks — and the
 foreground re-announcement each makes on install — are installed from the
 `Registered` arm of `dispatch_loop`, never from connect.
+
+`spawnd doctor` relies on that answer: `ws::ask_sign_in` makes the daemon's
+own handshake and sends one `doctor.probe` frame instead of `register`, so an
+error frame means the token was accepted and a close carries the refusal. A
+socket that never registers owns nothing on the server, and the live daemon
+keeps its connection.
+
+### What doctor may say
+
+`doctor` has no probe of its own where the daemon has the code: it signs in
+through `ws.rs`, reads credentials through `creds.rs`, judges the pair as
+`status` does, asks `update.rs` whether *that instance's* build can update,
+and takes routes from `routes.rs`. A second way of asking the same question is
+how it once failed healthy hosts on routes that did not exist. It examines
+the instances `status` would, names them, and repairs nothing: no setting,
+credential or daemon changes, and a missing config directory is not created.
+It is not free of writes, because the shared code is not: loading credentials
+creates `.credentials.lock` and removes stale temporary files, and asking
+whether updates can be installed creates the release store's directories and
+writes and deletes a probe file there.
+
+A failure or a warning carries the remedy for what was measured; `login`,
+`possess` and `reset` only when that is the remedy, so a 404, a 5xx and a
+network fault are never "signed out". What cannot be told is a skip that says
+so. Names, ids and fields of `doctor --json` are read by scripts and the
+desktop app: add, do not rename.
+
+`scripts/test-doctor.sh`, in `scripts/test-all.sh` and so in the `test` job
+every release waits for, runs the built command against a real daemon and
+server: nothing may fail or warn on the healthy host (its two exceptions are
+listed there with their reasons), and each thing broken must be the only thing
+reported. An installed service, and the Windows and macOS service managers,
+are covered by the unit tests alone.
 
 ### Session exits
 
@@ -1430,7 +1474,9 @@ and release-store capability as JSON without changing `--version`.
 `possess --new-account` creates another isolated account
 instance with its own release pointer. `update`, like `reconnect`, acts on
 every instance it can see and judges each by the release it runs, whatever
-build the command itself is. On Windows, `possess --service-mode task|run`
+build the command itself is. An instance another process is already updating
+is reported as that, not as a failure of the host; the exit status is still 1
+and the line still carries `precondition: busy`. On Windows, `possess --service-mode task|run`
 selects and persists the instance's background manager; a denied task
 breakaway is offered as a switch to the Run watchdog on the next `possess`.
 `run` writes `state.json` atomically (`<config_dir>` on Unix,

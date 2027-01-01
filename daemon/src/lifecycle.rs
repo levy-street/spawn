@@ -154,18 +154,33 @@ pub async fn reset(args: ResetArgs, explicit_config: bool) -> Result<()> {
 
 /// The instances a command acts on: the explicit one, else every account
 /// instance under the default base, else the base itself (a legacy single
-/// instance). Shared by reconnect, disconnect, logout, reset, and update.
+/// instance). Shared by every instance-facing command, `status` and `doctor`
+/// included.
 pub(crate) fn selected_dirs(explicit_config: bool) -> Result<Vec<PathBuf>> {
-    if explicit_config {
-        return Ok(vec![crate::config::config_dir()?]);
-    }
-    let base = crate::possess::default_instance_base()?;
-    let dirs = crate::possess::account_dirs_with_creds(&base)?;
-    if dirs.is_empty() {
+    let accounts = account_dirs(explicit_config)?;
+    if accounts.is_empty() {
         Ok(vec![crate::config::config_dir()?])
     } else {
-        Ok(dirs)
+        Ok(accounts)
     }
+}
+
+/// The same instances, without creating or validating a directory: `doctor`
+/// sets nothing up, and a base it may not use is something to report (#84).
+pub(crate) fn selected_paths(explicit_config: bool) -> Result<Vec<PathBuf>> {
+    let accounts = account_dirs(explicit_config)?;
+    if accounts.is_empty() {
+        Ok(vec![crate::config::config_dir_path()?])
+    } else {
+        Ok(accounts)
+    }
+}
+
+fn account_dirs(explicit_config: bool) -> Result<Vec<PathBuf>> {
+    if explicit_config {
+        return Ok(Vec::new());
+    }
+    crate::possess::account_dirs_with_creds(&crate::possess::default_instance_base()?)
 }
 
 pub(crate) fn instance_name(dir: &Path) -> String {

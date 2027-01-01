@@ -6417,8 +6417,18 @@ mod tests {
 
     const DIRECT_ENDPOINT_BYTES_FIELD: &str = concat!("bytes", "_b64");
 
+    fn stayed_only_in_an_outer_job(cause: &str) -> bool {
+        cause.starts_with("worker launch remained inside the supervisor job (Task mode; ")
+            && cause.ends_with(", does not list the worker)")
+    }
+
+    /// The test runner's own job can keep a worker, in two forms. Cargo before
+    /// 1.101 ran tests in a job that denies breakaway, so the launch itself is
+    /// refused. Since 1.101 that job allows it, and the worker lands in the CI
+    /// runner's outer job, which Task mode refuses too. A worker still listed
+    /// in our own job is a real failure and is not recognised here.
     #[cfg(windows)]
-    fn test_runner_denied_worker_breakaway(error: &anyhow::Error) -> bool {
+    fn test_runner_job_keeps_the_worker(error: &anyhow::Error) -> bool {
         let breakaway_denied = error
             .chain()
             .any(|cause| cause.to_string() == "worker breakaway launch was denied");
@@ -6428,7 +6438,29 @@ mod tests {
                     == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
             })
         });
-        breakaway_denied && access_denied
+        let outer_job = error
+            .chain()
+            .any(|cause| stayed_only_in_an_outer_job(&cause.to_string()));
+        (breakaway_denied && access_denied) || outer_job
+    }
+
+    #[test]
+    fn only_an_outer_job_excuses_a_worker_that_stayed_in_one() {
+        use spawnd::sessiond::endpoint::{worker_job_refusal, SupervisorJobFacts, SupervisorMode};
+        let excused = |mode, lists_worker| {
+            stayed_only_in_an_outer_job(&worker_job_refusal(
+                mode,
+                SupervisorJobFacts::Job {
+                    limit_flags: Some(0x2800),
+                    processes: Some(2),
+                    lists_worker,
+                },
+            ))
+        };
+        assert!(excused(SupervisorMode::Task, Some(false)));
+        assert!(!excused(SupervisorMode::Task, Some(true)));
+        assert!(!excused(SupervisorMode::Task, None));
+        assert!(!excused(SupervisorMode::Run, Some(false)));
     }
 
     #[tokio::test]
@@ -9961,9 +9993,9 @@ mod tests {
         #[cfg(windows)]
         let launched = match launched {
             Ok(launched) => launched,
-            Err(error) if test_runner_denied_worker_breakaway(&error) => {
+            Err(error) if test_runner_job_keeps_the_worker(&error) => {
                 eprintln!(
-                    "skipping real worker cleanup-guard case: the test runner job denies worker breakaway"
+                    "skipping real worker cleanup-guard case: the test runner's job does not let a worker out"
                 );
                 return;
             }
@@ -10041,9 +10073,9 @@ mod tests {
         #[cfg(windows)]
         let launched = match launched {
             Ok(launched) => launched,
-            Err(error) if test_runner_denied_worker_breakaway(&error) => {
+            Err(error) if test_runner_job_keeps_the_worker(&error) => {
                 eprintln!(
-                    "skipping real worker RTC case: the test runner job denies worker breakaway"
+                    "skipping real worker RTC case: the test runner's job does not let a worker out"
                 );
                 return;
             }

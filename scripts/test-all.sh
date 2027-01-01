@@ -39,6 +39,7 @@ scripts/test-update-e2e.sh --self-test
 scripts/test-update-faults.sh --self-test
 scripts/test-update-probation.sh --self-test
 scripts/test-instance-releases.sh --self-test
+scripts/test-doctor.sh --self-test
 scripts/test-version-skew.sh --self-test
 scripts/chaos-drills.sh --self-test
 scripts/test-connection-canary.sh --self-test
@@ -88,6 +89,11 @@ printf '%s\n' "== product vocabulary guard =="
 scripts/check-product-vocabulary.sh --self-test
 scripts/check-product-vocabulary.sh
 
+printf '%s\n' "== daemon lints =="
+# `--all-targets` covers the tests, as the Windows workflow's clippy does.
+(cd daemon && cargo clippy --locked --all-targets -- -D warnings)
+(cd daemon && cargo clippy --locked --all-targets --features diagnostics -- -D warnings)
+
 printf '%s\n' "== daemon tests =="
 # The emulator's real-terminal proof drives the web workspace's xterm.js.
 # Naming it makes the proof required here, where the workspace is installed,
@@ -117,6 +123,9 @@ scripts/test-update-probation.sh
 
 printf '%s\n' "== two instances, one release store =="
 scripts/test-instance-releases.sh
+
+printf '%s\n' "== spawnd doctor against a real daemon and server =="
+scripts/test-doctor.sh
 
 printf '%s\n' "== pre-release version skew ritual (optional) =="
 if [[ -n "${SPAWN_OLD_REF:-}" ]]; then

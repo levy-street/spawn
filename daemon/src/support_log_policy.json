@@ -720,7 +720,7 @@
     },
     {
       "file": "src/install.rs",
-      "line": 1213,
+      "line": 1223,
       "field": "launch",
       "source": "tracing::info!(\n        release = release.id(),\n        launch = %launch_path(&layout, config_dir).display(),\n        \"this instance now runs from the release store\"\n    )",
       "why": "Local immutable-release executable launch path."
@@ -776,7 +776,7 @@
     },
     {
       "file": "src/update.rs",
-      "line": 487,
+      "line": 493,
       "field": "path",
       "source": "tracing::warn!(\n            stage = \"precondition\",\n            path = %path.display(),\n            \"downgrade consent has expired; touch the file again to re-arm it\"\n        )",
       "why": "Local downgrade-consent file path."

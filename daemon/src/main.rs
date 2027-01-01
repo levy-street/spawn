@@ -37,6 +37,7 @@ mod possess;
 mod proto;
 mod pty;
 mod release_key;
+mod routes;
 mod rtc;
 mod run;
 mod service;
@@ -288,10 +289,11 @@ fn init_tracing(verbose: u8, support: Option<&support_log::SupportLog>) {
     // `RUST_LOG` and `-v` configure stderr and nothing else: the filter is
     // this layer's own. Formatted exactly as `fmt().with_env_filter(..)
     // .finish()` formatted it (that builder turned internal-error logging
-    // on), because people and the desktop app read this output.
+    // on), because people and the desktop app read this output. Only what a
+    // terminal is sent differs: see `tui::LogStderr`.
     let stderr = fmt::layer()
         .with_target(false)
-        .with_writer(std::io::stderr)
+        .with_writer(|| tui::LogStderr)
         .log_internal_errors(true)
         .with_filter(filter);
     // The support log carries its own fixed filter (support_log.rs).

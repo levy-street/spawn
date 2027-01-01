@@ -1223,7 +1223,17 @@ mod windows {
         names
     }
 
-    fn test_runner_denied_worker_breakaway(error: &anyhow::Error) -> bool {
+    fn stayed_only_in_an_outer_job(cause: &str) -> bool {
+        cause.starts_with("worker launch remained inside the supervisor job (Task mode; ")
+            && cause.ends_with(", does not list the worker)")
+    }
+
+    /// The test runner's own job can keep a worker, in two forms. Cargo before
+    /// 1.101 ran tests in a job that denies breakaway, so the launch itself is
+    /// refused. Since 1.101 that job allows it, and the worker lands in the CI
+    /// runner's outer job, which Task mode refuses too. A worker still listed
+    /// in our own job is a real failure and is not recognised here.
+    fn test_runner_job_keeps_the_worker(error: &anyhow::Error) -> bool {
         let breakaway_denied = error
             .chain()
             .any(|cause| cause.to_string() == "worker breakaway launch was denied");
@@ -1233,7 +1243,10 @@ mod windows {
                     == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
             })
         });
-        breakaway_denied && access_denied
+        let outer_job = error
+            .chain()
+            .any(|cause| stayed_only_in_an_outer_job(&cause.to_string()));
+        (breakaway_denied && access_denied) || outer_job
     }
 
     async fn read_frame(stream: &mut endpoint::SupervisorSideStream) -> (u8, Vec<u8>) {
@@ -1344,9 +1357,9 @@ mod windows {
         let launched = launch_and_connect(&worker_dir, session_id).await;
         let (_worker, worker_endpoint, mut stream) = match launched {
             Ok(launched) => launched,
-            Err(error) if test_runner_denied_worker_breakaway(&error) => {
+            Err(error) if test_runner_job_keeps_the_worker(&error) => {
                 eprintln!(
-                    "skipping real worker end-to-end case: the test runner job denies worker breakaway"
+                    "skipping real worker end-to-end case: the test runner's job does not let a worker out"
                 );
                 return;
             }
@@ -1440,9 +1453,9 @@ mod windows {
         let launched = launch_and_connect(&worker_dir, session_id).await;
         let (_worker, _worker_endpoint, mut stream) = match launched {
             Ok(launched) => launched,
-            Err(error) if test_runner_denied_worker_breakaway(&error) => {
+            Err(error) if test_runner_job_keeps_the_worker(&error) => {
                 eprintln!(
-                    "skipping real worker folder case: the test runner job denies worker breakaway"
+                    "skipping real worker folder case: the test runner's job does not let a worker out"
                 );
                 return;
             }
@@ -1510,9 +1523,9 @@ mod windows {
         let launched = launch_and_connect(&worker_dir, session_id).await;
         let (worker, _worker_endpoint, mut stream) = match launched {
             Ok(launched) => launched,
-            Err(error) if test_runner_denied_worker_breakaway(&error) => {
+            Err(error) if test_runner_job_keeps_the_worker(&error) => {
                 eprintln!(
-                    "skipping real PowerShell end-to-end case: the test runner job denies worker breakaway"
+                    "skipping real PowerShell end-to-end case: the test runner's job does not let a worker out"
                 );
                 return;
             }

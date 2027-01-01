@@ -97,7 +97,7 @@ pub async fn run(
         .ok()
         .and_then(|value| value.into_string().ok())
         .unwrap_or_else(|| "unknown-host".into());
-    let dirs = instance_dirs(explicit_config)?;
+    let dirs = crate::lifecycle::selected_dirs(explicit_config)?;
     let mut instances = Vec::with_capacity(dirs.len());
     for dir in dirs {
         instances.push(inspect_instance(&dir, server_cli.clone()).await?);
@@ -109,19 +109,6 @@ pub async fn run(
         print!("{}", format_plain(&output, verbose));
     }
     Ok(())
-}
-
-fn instance_dirs(explicit_config: bool) -> Result<Vec<PathBuf>> {
-    if explicit_config {
-        return Ok(vec![crate::config::config_dir()?]);
-    }
-    let base = crate::possess::default_instance_base()?;
-    let instances = crate::possess::account_dirs_with_creds(&base)?;
-    if instances.is_empty() {
-        Ok(vec![crate::config::config_dir()?])
-    } else {
-        Ok(instances)
-    }
 }
 
 /// What an instance runs and what it is pointed at, read from the machine
@@ -219,7 +206,10 @@ async fn inspect_instance(dir: &Path, server_cli: Option<String>) -> Result<Inst
         dir: release.dir.display().to_string(),
     });
     let launch = launch_text(build.live());
-    let pair = pair_text(build.live());
+    let pair = pair_text(
+        build.live().map(pair_verdict),
+        &crate::service::restart_command(dir),
+    );
     let support_log = crate::support_log::current_path(dir)
         .ok()
         .map(|path| path.display().to_string());
@@ -314,36 +304,69 @@ fn launch_text(live: Option<&crate::state::StateFile>) -> String {
     }
 }
 
-/// Whether the running daemon's worker matches it: the daemon's own verdict
-/// first, then — where the machine can say which executable the process runs
-/// — whether that file was replaced under it and whether the worker beside it
-/// is the same build. A daemon too old to record any of this is asked about
-/// through `/proc` on Linux and reported unknown elsewhere.
-fn pair_text(live: Option<&crate::state::StateFile>) -> String {
-    let Some(state) = live else {
-        return "not running".into();
-    };
+/// Whether a running daemon's worker is its own. `status` and `doctor` both
+/// say this one verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PairVerdict {
+    Matches,
+    /// The daemon says so itself and refuses new sessions.
+    Refusing,
+    /// The executable was replaced on disk under the running process.
+    Replaced,
+    /// The pair beside the daemon is another build's.
+    OtherBuild {
+        found: String,
+        running: String,
+    },
+    /// No usable worker beside the daemon.
+    NoWorker(String),
+    /// A daemon too old to record any of this, where the kernel cannot say.
+    Unknown,
+}
+
+/// The daemon's own verdict first, then — where the machine can say which
+/// executable the process runs — whether that file was replaced under it and
+/// whether the worker beside it is the same build.
+pub(crate) fn pair_verdict(state: &crate::state::StateFile) -> PairVerdict {
     if state.worker_mismatch {
-        return "MISMATCH — new sessions are refused; restart: spawnd reconnect".into();
+        return PairVerdict::Refusing;
     }
     let exe = match crate::install::live_exe(state.pid) {
-        Some((_, true)) => {
-            return "daemon binary was replaced on disk; restart: spawnd reconnect".into()
-        }
+        Some((_, true)) => return PairVerdict::Replaced,
         Some((exe, false)) => Some(exe),
         None => state.exe.as_deref().map(PathBuf::from),
     };
     let Some(exe) = exe else {
-        return "unknown (this daemon predates the pair report)".into();
+        return PairVerdict::Unknown;
     };
     let worker = exe.with_file_name(crate::platform::executable_name("spawn-worker"));
     match crate::install::probe_pair(&exe, &worker) {
-        Ok(identity) if identity.version == state.version => "matches".into(),
-        Ok(identity) => format!(
-            "MISMATCH — the pair beside the daemon is {} but the daemon is {}; restart: spawnd reconnect",
-            identity.version, state.version
+        Ok(identity) if identity.version == state.version => PairVerdict::Matches,
+        Ok(identity) => PairVerdict::OtherBuild {
+            found: identity.version,
+            running: state.version.clone(),
+        },
+        Err(error) => PairVerdict::NoWorker(format!("{error:#}")),
+    }
+}
+
+fn pair_text(verdict: Option<PairVerdict>, restart: &str) -> String {
+    match verdict {
+        None => "not running".into(),
+        Some(PairVerdict::Matches) => "matches".into(),
+        Some(PairVerdict::Refusing) => {
+            format!("MISMATCH — new sessions are refused; restart: {restart}")
+        }
+        Some(PairVerdict::Replaced) => {
+            format!("daemon binary was replaced on disk; restart: {restart}")
+        }
+        Some(PairVerdict::OtherBuild { found, running }) => format!(
+            "MISMATCH — the pair beside the daemon is {found} but the daemon is {running}; restart: {restart}"
         ),
-        Err(_) => "MISMATCH — no matching spawn-worker beside the daemon; restart: spawnd reconnect".into(),
+        Some(PairVerdict::NoWorker(_)) => {
+            format!("MISMATCH — no matching spawn-worker beside the daemon; restart: {restart}")
+        }
+        Some(PairVerdict::Unknown) => "unknown (this daemon predates the pair report)".into(),
     }
 }
 
@@ -408,36 +431,13 @@ fn format_seconds(seconds: u64) -> String {
 
 /// Compare the server's release with the tree *this instance* runs.
 async fn release_state(server: &url::Url, instance_tree: Option<&str>) -> String {
-    #[derive(serde::Deserialize)]
-    struct Release {
-        daemon: Option<Daemon>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Daemon {
-        tree: String,
-    }
     let Some(instance_tree) = instance_tree else {
         return "unknown (this daemon does not report its build)".into();
     };
-    let Ok(url) = crate::config::api_url(server, "/api/release") else {
-        return "unknown".into();
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-    else {
-        return "unknown".into();
-    };
-    let Ok(response) = client.get(url).send().await else {
-        return "unknown".into();
-    };
-    let Ok(release) = response.json::<Release>().await else {
-        return "unknown".into();
-    };
-    match release.daemon {
-        Some(daemon) if daemon.tree == instance_tree => "up to date".into(),
-        Some(_) => "update available".into(),
-        None => "unknown".into(),
+    match crate::update::published(server, Duration::from_secs(3)).await {
+        Ok(Some(release)) if release.tree == instance_tree => "up to date".into(),
+        Ok(Some(_)) => "update available".into(),
+        Ok(None) | Err(_) => "unknown".into(),
     }
 }
 
@@ -661,6 +661,9 @@ mod tests {
     /// named as such, with the remedy, whatever build this command is.
     #[test]
     fn the_pair_verdict_comes_from_the_daemon_not_the_command() {
+        let pair_text = |live: Option<&crate::state::StateFile>| {
+            super::pair_text(live.map(pair_verdict), "RESTART")
+        };
         assert_eq!(pair_text(None), "not running");
         assert_eq!(
             pair_text(Some(&state(
@@ -668,7 +671,7 @@ mod tests {
                 Some("/x/spawnd"),
                 true
             ))),
-            "MISMATCH — new sessions are refused; restart: spawnd reconnect"
+            "MISMATCH — new sessions are refused; restart: RESTART"
         );
         // A live process with no recorded executable: Linux asks the kernel,
         // and this test process has no spawn-worker beside it.

@@ -10,7 +10,7 @@
 //! that does not register within its probation window is pointed back at it.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,6 +98,13 @@ impl UpdateFailure {
     }
 }
 
+impl UpdateFailure {
+    /// Another update of this instance is under way; the host is fine.
+    fn is_busy(&self) -> bool {
+        self.stage == UpdateStage::Precondition && self.error == "busy"
+    }
+}
+
 impl fmt::Display for UpdateFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}: {}", self.stage.as_str(), self.error)
@@ -107,7 +114,7 @@ impl fmt::Display for UpdateFailure {
 impl std::error::Error for UpdateFailure {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockReason {
+pub(crate) enum BlockReason {
     Disabled,
     Unwritable,
     UnsupportedTarget,
@@ -118,12 +125,12 @@ enum BlockReason {
     /// re-register it, so it must not swap files it does not own.
     LegacyLaunch,
     IdentityUnknown,
-    #[cfg(windows)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     TaskBreakawayUnconfirmed,
 }
 
 impl BlockReason {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
             Self::Unwritable => "unwritable",
@@ -132,7 +139,6 @@ impl BlockReason {
             Self::InvalidVariant => "invalid_variant",
             Self::LegacyLaunch => "legacy_launch",
             Self::IdentityUnknown => "identity_unknown",
-            #[cfg(windows)]
             Self::TaskBreakawayUnconfirmed => "task_breakaway_unconfirmed",
         }
     }
@@ -204,7 +210,7 @@ fn configured_variant_from(
 /// the paths the server named; a variant's are derived, because the server's
 /// `daemon.update` frame only ever describes the release pair.
 fn variant_install_path(kind: &str, target: &str, variant: ReleaseVariant) -> String {
-    format!("/api/install/{kind}/{target}/{}", variant.as_str())
+    crate::routes::variant_artifact(kind, target, variant.as_str())
 }
 
 impl From<BlockReason> for UpdateFailure {
@@ -422,7 +428,7 @@ async fn verify_release_manifest(
     let manifest = fetch_bounded_metadata(
         client,
         server_origin,
-        "/api/install/manifest.json",
+        crate::routes::MANIFEST,
         "manifest_missing",
     )
     .await?;
@@ -433,7 +439,7 @@ async fn verify_release_manifest(
             fetch_bounded_metadata(
                 client,
                 server_origin,
-                "/api/install/manifest.json.sig",
+                crate::routes::MANIFEST_SIGNATURE,
                 "manifest_unsigned",
             )
             .await?,
@@ -679,6 +685,99 @@ pub fn capability() -> Capability {
     }
 }
 
+/// Whether the daemon running as `daemon_exe` can update itself: the
+/// daemon's own conditions, judged from a shell. `capability` is the daemon
+/// speaking for itself; here the launch path, the worker and the environment
+/// are that daemon's, never those of the command asking (#118). Settings in an
+/// environment that could not be read are taken as unset.
+pub(crate) fn instance_capability(
+    daemon_exe: &Path,
+    daemon_env: Option<&DaemonEnv>,
+) -> Result<(), BlockReason> {
+    evaluate_with(
+        |name| daemon_env.and_then(|env| env.get(OsStr::new(name)).cloned()),
+        Mode::Cli,
+        install::provenance_of(daemon_exe).is_legacy(),
+        daemon_exe.with_file_name(crate::platform::executable_name("spawn-worker")),
+    )
+    .map(drop)
+}
+
+pub(crate) type DaemonEnv = HashMap<OsString, OsString>;
+
+/// The environment a running daemon was started with, where the system shows
+/// it to the daemon's own user: on Linux.
+pub(crate) fn daemon_env(pid: u32) -> Option<DaemonEnv> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // Empty while a process is between two programs: nothing was seen.
+        let raw = fs::read(format!("/proc/{pid}/environ"))
+            .ok()
+            .filter(|raw| !raw.is_empty())?;
+        Some(
+            raw.split(|byte| *byte == 0)
+                .filter_map(|entry| {
+                    let at = entry.iter().position(|byte| *byte == b'=')?;
+                    let text = |bytes| OsStr::from_bytes(bytes).to_owned();
+                    Some((text(&entry[..at]), text(&entry[at + 1..])))
+                })
+                .collect(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The daemon release the server offers, as a shell command judges it.
+pub(crate) struct Published {
+    pub(crate) tree: String,
+    /// Whether it has a build for this machine.
+    pub(crate) for_this_machine: bool,
+}
+
+/// `Ok(None)` when the server answers but offers no daemon release.
+pub(crate) async fn published(
+    server: &Url,
+    timeout: Duration,
+) -> Result<Option<Published>, UpdateFailure> {
+    let release = tokio::time::timeout(timeout, fetch_release(server))
+        .await
+        .map_err(|_| UpdateFailure::new(UpdateStage::Download, "release_unavailable"))??;
+    Ok(release.daemon.map(|daemon| Published {
+        for_this_machine: target_for(std::env::consts::OS, std::env::consts::ARCH)
+            .is_some_and(|target| daemon.targets.contains_key(target)),
+        tree: daemon.tree,
+    }))
+}
+
+/// An update this instance has switched to and not finished trying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingUpdate {
+    /// On trial: it ends by itself within the probation window.
+    OnTrial,
+    /// Past its deadline, rolled back, or unreadable: the daemon settles it
+    /// when it next starts or registers.
+    Unsettled,
+}
+
+pub(crate) fn pending_update(config_dir: &Path) -> Option<PendingUpdate> {
+    let layout = install::layout_for_instance(config_dir).ok()?;
+    let marker = install::probation_marker_path(&layout, config_dir);
+    if !marker.exists() {
+        return None;
+    }
+    Some(match read_marker(&marker) {
+        Ok(marker) if !marker.reverted && unix_millis() < marker.deadline_unix_ms => {
+            PendingUpdate::OnTrial
+        }
+        _ => PendingUpdate::Unsettled,
+    })
+}
+
 pub async fn apply(
     server_origin: &Url,
     request: UpdateRequest,
@@ -736,7 +835,7 @@ pub async fn apply_from_release(
 }
 
 async fn fetch_release(server: &Url) -> Result<ReleaseResponse, UpdateFailure> {
-    let release_url = crate::config::api_url(server, "/api/release")
+    let release_url = crate::config::api_url(server, crate::routes::RELEASE)
         .map_err(|_| UpdateFailure::new(UpdateStage::Download, "release_unavailable"))?;
     let client = http_client()?;
     let response = client
@@ -771,11 +870,11 @@ fn request_for_release(
         tree: daemon.tree,
         target: target_name.to_owned(),
         spawnd: DaemonUpdateArtifact {
-            path: format!("/api/install/spawnd/{target_name}"),
+            path: crate::routes::artifact("spawnd", target_name),
             sha256: target.spawnd_sha256.clone(),
         },
         spawn_worker: DaemonUpdateArtifact {
-            path: format!("/api/install/spawn-worker/{target_name}"),
+            path: crate::routes::artifact("spawn-worker", target_name),
             sha256: target.spawn_worker_sha256.clone(),
         },
         allow_downgrade: false,
@@ -909,7 +1008,7 @@ async fn apply_guarded(
     let release = obtain_release(&client, server_origin, request, &plan, &preconditions).await?;
 
     let _selection_lock = install::lock_instance(&preconditions.layout, &preconditions.config_dir)
-        .map_err(|_| UpdateFailure::new(UpdateStage::Precondition, "busy"))?;
+        .map_err(|error| lock_failure(&error))?;
     if install::probation_marker_path(&preconditions.layout, &preconditions.config_dir).exists() {
         return Err(UpdateFailure::new(UpdateStage::Precondition, "busy"));
     }
@@ -1214,6 +1313,7 @@ fn log_stage(stage: UpdateStage) {
 pub async fn run_cli(server_cli: Option<String>, explicit_config: bool) -> Result<()> {
     let dirs = crate::lifecycle::selected_dirs(explicit_config)?;
     let mut failures = Vec::new();
+    let mut busy = false;
     let mut layouts = Vec::new();
     for dir in &dirs {
         let _guard = crate::lifecycle::ConfigDirGuard::set(dir);
@@ -1236,6 +1336,18 @@ pub async fn run_cli(server_cli: Option<String>, explicit_config: bool) -> Resul
                     failures.push(format!("{name}: {error:#}"));
                 }
             }
+            Err(failure) if failure.is_busy() => {
+                spinner.finish(true, "update check complete");
+                println!(
+                    "{}",
+                    cli_busy_line(
+                        &name,
+                        pending_update(dir),
+                        &crate::service::restart_command(dir)
+                    )
+                );
+                busy = true;
+            }
             Err(failure) => {
                 spinner.finish(false, "update not applied");
                 failures.push(format!("{name}: {failure}"));
@@ -1254,11 +1366,15 @@ pub async fn run_cli(server_cli: Option<String>, explicit_config: bool) -> Resul
             println!("spawn: removed unused release {removed}");
         }
     }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        anyhow::bail!("SPAWN D daemon update failed: {}", failures.join("; "))
+    if !failures.is_empty() {
+        anyhow::bail!("SPAWN D daemon update failed: {}", failures.join("; "));
     }
+    if busy {
+        // Nothing is wrong with the host, but this command updated nothing,
+        // so scripts keep the non-zero status they have always had.
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// Hand the selected release to whatever is actually running the instance.
@@ -1314,6 +1430,22 @@ fn finish_cli_update(applied: AppliedUpdate, server: &Url, name: &str) -> Result
         status.name
     );
     Ok(())
+}
+
+/// Another process holds this instance's update. The code stays in the line:
+/// it is what the server stores and scripts have matched.
+fn cli_busy_line(name: &str, pending: Option<PendingUpdate>, restart: &str) -> String {
+    match pending {
+        Some(PendingUpdate::OnTrial) => format!(
+            "An update is already running for {name} (precondition: busy): the daemon is starting the new build. Nothing else is needed; it takes up to five minutes. To follow it: spawnd status"
+        ),
+        None => format!(
+            "An update is already running for {name} (precondition: busy): another SPAWN D process is installing it. Nothing else is needed. To follow it: spawnd status"
+        ),
+        Some(PendingUpdate::Unsettled) => format!(
+            "An earlier update of {name} has not finished (precondition: busy). The daemon finishes or undoes it when it restarts: {restart}"
+        ),
+    }
 }
 
 fn cli_no_update_line(name: &str, reason: &str) -> String {
@@ -1871,9 +2003,9 @@ fn cleanup_failed_paths(daemon_path: &Path, worker_path: &Path) {
 
 pub fn reinstall_command(server: &Url) -> String {
     #[cfg(windows)]
-    let install_path = "/install.ps1";
+    let install_path = crate::routes::INSTALL_PS1;
     #[cfg(not(windows))]
-    let install_path = "/install.sh";
+    let install_path = crate::routes::INSTALL_SH;
     let install = crate::config::api_url(server, install_path)
         .map(|url| url.to_string())
         .unwrap_or_else(|_| server.to_string());
@@ -1893,15 +2025,39 @@ fn acquire_from(flag: &AtomicBool) -> Result<UpdatePermit<'_>, UpdateFailure> {
         .map_err(|_| UpdateFailure::new(UpdateStage::Precondition, "busy"))
 }
 
+/// Only a lock another process holds is an update under way; anything else is
+/// wrong with this host, and its cause is logged beside the stable code.
+fn lock_failure(error: &anyhow::Error) -> UpdateFailure {
+    if error.is::<install::LockHeld>() {
+        return UpdateFailure::new(UpdateStage::Precondition, "busy");
+    }
+    tracing::warn!(stage = "precondition", error = %format!("{error:#}"), "could not lock this instance's release");
+    UpdateFailure::new(UpdateStage::Precondition, "lock_failed")
+}
+
 /// Everything an update needs to be true of this instance and this host.
 fn evaluate_preconditions(mode: Mode) -> Result<Preconditions, BlockReason> {
-    let disabled = std::env::var_os("SPAWND_NO_SELF_UPDATE").is_some_and(|value| !value.is_empty());
-    let config_dir = crate::config::config_dir().map_err(|_| BlockReason::Unwritable)?;
-    let layout = install::layout_for_instance(&config_dir).map_err(|_| BlockReason::Unwritable)?;
-    let current = install::selected(&layout, &config_dir).ok().flatten();
     // A daemon still launching from the shared pair could not move into the
     // store at startup; a shell command re-registers it, the daemon must not.
     let legacy_launch = mode == Mode::Daemon && install::provenance().is_legacy();
+    evaluate_with(
+        |name| std::env::var_os(name),
+        mode,
+        legacy_launch,
+        crate::worker_backend::worker_bin(),
+    )
+}
+
+fn evaluate_with(
+    env: impl Fn(&str) -> Option<OsString>,
+    mode: Mode,
+    legacy_launch: bool,
+    worker: PathBuf,
+) -> Result<Preconditions, BlockReason> {
+    let disabled = env("SPAWND_NO_SELF_UPDATE").is_some_and(|value| !value.is_empty());
+    let config_dir = crate::config::config_dir().map_err(|_| BlockReason::Unwritable)?;
+    let layout = install::layout_for_instance(&config_dir).map_err(|_| BlockReason::Unwritable)?;
+    let current = install::selected(&layout, &config_dir).ok().flatten();
     let own_variant = current
         .as_ref()
         .and_then(|release| ReleaseVariant::from_name(&release.meta.variant))
@@ -1915,14 +2071,11 @@ fn evaluate_preconditions(mode: Mode) -> Result<Preconditions, BlockReason> {
                 })
         })
         .unwrap_or(ReleaseVariant::own());
-    let variant = configured_variant_from(
-        std::env::var_os(RELEASE_VARIANT_ENV).as_deref(),
-        own_variant,
-    );
+    let variant = configured_variant_from(env(RELEASE_VARIANT_ENV).as_deref(), own_variant);
     classify_preconditions(
         disabled,
         store_writable(&layout),
-        resolve_program(crate::worker_backend::worker_bin()).is_some(),
+        resolve_program(worker).is_some(),
         legacy_launch,
         target_for(std::env::consts::OS, std::env::consts::ARCH),
         variant,

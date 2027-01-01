@@ -69,6 +69,19 @@ struct AuthControlClose(AuthRefusal);
 #[error("daemon control websocket connection failed")]
 struct ConnectFailure(&'static str);
 
+/// The server, or something in front of it, answered the upgrade with an
+/// ordinary HTTP status instead. `failure_class` already calls this a
+/// handshake failure; `doctor` also says which status it was.
+#[derive(Debug, thiserror::Error)]
+#[error("daemon control websocket upgrade was answered with HTTP {0}")]
+struct HandshakeStatus(u16);
+
+pub fn handshake_status(error: &anyhow::Error) -> Option<u16> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HandshakeStatus>().map(|http| http.0))
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("server did not select the required websocket subprotocol")]
 struct ProtocolRequired;
@@ -214,19 +227,71 @@ async fn connect_inner(ws_url: &Url, token: &str) -> Result<WsStream> {
     let (stream, response) =
         tokio_tungstenite::client_async_tls_with_config(req, tcp, Some(ws_config), None)
             .await
-            .map_err(|error| match error {
-                tokio_tungstenite::tungstenite::Error::Tls(_) => ConnectFailure("tls"),
-                tokio_tungstenite::tungstenite::Error::Http(ref response)
-                    if matches!(response.status().as_u16(), 401 | 403) =>
-                {
-                    ConnectFailure("unauthorized")
+            .map_err(|error| -> anyhow::Error {
+                match error {
+                    tokio_tungstenite::tungstenite::Error::Tls(_) => ConnectFailure("tls").into(),
+                    tokio_tungstenite::tungstenite::Error::Http(ref response)
+                        if matches!(response.status().as_u16(), 401 | 403) =>
+                    {
+                        ConnectFailure("unauthorized").into()
+                    }
+                    tokio_tungstenite::tungstenite::Error::Http(ref response) => {
+                        HandshakeStatus(response.status().as_u16()).into()
+                    }
+                    _ => ConnectFailure("handshake").into(),
                 }
-                _ => ConnectFailure("handshake"),
             })?;
 
     require_selected_subprotocol(response.headers())?;
 
     Ok(stream)
+}
+
+/// What the server makes of a stored token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInAnswer {
+    Accepted,
+    Refused(AuthRefusal),
+    /// Connected, but neither accepted nor refused in time.
+    Silent,
+}
+
+const SIGN_IN_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ask the server about `token` with the handshake the daemon itself signs in
+/// by, stopping short of `register`. A server refuses a token by closing the
+/// accepted socket with the reason; it answers any other frame sent before
+/// `register` with an error frame, and only once the token is accepted. A
+/// socket that never registers owns nothing on the server, so the live
+/// daemon's connection is untouched.
+pub async fn ask_sign_in(ws_url: &Url, token: &str) -> Result<SignInAnswer> {
+    let mut stream = connect(ws_url, token).await?;
+    // A refusal can close the socket before this is written; it is read below.
+    let _ = stream
+        .send(Message::Text(r#"{"type":"doctor.probe"}"#.into()))
+        .await;
+    let answer = tokio::time::timeout(SIGN_IN_ANSWER_TIMEOUT, async {
+        while let Some(Ok(message)) = stream.next().await {
+            if matches!(message, Message::Text(_)) {
+                return Ok(SignInAnswer::Accepted);
+            }
+            if let Ok(Some(WsInbound::Closed {
+                disposition,
+                auth_refusal,
+            })) = classify(message)
+            {
+                return match auth_refusal {
+                    Some(refusal) => Ok(SignInAnswer::Refused(refusal)),
+                    None => Err(close_error(disposition)),
+                };
+            }
+        }
+        Err(ConnectFailure("handshake").into())
+    })
+    .await
+    .unwrap_or(Ok(SignInAnswer::Silent));
+    let _ = stream.close(None).await;
+    answer
 }
 
 fn alternate_address_families(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -811,6 +876,61 @@ mod tests {
             .expect_err("a server that never accepts must hit the whole-connect deadline");
         assert_eq!(failure_class(&error), "timeout");
         drop(listener);
+    }
+
+    /// A server that takes the handshake, then answers the first frame.
+    #[allow(clippy::result_large_err)]
+    async fn sign_in_answer(answer: Message) -> Result<SignInAnswer> {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket =
+                tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        HeaderValue::from_static(SUBPROTOCOL),
+                    );
+                    Ok(response)
+                })
+                .await
+                .unwrap();
+            let asked = socket.next().await.unwrap().unwrap();
+            assert!(!asked.to_text().unwrap().contains("register"));
+            socket.send(answer).await.unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        let url = Url::parse(&format!("ws://{address}/ws/daemon")).unwrap();
+        let result = ask_sign_in(&url, "sign-in-test-token").await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_accepted_or_refused_by_the_daemons_own_handshake() {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        let close = |code, reason: &'static str| {
+            Message::Close(Some(CloseFrame {
+                code,
+                reason: reason.into(),
+            }))
+        };
+        let accepted = Message::Text(r#"{"type":"error","code":"invalid_frame"}"#.into());
+        assert_eq!(
+            sign_in_answer(accepted).await.unwrap(),
+            SignInAnswer::Accepted
+        );
+        assert!(matches!(
+            sign_in_answer(close(CloseCode::Policy, "token_expired"))
+                .await
+                .unwrap(),
+            SignInAnswer::Refused(_)
+        ));
+        // A server on its way down says nothing about the token.
+        assert!(sign_in_answer(close(CloseCode::Restart, "")).await.is_err());
     }
 
     #[test]

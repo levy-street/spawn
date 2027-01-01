@@ -715,7 +715,7 @@ fn endpoint(origin: &str, request_id: Uuid) -> Result<url::Url, Refusal> {
     if !allowed || !base.username().is_empty() || base.password().is_some() {
         return Err(Refusal::Failed);
     }
-    let mut url = crate::config::api_url(&base, &format!("/api/support-log/uploads/{request_id}"))
+    let mut url = crate::config::api_url(&base, &crate::routes::support_upload(request_id))
         .map_err(|_| Refusal::Failed)?;
     url.set_query(None);
     url.set_fragment(None);

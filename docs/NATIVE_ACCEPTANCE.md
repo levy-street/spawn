@@ -139,6 +139,49 @@ and stderr, and failures with credentials redacted. Setup failures report a
 failed `runner-error` event to the fixture and still fail the job; product cases
 are not retried or accepted when setup fails.
 
+Before the first iOS launch the runner gives a hosted Mac room, because a freshly
+booted simulator can swamp it. In the capture of a launch that hung for its whole
+120 seconds (2027-01-01: 3 CPUs, load average 376, 129 processes running, 0%
+idle) the simulator had accepted the request to open the app, and two minutes
+later the app still had no process.
+
+- The fixture, which starts before the build, puts `.metadata_never_index` in the
+  hosted Mac's temporary directory, above the build output, so that Spotlight
+  leaves it alone (`spotlight_marker` in `fixture-lifecycle.jsonl`).
+- After `bootstatus`, the runner disables and boots out three simulator services
+  the app does not use: `amsengagementd`, `passd` and `managedappdistributiond`.
+  A failure is recorded as `stopped_services` in `native-platform.json` and
+  changes nothing else. The host's own services are not touched.
+- After installation and before the fixture starts its daemon, the runner samples
+  `top` every few seconds until two samples in a row show at least 20% idle CPU
+  and at most 10 running processes, or 8 minutes have passed. It goes on either
+  way. `settle-timeline.txt` holds the time, load, running count and idle
+  percentage of every sample, and `settled` in `native-platform.json` the outcome.
+
+None of this is a proven cure, and the launch keeps its 120 seconds and its
+single attempt. A simulator restart was tried on hosted runs for both Settings and
+our app, and the next launch hung both times. So a hung launch fails setup, and the
+runner first spends at most about four minutes on separate `launch-hung-*`
+files in the evidence folder:
+
+- `-processes.txt`, `-host.txt`, `-launchctl.txt`: the busiest processes by CPU
+  and memory (name and path of the executable, never arguments), load and memory pressure, the
+  simulator's jobs, and whether the installed app has a process;
+- `-sample-*.txt`: a three-second `sample` of the still hanging `simctl`, and of
+  the app, SpringBoard, `launchd_sim` and CoreSimulatorService where they exist
+  and can be read without `sudo`;
+- `-simulator.log`, `-system.log`: the simulator's and the host's unified logs
+  since the launch began, for the system services involved and not only our app.
+
+Each command is bounded in time and size, and each file is redacted, including
+environment variables and argument lists. `native-runner.jsonl` records how each
+capture ended. No capture failure replaces the launch timeout, which is reported
+to the fixture before the slow captures. After a first launch that worked, the
+runner writes the same files without the samples and `top` as `launch-healthy-*`
+for comparison: the state in at most about 5 seconds right after the launch, and
+the logs of that launch in at most about 10 seconds once the run is over. A file
+cut off by its limit says so in its first line. Other launches capture nothing.
+
 The controller records fixed startup phases and redacted local failures in
 `native.log`, even when fixture event reporting is unavailable. The bounded
 HTTP trace includes known control routes and token-presence flags without
@@ -177,7 +220,9 @@ emulator boot and app installation, the runner activates the daemon and sessions
 once and waits up to 300 seconds for readiness, longer than the fixture's own
 240-second provisioning limit, so a slow start that the fixture still accepts
 is not cut off and a fixture that misses its deadlines reports its own failure
-first. It checks process liveness and
+first. A `status` or `health` request that gets no answer in its 15 seconds is
+asked again within those 300 seconds; the activation is sent only once, and its
+effect is read from the status. The runner checks process liveness and
 fresh API host/session readiness before launching the app. Unexpected daemon or
 relay exits permanently fail the run and produce timestamped diagnostics; the
 fixture never restarts a failed process to obtain passing evidence. This keeps

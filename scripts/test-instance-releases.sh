@@ -42,6 +42,9 @@ cleanup() {
   if [[ -n "${SECOND_DAEMON_PID:-}" ]]; then
     update_test_stop_process second-daemon SECOND_DAEMON_PID || true
   fi
+  if [[ -n "${LOCK_HOLDER_PID:-}" ]]; then
+    update_test_stop_process lock-holder LOCK_HOLDER_PID || true
+  fi
   update_test_cleanup_all "$status" || status=$?
   exit "$status"
 }
@@ -194,8 +197,8 @@ assert status["running"]["exe"] == diagnostics_release + "/spawnd", status["runn
 assert status["pair"] == "matches", status["pair"]
 assert status["launch"] == "release store", status["launch"]
 PY
-# An unreachable --server keeps doctor's websocket probe off the second
-# daemon's live control connection; the local checks are what this proves.
+# The local checks are what this proves, so no server is asked.
+# scripts/test-doctor.sh covers the rest.
 doctor_json="$(
   cd "$UPDATE_FIXTURE" && env -u SPAWN_SERVER_URL HOME="$first_home" SPAWN_DISABLE_KEYRING=1 \
     SPAWN_CONFIG_DIR="$second_config" \
@@ -213,6 +216,32 @@ layout = checks["install layout"]
 assert layout["status"] == "ok", layout
 PY
 printf '%s\n' "test-instance-releases: PASS status/doctor judge the instance"
+
+printf '%s\n' "test-instance-releases: an update beside another update is not a failure"
+python3 - "$UPDATE_INSTANCE/selection.lock" "$UPDATE_FIXTURE/locked" <<'PY' &
+import fcntl
+import sys
+import time
+
+handle = open(sys.argv[1], "a", encoding="utf-8")
+fcntl.flock(handle, fcntl.LOCK_EX)
+open(sys.argv[2], "w", encoding="utf-8").close()
+time.sleep(120)
+PY
+LOCK_HOLDER_PID=$!
+update_test_wait_file "$UPDATE_FIXTURE/locked" 10
+busy_log="$UPDATE_FIXTURE/busy-update.log"
+busy_status=0
+(
+  cd "$UPDATE_FIXTURE" \
+    && update_test_exec_daemon_env "$UPDATE_BIN_DIR/spawnd" update
+) >"$busy_log" 2>&1 || busy_status=$?
+update_test_stop_process lock-holder LOCK_HOLDER_PID
+[[ "$busy_status" == "1" ]] && grep -q "already running" "$busy_log" \
+  && ! grep -qi "failed" "$busy_log" \
+  || update_test_die "update beside another update (exit $busy_status) said: $(cat "$busy_log")"
+update_test_installed_is old || update_test_die "the refused update changed the instance"
+printf '%s\n' "test-instance-releases: PASS it says an update is already running"
 
 printf '%s\n' "test-instance-releases: each instance updates on its own"
 update_test_post_update '{}'

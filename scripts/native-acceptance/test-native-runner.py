@@ -79,6 +79,11 @@ class NativeRunnerSetup(unittest.TestCase):
         self.runner.launch = Mock()
         self.runner.event = Mock()
         self.runner.collect_logs = Mock()
+        # Setup tests run no host commands; the capture tests restore these.
+        self.runner.capture_state = Mock(return_value=[])
+        self.runner.capture_logs = Mock()
+        self.runner.stop_unused_services = Mock(return_value={})
+        self.runner.settle = Mock(return_value={"outcome": "calm"})
 
     def completed(self, command, **kwargs):
         if command[:4] == ("xcrun", "simctl", "list", "devices"):
@@ -174,7 +179,12 @@ class NativeRunnerSetup(unittest.TestCase):
         self.runner.start_fixture = Mock(side_effect=lambda: steps.append(("fixture", None)))
         self.runner.launch = module.Runner.launch.__get__(self.runner)
         error = None
-        with patch.object(module.subprocess, "run", side_effect=native):
+        # What a hung launch captures has its own tests below.
+        def holding(command, timeout, on_timeout):
+            return native(command, timeout=timeout)
+
+        with patch.object(module.subprocess, "run", side_effect=native), \
+                patch.object(module, "run_holding", side_effect=holding):
             try:
                 self.runner.install()
             except Exception as caught:
@@ -197,7 +207,8 @@ class NativeRunnerSetup(unittest.TestCase):
         ])
         self.assertEqual(
             [record["phase"] for record in self.records() if "phase" in record],
-            ["selected", "booting", "installing", "starting_fixture", "launching", "launched"],
+            ["selected", "booting", "stopping_unused_services", "installing", "settling",
+             "starting_fixture", "launching", "launched"],
         )
 
     def test_ios_app_launch_that_times_out_or_is_refused_fails_setup_without_a_retry(self):
@@ -645,7 +656,7 @@ class NativeRunnerSetup(unittest.TestCase):
             return self.completed(command, **kwargs)
 
         self.runner.control.side_effect = control
-        self.runner.launch.side_effect = lambda: order.append("launched")
+        self.runner.launch.side_effect = lambda **options: order.append("launched")
         with patch.object(module.subprocess, "run", side_effect=native):
             self.runner.install()
         self.assertEqual(order, ["installed", "start", "status", "health", "bootstrap", "launched"])
@@ -692,6 +703,60 @@ class NativeRunnerSetup(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.runner.control.call_args_list], ["start", "status"])
         self.runner.launch.assert_not_called()
 
+    def control_timing_out(self, *paths, error=None):
+        """Let the first request to each of `paths` fail, by default unanswered."""
+        waiting = list(paths)
+        answer = self.runner.control.side_effect
+
+        def control(path, body=None):
+            if path in waiting:
+                waiting.remove(path)
+                raise error or TimeoutError("timed out")
+            return answer(path, body)
+
+        self.runner.control.side_effect = control
+
+    def requests(self):
+        return [call.args[0] for call in self.runner.control.call_args_list]
+
+    def test_unanswered_fixture_reads_are_retried_and_start_is_sent_once(self):
+        self.control_timing_out("start", "status", "health")
+        with patch.object(module.time, "sleep"):
+            self.runner.start_fixture()
+        self.assertEqual(self.requests(),
+                         ["start", "status", "status", "health", "health", "bootstrap"])
+
+    def test_a_connection_that_times_out_is_retried_but_an_answer_is_not(self):
+        self.control_timing_out("status", error=urllib.error.URLError(TimeoutError("timed out")))
+        with patch.object(module.time, "sleep"):
+            self.runner.start_fixture()
+        self.assertEqual(self.requests().count("status"), 2)
+        for path in ("start", "status", "health"):
+            for error in (urllib.error.HTTPError("url", 503, "Unavailable", {}, None),
+                          urllib.error.URLError(ConnectionRefusedError())):
+                with self.subTest(path=path, error=error):
+                    self.runner.control.reset_mock()
+                    self.control_timing_out(path, error=error)
+                    with self.assertRaises(urllib.error.URLError):
+                        self.runner.start_fixture()
+                    self.assertEqual(self.requests()[-1], path)
+                    self.assertEqual(self.requests().count(path), 1)
+
+    def test_reads_that_never_answer_end_with_the_startup_budget(self):
+        self.runner.control.side_effect = TimeoutError("timed out")
+        now = [0]
+
+        def clock():
+            now[0] += 100
+            return now[0]
+
+        with patch.object(module.time, "monotonic", side_effect=clock), \
+                patch.object(module.time, "sleep"):
+            with self.assertRaises(TimeoutError):
+                self.runner.start_fixture()
+        self.assertEqual(self.requests().count("start"), 1)
+        self.assertLessEqual(len(self.requests()), 4)
+
     def test_fixture_wait_outlasts_the_fixtures_own_startup_deadlines(self):
         # A healthy slow start once registered at 103 seconds against a
         # 90-second wait. The fixture reports its own deadlines as `failed`,
@@ -699,6 +764,277 @@ class NativeRunnerSetup(unittest.TestCase):
         wait = module.FIXTURE_START_TIMEOUT_SECONDS
         self.assertGreaterEqual(wait, fixture_module.DAEMON_REGISTRATION_SECONDS + 30)
         self.assertGreaterEqual(wait, fixture_module.PROVISION_TIMEOUT_SECONDS + 30)
+
+    PROCESSES = """  PID  PPID STAT ELAPSED  %CPU    RSS COMM
+    1     0 Ss   10:00   0.1   9000 /sbin/launchd
+  210     1 S    09:00   1.0   5000 /Runtimes/iOS.simruntime/Contents/launchd_sim
+  220   210 R    08:00  88.5  70000 /Runtimes/iOS.simruntime/SpringBoard.app/SpringBoard
+  230     1 S    09:30   2.0   6000 /XPCServices/com.apple.CoreSimulator.CoreSimulatorService
+  240   210 S    01:00   0.0 900000 /Devices/simulator-fixture-uuid/data/Containers/Bundle/Application/X/A B.app/SPAWND
+"""
+
+    def capturing(self, output=None):
+        """Use the real captures with system commands answered by `output`."""
+        for name in ("capture_state", "capture_logs", "launch"):
+            setattr(self.runner, name, getattr(module.Runner, name).__get__(self.runner))
+        self.runner.device = self.runner.validated_device = DEVICE
+        calls = []
+
+        def bounded(command, limit):
+            calls.append((command, limit))
+            if output:
+                return output(command, limit)
+            return (self.PROCESSES if command[0] == "ps" else "fine\n"), "exit 0"
+
+        patcher = patch.object(module, "bounded_output", side_effect=bounded)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def hang(self):
+        """A first launch that hangs: a real process past a real, short limit."""
+        command = self.runner.command
+        self.runner.command = lambda *args, timeout=120, **options: command(
+            sys.executable, "-c", "import time; time.sleep(60)", timeout=0.2, **options)
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            self.runner.first_launch()
+        self.runner.command = command
+        return caught.exception
+
+    def evidence(self, pattern="launch-*"):
+        return {path.name: path.read_text() for path in self.runner.args.output.glob(pattern)}
+
+    def test_a_hung_first_launch_captures_the_host_and_simulator_and_still_fails(self):
+        calls = self.capturing()
+        error = self.hang()
+        self.assertEqual(error.timeout, 0.2)
+        self.assertEqual(set(self.evidence()), {
+            "launch-hung-processes.txt", "launch-hung-host.txt", "launch-hung-launchctl.txt",
+            "launch-hung-sample-simctl.txt", "launch-hung-sample-app.txt",
+            "launch-hung-sample-SpringBoard.txt", "launch-hung-sample-launchd_sim.txt",
+            "launch-hung-sample-CoreSimulatorService.txt",
+            "launch-hung-simulator.log", "launch-hung-system.log",
+        })
+        sampled = [command[1] for command, _ in calls if command[0] == "sample"]
+        self.assertEqual(sorted(sampled[1:]), ["210", "220", "230", "240"])
+        by_cpu = self.evidence()["launch-hung-processes.txt"].split("== by CPU\n")[1]
+        self.assertEqual(by_cpu.splitlines()[0].split()[6], "SpringBoard")
+        self.runner.event.assert_called_once()
+        self.assertEqual(self.runner.event.call_args.args[0], "runner-error")
+        # The launch was still hanging when it was sampled, and is gone now.
+        self.assertEqual([record["hung_launch_after_capture"] for record in self.records()
+                          if "hung_launch_after_capture" in record], ["still running"])
+        self.assertIsNone(self.runner.healthy_launch)
+
+    def test_a_refused_first_launch_captures_nothing(self):
+        calls = self.capturing()
+        command = self.runner.command
+        self.runner.command = lambda *args, timeout=120, **options: command(
+            sys.executable, "-c", "raise SystemExit(3)", timeout=30, **options)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.runner.first_launch()
+        self.assertEqual((calls, self.evidence()), ([], {}))
+        self.runner.event.assert_not_called()
+
+    def test_hung_launches_in_cases_and_on_android_capture_nothing(self):
+        calls = self.capturing()
+        with patch.object(module.subprocess, "run", side_effect=subprocess.TimeoutExpired("launch", 120)), \
+                patch.object(module.time, "sleep"):
+            for action in ("foreground", "background"):
+                with self.subTest(action=action), self.assertRaises(subprocess.TimeoutExpired):
+                    self.runner.perform(action, {})
+            self.runner.args.platform = "android"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.runner.first_launch()
+        self.assertEqual((calls, self.evidence()), ([], {}))
+
+    def test_failing_captures_keep_the_launch_timeout(self):
+        def broken(command, limit):
+            raise FileNotFoundError("no such tool")
+
+        self.capturing(broken)
+        self.runner.event.side_effect = OSError("fixture unavailable")
+        self.assertEqual(self.hang().timeout, 0.2)
+        self.assertIn("FileNotFoundError", self.evidence()["launch-hung-host.txt"])
+        for name in ("capture", "capture_state", "capture_logs", "diagnostic"):
+            with self.subTest(name=name):
+                original = getattr(self.runner, name)
+                # command() writes its own diagnostics outside the capture.
+                def failing(*args, name=name, **kwargs):
+                    if name != "diagnostic" or "command" not in args[0]:
+                        raise OSError("disk full")
+
+                setattr(self.runner, name, failing)
+                self.assertEqual(self.hang().timeout, 0.2)
+                setattr(self.runner, name, original)
+
+    def test_the_whole_capture_stays_inside_its_budget(self):
+        # Each command uses all the time it is given, on a clock of its own.
+        now = [1000.0]
+
+        def slow(command, limit):
+            if command[0] != "xcrun" or "log" not in command:  # the two logs run side by side
+                now[0] += limit
+            return (self.PROCESSES if command[0] == "ps" else ""), "timed out"
+
+        calls = self.capturing(slow)
+        self.runner.event.side_effect = lambda *args, **kwargs: now.__setitem__(0, now[0] + 15)
+        with patch.object(module.time, "monotonic", side_effect=lambda: now[0]):
+            self.runner.capture_hung_launch(module.datetime.now(), Mock(pid=7, poll=lambda: None),
+                                            subprocess.TimeoutExpired("launch", 120))
+        self.assertLessEqual(now[0] - 1000, module.HUNG_CAPTURE_SECONDS)
+        self.assertEqual(sum(command[0] == "sample" for command, _ in calls), 5)
+        self.assertEqual([limit for command, limit in calls if "show" in command], [module.HUNG_LOG_SECONDS] * 2)
+
+    def test_a_healthy_first_launch_is_captured_cheaply_and_without_samples(self):
+        calls = self.capturing()
+        command = self.runner.command
+        self.runner.command = lambda *args, timeout=120, **options: command(sys.executable, "-c", "", timeout=30, **options)
+        self.runner.install = self.runner.first_launch
+        self.runner.control = Mock(side_effect=[
+            {"id": "1", "action": "finish", "payload": {"status": "passed"}}])
+        self.runner.screenshot = Mock(return_value="final.png")
+        # The logs are read only once the run is over.
+        self.runner.collect_logs = Mock(side_effect=lambda: self.assertEqual(self.evidence("*.log"), {}))
+        self.assertEqual(self.runner.execute(), 0)
+        self.assertEqual(set(self.evidence()), {
+            "launch-healthy-processes.txt", "launch-healthy-host.txt", "launch-healthy-launchctl.txt",
+            "launch-healthy-simulator.log", "launch-healthy-system.log"})
+        self.assertFalse([command for command, _ in calls if command[0] in {"sample", "top"}])
+        self.assertTrue(all("--end" in command for command, _ in calls if "show" in command))
+        self.assertLessEqual(module.HEALTHY_STATE_SECONDS + module.HEALTHY_LOG_SECONDS, 15)
+
+    def test_a_failing_healthy_capture_does_not_fail_the_launch(self):
+        self.capturing()
+        self.runner.launch = Mock()
+        self.runner.capture_state = Mock(side_effect=OSError("disk full"))
+        self.runner.first_launch()
+        self.runner.capture_state.assert_called_once()
+
+    def test_captures_hold_no_credentials_environment_or_arguments(self):
+        text = ("fixture-secret eyJhbGci.eyJzdWIi.c2lnbmF0 Bearer abc.def\n"
+                'SPAWN_ACCEPTANCE_TOKEN=first "API_KEY" = "second value";\nPATH => /private/bin\n'
+                "launching with arguments: --password third\nprocess 42 launched\n")
+        self.capturing(lambda command, limit: (text, "exit 0"))
+        self.runner.capture("launch-hung-x.log", [["log"]], module.time.monotonic() + 5)
+        written = self.evidence()["launch-hung-x.log"]
+        for secret in ("fixture-secret", "eyJ", "abc.def", "first", "second value", "/private/bin", "third"):
+            self.assertNotIn(secret, written)
+        self.assertIn("process 42 launched", written)
+
+    def test_capture_commands_are_bounded_in_time_and_size(self):
+        started = module.time.monotonic()
+        text, outcome = module.bounded_output(
+            [sys.executable, "-uc", "print('whole'); print('cut', end=''); import time; time.sleep(60)"], 1)
+        self.assertEqual((text, outcome), ("whole\n", "timed out"))
+        with patch.object(module, "CAPTURE_RAW_LIMIT", 10_000):
+            text, outcome = module.bounded_output(
+                [sys.executable, "-uc", "while True: print('x' * 99)"], 30)
+            self.assertEqual(outcome, "too much output")
+            self.assertLessEqual(len(text), 10_000)
+        self.assertLess(module.time.monotonic() - started, 20)
+        self.assertEqual(module.bounded_output([sys.executable, "-c", "print('done')"], 30), ("done\n", "exit 0"))
+        short = module.shorten("a" * 5000 + "z" * 5000, 900)
+        self.assertTrue(short.startswith("a" * 600) and short.endswith("z" * 300) and len(short) < 1000)
+
+    def top(self, running, idle, load="50.00"):
+        """Two samples as `top -l 2` prints them; only the second one counts."""
+        return "".join(f"Processes: 700 total, {count} running, 500 sleeping, 2600 threads \n"
+                       f"Load Avg: {load}, 228.92, 117.88 \n"
+                       f"CPU usage: 50.0% user, 9.0% sys, {free}% idle \n\n"
+                       for count, free in ((3, 99.0), (running, idle)))
+
+    def settling(self, answers, seconds=2):
+        """Settle on a clock of its own; the last of `answers` repeats."""
+        self.runner.settle = module.Runner.settle.__get__(self.runner)
+        now, limits = [1000.0], []
+
+        def bounded(command, limit):
+            limits.append((command, limit))
+            now[0] += min(seconds, limit)
+            answer = answers[min(len(limits), len(answers)) - 1]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with patch.object(module, "bounded_output", side_effect=bounded), \
+                patch.object(module.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(module.time, "sleep", side_effect=lambda wait: now.__setitem__(0, now[0] + wait)):
+            result = self.runner.settle()
+        self.assertTrue(all(command[0] == "top" for command, _ in limits))
+        return result, now[0] - 1000, self.evidence("settle-timeline.txt").get("settle-timeline.txt")
+
+    def test_settling_ends_early_after_two_calm_samples_in_a_row(self):
+        busy, calm = (self.top(129, 0.0), "exit 0"), (self.top(4, 60.5), "exit 0")
+        result, elapsed, timeline = self.settling([busy, calm, busy, calm, calm, busy])
+        self.assertEqual((result["outcome"], result["samples"]), ("calm", 5))
+        self.assertLess(elapsed, 60)
+        self.assertEqual(timeline.splitlines()[1:], [
+            "2 50.00 129 0.0", "9 50.00 4 60.5", "16 50.00 129 0.0", "23 50.00 4 60.5", "30 50.00 4 60.5",
+            "# calm"])
+
+    def test_settling_on_a_mac_that_stays_busy_ends_at_its_limit(self):
+        for name, answer in {
+            "many running": (self.top(40, 50.0), "exit 0"),
+            "no idle CPU": (self.top(3, 1.0), "exit 0"),
+            "top too slow": ("", "timed out"),
+        }.items():
+            with self.subTest(name):
+                result, elapsed, timeline = self.settling([answer], seconds=20)
+                self.assertEqual(result["outcome"], "limit reached")
+                self.assertLessEqual(elapsed, module.SETTLE_SECONDS)
+                self.assertEqual(len(timeline.splitlines()), result["samples"] + 2)
+
+    def test_settling_never_fails_setup(self):
+        result, elapsed, _ = self.settling([("unknown option", "exit 1")])
+        self.assertEqual(result["outcome"], "top gave no readings")
+        self.assertLess(elapsed, 60)
+        result, _, _ = self.settling([FileNotFoundError("top")])
+        self.assertIn("FileNotFoundError", result["outcome"])
+        self.runner.args.output = self.runner.args.output / "missing"
+        self.assertIn("FileNotFoundError", self.runner.settle()["outcome"])
+
+    def stopping(self, answer):
+        self.runner.stop_unused_services = module.Runner.stop_unused_services.__get__(self.runner)
+        with patch.object(module, "bounded_output", side_effect=answer) as bounded:
+            outcomes = self.runner.stop_unused_services()
+        return outcomes, [call.args for call in bounded.call_args_list]
+
+    def test_unused_services_are_stopped_only_in_the_validated_simulator(self):
+        for device, validated in ((None, None), (DEVICE, None), ("other", DEVICE)):
+            with self.subTest(device=device, validated=validated):
+                self.runner.device, self.runner.validated_device = device, validated
+                self.assertEqual(self.stopping(lambda *args: ("", "exit 0")), ({}, []))
+        self.runner.device = self.runner.validated_device = DEVICE
+        outcomes, calls = self.stopping(lambda *args: ("", "exit 0"))
+        self.assertEqual(set(outcomes), {
+            "com.apple.amsengagementd", "com.apple.passd", "com.apple.managedappdistributiond"})
+        self.assertEqual(len(calls), 6)
+        for command, limit in calls:
+            self.assertEqual(command[:5], ["xcrun", "simctl", "spawn", DEVICE, "launchctl"])
+            self.assertIn(command[5], {"disable", "bootout"})
+            self.assertRegex(command[6], r"^user/\d+/com\.apple\.[a-z]+$")
+            self.assertEqual(limit, module.SERVICE_COMMAND_SECONDS)
+
+    def test_a_service_that_cannot_be_stopped_is_recorded_and_setup_goes_on(self):
+        self.runner.device = self.runner.validated_device = DEVICE
+        outcomes, calls = self.stopping([
+            ("", "exit 0"), ("Boot-out failed: 5: fixture-secret\n", "exit 5"),
+            OSError("no xcrun"), ("", "timed out"), ("", "exit 0"), ("", "exit 0")])
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(outcomes["com.apple.amsengagementd"],
+                         "disable: exit 0; bootout: exit 5 Boot-out failed: 5: [REDACTED]")
+        self.assertIn("disable: OSError; bootout: timed out", outcomes["com.apple.passd"])
+
+    def test_ios_setup_records_both_steps_and_goes_on_from_either(self):
+        self.runner.stop_unused_services = Mock(return_value={"com.apple.passd": "disable: exit 5"})
+        self.runner.settle = Mock(return_value={"outcome": "limit reached"})
+        steps, error = self.setup_steps()
+        self.assertIsNone(error)
+        self.assertEqual([step[0] for step in steps].count("launch"), 1)
+        platform = json.loads((self.runner.args.output / "native-platform.json").read_text())
+        self.assertEqual(platform["settled"], {"outcome": "limit reached"})
+        self.assertEqual(platform["stopped_services"], {"com.apple.passd": "disable: exit 5"})
 
     def test_bootstrap_from_replacement_fixture_is_rejected(self):
         self.runner.control.side_effect = lambda path, body=None: (

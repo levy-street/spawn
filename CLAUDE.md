@@ -11,7 +11,8 @@ mobile/   Expo / React Native app            → mobile/CLAUDE.md
 desktop/  Tauri v2 macOS + Windows companion → desktop/CLAUDE.md
 server/   FastAPI API + websockets + Alembic → server/CLAUDE.md
 daemon/   Rust spawnd + spawn-worker         → daemon/CLAUDE.md
-proto/    cross-runtime golden vectors shared by daemon and web crypto
+proto/    cross-runtime golden vectors shared by daemon and web crypto, and
+          daemon-routes.json, the server routes the daemon calls
 scripts/  deploy, health, smoke, and guard scripts; test-all.sh runs the lot;
           ci/ owns hosted-runner guards and isolated fixtures; retired pool tools remain for recovery;
           native-acceptance/ holds the native acceptance runner and its CI-only tools, outside
@@ -143,7 +144,10 @@ log line, and the lifecycle log records how long it took.
 After fixture readiness, native app boot has a separate 180-second budget;
 a first boot that failed only because a request to the fixture got no answer
 gets one relaunch inside it, and the release gate warns about it. Any other
-failed boot fails at once.
+failed boot fails at once. Before the fixture activates, an iOS run stops three
+unused simulator services and waits up to 8 minutes for the Mac to be calm;
+neither can fail the run. A first iOS `simctl launch` that hangs fails, after
+at most about four minutes of bounded, redacted `launch-hung-*` captures.
 The app retries an unanswered first bootstrap request (a refusal still fails
 at once); the last attempt is scheduled to start within 60 seconds of the
 first, and each attempt can wait out its 15-second request timeout, so
