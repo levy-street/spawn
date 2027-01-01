@@ -14,6 +14,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 NATIVE_BOOT_TIMEOUT_SECONDS = 180
+# The runner restarts an iOS simulator whose first app launch hangs, once: a
+# shutdown, a boot, a boot wait and one more launch, at most 120, 120, 300 and
+# 120 seconds. Its report of that gives the app's boot this much longer.
+SIMULATOR_RESTART_TIMEOUT_SECONDS = 660
 # How the app's controller reports one of its requests to this fixture that
 # got no HTTP answer (mobile/e2e/native-controller.tsx, ControlUnanswered).
 HARNESS_UNANSWERED = "ControlUnanswered: Acceptance control /__acceptance/"
@@ -319,6 +323,17 @@ async def exercise(fixture: Any) -> None:
             values[label] = pid
         return values
 
+    def simulator_restart() -> dict[str, Any] | None:
+        for event in fixture.events:
+            details = event.get("details", {})
+            if (
+                event.get("type") == "native-command"
+                and details.get("candidate_commit") == fixture.candidate
+                and details.get("values", {}).get("action") == "simulator-restart"
+            ):
+                return event
+        return None
+
     async def boot() -> dict[str, Any] | None:
         fixture.raise_if_failed()
         for event in reversed(fixture.events):
@@ -357,11 +372,22 @@ async def exercise(fixture: Any) -> None:
         boot_deadline = time.monotonic() + min(
             fixture.args.timeout, NATIVE_BOOT_TIMEOUT_SECONDS
         )
-        event = await eventually(
-            boot,
-            timeout=boot_deadline - time.monotonic(),
-            message="native app never booted",
-        )
+        while True:
+            restart = simulator_restart()
+            if restart and "simulator_restarted_after" not in report:
+                reason = restart["details"]["values"]["result"]["error"]
+                report["simulator_restarted_after"] = str(reason)[:500]
+                save()
+                boot_deadline = (
+                    restart["monotonic"]
+                    + SIMULATOR_RESTART_TIMEOUT_SECONDS
+                    + NATIVE_BOOT_TIMEOUT_SECONDS
+                )
+            event = await boot()
+            if event:
+                break
+            require(time.monotonic() < boot_deadline, "native app never booted")
+            await asyncio.sleep(0.2)
         boot_error = str(event["details"].get("values", {}).get("error", ""))
         if (
             event.get("status") != "passed"

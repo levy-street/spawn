@@ -139,6 +139,18 @@ and stderr, and failures with credentials redacted. Setup failures report a
 failed `runner-error` event to the fixture and still fail the job; product cases
 are not retried or accepted when setup fails.
 
+One setup step has a recovery. On starved hosted Macs the app's first
+`simctl launch` has hung for its whole 120 seconds with the home screen showing
+and nothing logged by the app. Only such a timeout, and only while the fixture
+has no event from the app, makes the runner shut that simulator down, boot it,
+wait for `bootstatus` and launch once more. A launch that returns an error, a
+second failure, and any launch inside a case fail as before. The runner reports
+the restart to the fixture first, which gives the boot up to 660 seconds more
+and records `simulator_restarted_after` in `evidence.json`; the release gate
+keeps it in `acceptance.json` and prints it as a workflow warning. Each step is
+also in `native-runner.jsonl`. Whether a restart cures the hang is not proven:
+the one hosted try, on an earlier launch of Settings, hung again.
+
 The controller records fixed startup phases and redacted local failures in
 `native.log`, even when fixture event reporting is unavailable. The bounded
 HTTP trace includes known control routes and token-presence flags without
@@ -146,7 +158,8 @@ recording tokens or request content. Provisioning gives the fixture daemon
 180 seconds to register (`daemon_registered` in `fixture-lifecycle.jsonl`
 records how long it took; the macOS runner hashes the unoptimized pair into
 its release store before the daemon's first log line). Once provisioning is
-ready, app boot has its own 180-second limit. The runner launches the app once.
+ready, app boot has its own 180-second limit. The runner launches the app once,
+or once more after a simulator restart (above).
 When the first boot report fails because one of the app's requests to the
 fixture got no answer (`ControlUnanswered`; on a loaded runner the fixture once
 answered the app's device request after 20 seconds, past the app's 15-second
@@ -177,7 +190,9 @@ emulator boot and app installation, the runner activates the daemon and sessions
 once and waits up to 300 seconds for readiness, longer than the fixture's own
 240-second provisioning limit, so a slow start that the fixture still accepts
 is not cut off and a fixture that misses its deadlines reports its own failure
-first. It checks process liveness and
+first. A `status` or `health` request that gets no answer in its 15 seconds is
+asked again within those 300 seconds; the activation is sent only once, and its
+effect is read from the status. The runner checks process liveness and
 fresh API host/session readiness before launching the app. Unexpected daemon or
 relay exits permanently fail the run and produce timestamped diagnostics; the
 fixture never restarts a failed process to obtain passing evidence. This keeps

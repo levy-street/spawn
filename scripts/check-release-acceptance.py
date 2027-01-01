@@ -223,6 +223,10 @@ def summary(report: dict[str, Any]) -> dict[str, Any]:
         relaunched = report.get("boot_relaunched_after")
         if isinstance(relaunched, str):
             result["boot_relaunched_after"] = relaunched[:500]
+        # So does one that needed the runner's one simulator restart.
+        restarted = report.get("simulator_restarted_after")
+        if isinstance(restarted, str):
+            result["simulator_restarted_after"] = restarted[:500]
     else:
         result["cleanup_complete"] = report["cleanup_complete"]
     result["cases"] = []
@@ -236,12 +240,15 @@ def summary(report: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def relaunch_warning(name: str, reason: str) -> str:
-    """A GitHub annotation for a pass whose app needed one boot relaunch."""
+def relaunch_warning(
+    name: str,
+    reason: str,
+    recovery: str = "relaunching the app once at boot; the first launch reported",
+) -> str:
+    """A GitHub annotation for a pass that needed one recovery at boot."""
     escaped = reason.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     return (
-        f"::warning::{name} native acceptance passed after relaunching the app once"
-        f" at boot; the first launch reported: {escaped}"
+        f"::warning::{name} native acceptance passed after {recovery}: {escaped}"
     )
 
 
@@ -317,6 +324,14 @@ def verify(directory: Path, candidate: str, baseline: str) -> dict[str, Any]:
         ).hexdigest()
         if "boot_relaunched_after" in reports[name]:
             print(relaunch_warning(name, reports[name]["boot_relaunched_after"]))
+        if "simulator_restarted_after" in reports[name]:
+            print(
+                relaunch_warning(
+                    name,
+                    reports[name]["simulator_restarted_after"],
+                    "restarting the simulator once; the app's first launch hung",
+                )
+            )
     missing = {"ios", "android", "canary"} - reports.keys()
     if missing:
         raise ValueError(

@@ -141,8 +141,11 @@ permanently fail acceptance; they are not silently restarted. The fixture
 daemon has 180 seconds to register: on the macOS runner it spends half a
 minute hashing the unoptimized pair into its release store before its first
 log line, and the lifecycle log records how long it took.
-After fixture readiness, native app boot has a separate 180-second budget;
-a first boot that failed only because a request to the fixture got no answer
+After fixture readiness, native app boot has a separate 180-second budget. On
+iOS, a first `simctl launch` that hangs for its whole limit, before the app has
+reported anything, gets one simulator restart and one more launch, with more
+time for that; the evidence records it and the release gate warns about it. A
+first boot that failed only because a request to the fixture got no answer
 gets one relaunch inside it, and the release gate warns about it. Any other
 failed boot fails at once.
 The app retries an unanswered first bootstrap request (a refusal still fails

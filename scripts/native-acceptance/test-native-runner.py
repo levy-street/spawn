@@ -148,23 +148,26 @@ class NativeRunnerSetup(unittest.TestCase):
         self.assertEqual(platform["runtime"], RUNTIME)
         self.assertEqual(platform["simulator_sdk"], "18.5")
 
-    def setup_steps(self, app_launch=None):
+    def setup_steps(self, *app_launch):
         """Run iOS setup with the runner's own app launch.
 
         Returns the simulator steps in order (a launch by its target, any
         other step by its time limit, with the fixture start between them) and
-        the error setup raised, if any. `app_launch` "timeout" makes every
-        launch hang past its limit; "exit" makes every launch be refused.
+        the error setup raised, if any. `app_launch` is the outcome of each
+        launch in turn, the last one repeating: "timeout" hangs past its limit,
+        "exit" is refused, None succeeds.
         """
         steps = []
+        outcomes = list(app_launch or [None])
 
         def native(command, **kwargs):
             if command[:2] == ("xcrun", "simctl"):
                 if command[2] == "launch":
                     steps.append(("launch", command[-1]))
-                    if app_launch == "timeout":
+                    outcome = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+                    if outcome == "timeout":
                         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-                    if app_launch == "exit":
+                    if outcome == "exit":
                         raise subprocess.CalledProcessError(3, command, "", "launch refused")
                 else:
                     steps.append((command[2], kwargs["timeout"]))
@@ -200,15 +203,70 @@ class NativeRunnerSetup(unittest.TestCase):
             ["selected", "booting", "installing", "starting_fixture", "launching", "launched"],
         )
 
-    def test_ios_app_launch_that_times_out_or_is_refused_fails_setup_without_a_retry(self):
-        for failure in ("timeout", "exit"):
-            with self.subTest(failure=failure):
-                steps, error = self.setup_steps(app_launch=failure)
-                self.assertIsInstance(error, subprocess.SubprocessError)
-                self.assertEqual(steps[-2:], [("fixture", None), ("launch", module.APP_ID)])
-                self.assertEqual([step for step in steps if step[0] == "launch"],
-                                 [("launch", module.APP_ID)])
-                self.runner.event.assert_not_called()
+    RESTART = [("shutdown", 120), ("boot", 120), ("bootstatus", 300)]
+    LAUNCH = ("launch", module.APP_ID)
+
+    def test_a_refused_ios_app_launch_fails_setup_without_a_restart(self):
+        steps, error = self.setup_steps("exit")
+        self.assertIsInstance(error, subprocess.CalledProcessError)
+        self.assertEqual(steps[-2:], [("fixture", None), self.LAUNCH])
+        self.runner.event.assert_not_called()
+
+    def test_a_hung_first_ios_launch_restarts_the_simulator_and_launches_once_more(self):
+        steps, error = self.setup_steps("timeout", None)
+        self.assertIsNone(error)
+        self.assertEqual(steps[-6:], [("fixture", None), self.LAUNCH, *self.RESTART, self.LAUNCH])
+        self.assertEqual([call.args[0] for call in self.runner.event.call_args_list],
+                         ["simulator-restart", "launch"])
+        self.assertIn("timed out", self.runner.event.call_args_list[0].args[1]["error"])
+        phases = [record for record in self.records() if "phase" in record]
+        self.assertEqual([record["phase"] for record in phases[-4:]],
+                         ["launching", "restarting_simulator", "launching_after_restart", "launched"])
+        self.assertIn("timed out", phases[-1]["simulator_restarted_after"])
+
+    def test_a_second_hung_or_refused_launch_fails_setup_after_the_one_restart(self):
+        for second, kind in (("timeout", subprocess.TimeoutExpired), ("exit", subprocess.CalledProcessError)):
+            with self.subTest(second=second):
+                self.runner.event.reset_mock()
+                steps, error = self.setup_steps("timeout", second)
+                self.assertIsInstance(error, kind)
+                self.assertEqual(steps[-5:], [self.LAUNCH, *self.RESTART, self.LAUNCH])
+                self.runner.event.assert_called_once()
+
+    def test_an_app_that_reported_to_the_fixture_is_not_launched_again(self):
+        self.ready_status["events"] = 1
+        steps, error = self.setup_steps("timeout", None)
+        self.assertIsInstance(error, subprocess.TimeoutExpired)
+        self.assertEqual(steps[-2:], [("fixture", None), self.LAUNCH])
+        self.runner.event.assert_not_called()
+
+    def test_a_hung_android_launch_gets_no_restart(self):
+        self.runner.args.platform = "android"
+        self.runner.device = self.runner.validated_device = "emulator-5554"
+        self.runner.launch.side_effect = subprocess.TimeoutExpired("adb", 120)
+        self.runner.simctl = Mock()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.runner.first_launch({})
+        self.runner.launch.assert_called_once()
+        self.runner.simctl.assert_not_called()
+
+    def test_a_hung_launch_inside_a_case_gets_no_restart(self):
+        self.runner.device = self.runner.validated_device = DEVICE
+        self.runner.launch = module.Runner.launch.__get__(self.runner)
+        for action in ("foreground", "relaunch", "background", "background-cycle"):
+            with self.subTest(action=action):
+                def simctl(command, *args, **kwargs):
+                    if command == "launch":
+                        raise subprocess.TimeoutExpired("simctl", 120)
+                    return ""
+
+                self.runner.simctl = Mock(side_effect=simctl)
+                with patch.object(module.time, "sleep"):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        self.runner.perform(action, {})
+                commands = [call.args[0] for call in self.runner.simctl.call_args_list]
+                self.assertEqual(commands.count("launch"), 1)
+                self.assertFalse({"shutdown", "boot"} & set(commands))
 
     def test_ios_foreground_activates_without_url_prompt_or_process_termination(self):
         self.runner.device = DEVICE
@@ -691,6 +749,72 @@ class NativeRunnerSetup(unittest.TestCase):
                 self.runner.start_fixture()
         self.assertEqual([call.args[0] for call in self.runner.control.call_args_list], ["start", "status"])
         self.runner.launch.assert_not_called()
+
+    def control_timing_out(self, *paths, error=None):
+        """Let the first request to each of `paths` fail, by default unanswered."""
+        waiting = list(paths)
+        answer = self.runner.control.side_effect
+
+        def control(path, body=None):
+            if path in waiting:
+                waiting.remove(path)
+                raise error or TimeoutError("timed out")
+            return answer(path, body)
+
+        self.runner.control.side_effect = control
+
+    def requests(self):
+        return [call.args[0] for call in self.runner.control.call_args_list]
+
+    def test_unanswered_fixture_reads_are_retried_and_start_is_sent_once(self):
+        self.control_timing_out("start", "status", "health")
+        with patch.object(module.time, "sleep"):
+            self.runner.start_fixture()
+        self.assertEqual(self.requests(),
+                         ["start", "status", "status", "health", "health", "bootstrap"])
+
+    def test_a_connection_that_times_out_is_retried_but_an_answer_is_not(self):
+        self.control_timing_out("status", error=urllib.error.URLError(TimeoutError("timed out")))
+        with patch.object(module.time, "sleep"):
+            self.runner.start_fixture()
+        self.assertEqual(self.requests().count("status"), 2)
+        for path in ("start", "status", "health"):
+            for error in (urllib.error.HTTPError("url", 503, "Unavailable", {}, None),
+                          urllib.error.URLError(ConnectionRefusedError())):
+                with self.subTest(path=path, error=error):
+                    self.runner.control.reset_mock()
+                    self.control_timing_out(path, error=error)
+                    with self.assertRaises(urllib.error.URLError):
+                        self.runner.start_fixture()
+                    self.assertEqual(self.requests()[-1], path)
+                    self.assertEqual(self.requests().count(path), 1)
+
+    def test_reads_that_never_answer_end_with_the_startup_budget(self):
+        self.runner.control.side_effect = TimeoutError("timed out")
+        now = [0]
+
+        def clock():
+            now[0] += 100
+            return now[0]
+
+        with patch.object(module.time, "monotonic", side_effect=clock), \
+                patch.object(module.time, "sleep"):
+            with self.assertRaises(TimeoutError):
+                self.runner.start_fixture()
+        self.assertEqual(self.requests().count("start"), 1)
+        self.assertLessEqual(len(self.requests()), 4)
+
+    def test_the_suite_waits_out_a_simulator_restart(self):
+        path = Path(__file__).resolve().parents[1] / "native-acceptance-suite.py"
+        suite_spec = importlib.util.spec_from_file_location("native_suite", path)
+        suite = importlib.util.module_from_spec(suite_spec)
+        suite_spec.loader.exec_module(suite)
+        command = module.SIMULATOR_COMMAND_TIMEOUT_SECONDS
+        self.assertGreaterEqual(suite.SIMULATOR_RESTART_TIMEOUT_SECONDS,
+                                3 * command + module.SIMULATOR_BOOT_TIMEOUT_SECONDS)
+        # The report has to arrive before the suite's ordinary limit ends.
+        self.assertLess(command + module.RESTART_REPORT_TIMEOUT_SECONDS,
+                        suite.NATIVE_BOOT_TIMEOUT_SECONDS)
 
     def test_fixture_wait_outlasts_the_fixtures_own_startup_deadlines(self):
         # A healthy slow start once registered at 103 seconds against a

@@ -19,6 +19,11 @@ import uuid
 APP_ID = "dev.spawnd.acceptance"
 SIMULATOR_BOOT_TIMEOUT_SECONDS = 300
 SIMULATOR_INSTALL_TIMEOUT_SECONDS = 600
+SIMULATOR_COMMAND_TIMEOUT_SECONDS = 120
+# How long the runner tries to tell a slow fixture that it is about to restart
+# the simulator. The suite must hear of it inside its own 180-second boot limit,
+# of which the hung launch has already used SIMULATOR_COMMAND_TIMEOUT_SECONDS.
+RESTART_REPORT_TIMEOUT_SECONDS = 40
 # iOS backgrounds the app by bringing the home screen forward, as Android
 # presses Home. SpringBoard is already running once the simulator has booted.
 # The lane used to launch Settings instead, warmed up once at setup, but that
@@ -50,6 +55,12 @@ def local_origin(value: str) -> str:
     return value.rstrip("/")
 
 
+def timed_out(error: OSError) -> bool:
+    """Whether a fixture request got no answer in time; a refusal is an answer."""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, TimeoutError)
+
+
 class Runner:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -76,6 +87,17 @@ class Runner:
             headers={"X-Acceptance-Token": self.ready["token"], "Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=15) as response:
             return json.load(response)
+
+    def retry_timeouts(self, request, deadline: float):
+        # Only for requests the fixture may safely see twice.
+        while True:
+            try:
+                return request()
+            except OSError as error:
+                if not timed_out(error) or time.monotonic() >= deadline:
+                    raise
+                self.diagnostic({"fixture_request": "timed out, asking again"})
+                time.sleep(0.25)
 
     def redact(self, value: str) -> str:
         for secret in self.secrets:
@@ -133,7 +155,7 @@ class Runner:
     def adb(self, *args: str) -> str:
         return self.command("adb", "-s", self.device, *args)
 
-    def simctl(self, *args: str, timeout: int = 120) -> str:
+    def simctl(self, *args: str, timeout: int = SIMULATOR_COMMAND_TIMEOUT_SECONDS) -> str:
         return self.command("xcrun", "simctl", *args, timeout=timeout)
 
     def require_fixture_identity(self, state: dict) -> None:
@@ -144,10 +166,16 @@ class Runner:
     def start_fixture(self) -> None:
         # Cold compilation, emulator boot and app installation precede the live
         # daemon. Activation happens once; a dead fixture is never restarted.
-        self.control("start", {})
         deadline = time.monotonic() + FIXTURE_START_TIMEOUT_SECONDS
+        try:
+            self.control("start", {})
+        except OSError as error:
+            if not timed_out(error):
+                raise
+            # Never sent again: the status below tells whether it arrived.
+            self.diagnostic({"fixture_start": "request timed out, polling status"})
         while time.monotonic() < deadline:
-            status = self.control("status")
+            status = self.retry_timeouts(lambda: self.control("status"), deadline)
             self.require_fixture_identity(status)
             if status.get("phase") == "failed":
                 raise RuntimeError("Native fixture failed: " + str(status.get("failure_reason")))
@@ -156,7 +184,7 @@ class Runner:
             time.sleep(0.25)
         else:
             raise TimeoutError("Native fixture did not become ready within its startup budget")
-        health = self.control("health")
+        health = self.retry_timeouts(lambda: self.control("health"), deadline)
         self.require_fixture_identity(health)
         if health.get("phase") != "ready" or health.get("ready") is not True:
             raise RuntimeError("Native fixture lost readiness before app launch")
@@ -223,9 +251,43 @@ class Runner:
         self.platform_phase(platform_info, "starting_fixture")
         self.start_fixture()
         self.platform_phase(platform_info, "launching")
-        self.launch()
+        self.first_launch(platform_info)
         self.platform_phase(platform_info, "launched")
         self.event("launch", platform_info)
+
+    def first_launch(self, info: dict) -> None:
+        """Launch the app at setup, restarting a simulator whose launch hangs.
+
+        On starved hosted Macs the first launch has hung for its whole limit
+        with the home screen showing and nothing logged by the app. Only that
+        gets one restart and one more launch. An error from the launch is an
+        answer, and an app that has reported anything to the fixture has run:
+        a second launch keeps its storage and could hide a first-launch fault.
+        """
+        try:
+            self.launch()
+        except subprocess.TimeoutExpired as error:
+            if self.args.platform != "ios" or not self.device or self.device != self.validated_device:
+                raise
+            deadline = time.monotonic() + RESTART_REPORT_TIMEOUT_SECONDS
+            status = self.retry_timeouts(lambda: self.control("status"), deadline)
+            self.require_fixture_identity(status)
+            if status.get("events"):
+                raise
+            reason = self.redact(str(error))
+            # The suite waits longer for the boot and keeps this in its
+            # evidence. Hearing it twice changes nothing.
+            self.retry_timeouts(lambda: self.event("simulator-restart", {"error": reason}), deadline)
+            info["simulator_restarted_after"] = reason
+            self.platform_phase(info, "restarting_simulator")
+            try:
+                self.simctl("shutdown", self.device)
+            except subprocess.CalledProcessError:
+                pass  # Already shut down; if it is not, the boot below fails.
+            self.simctl("boot", self.device)
+            self.simctl("bootstatus", self.device, "-b", timeout=SIMULATOR_BOOT_TIMEOUT_SECONDS)
+            self.platform_phase(info, "launching_after_restart")
+            self.launch()
 
     def launch(self) -> None:
         if self.args.platform == "android":
