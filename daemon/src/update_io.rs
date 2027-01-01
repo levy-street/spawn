@@ -47,7 +47,7 @@ pub(super) fn clean_tree(tree: &str) -> bool {
 
 pub(super) fn join_install_url(server: &Url, path: &str) -> Result<Url, UpdateFailure> {
     if !matches!(server.scheme(), "http" | "https")
-        || !path.starts_with("/api/install/")
+        || !path.starts_with(crate::routes::INSTALL_PREFIX)
         || path.contains(['?', '#', '\\'])
         || Url::parse(path).is_ok()
     {
@@ -60,7 +60,9 @@ pub(super) fn join_install_url(server: &Url, path: &str) -> Result<Url, UpdateFa
     let joined = origin
         .join(path)
         .map_err(|_| UpdateFailure::new(UpdateStage::Download, "invalid_path"))?;
-    if joined.origin() != origin.origin() || !joined.path().starts_with("/api/install/") {
+    if joined.origin() != origin.origin()
+        || !joined.path().starts_with(crate::routes::INSTALL_PREFIX)
+    {
         return Err(UpdateFailure::new(UpdateStage::Download, "invalid_path"));
     }
     Ok(joined)

@@ -11,7 +11,8 @@ mobile/   Expo / React Native app            → mobile/CLAUDE.md
 desktop/  Tauri v2 macOS + Windows companion → desktop/CLAUDE.md
 server/   FastAPI API + websockets + Alembic → server/CLAUDE.md
 daemon/   Rust spawnd + spawn-worker         → daemon/CLAUDE.md
-proto/    cross-runtime golden vectors shared by daemon and web crypto
+proto/    cross-runtime golden vectors shared by daemon and web crypto, and
+          daemon-routes.json, the server routes the daemon calls
 scripts/  deploy, health, smoke, and guard scripts; test-all.sh runs the lot;
           ci/ owns hosted-runner guards and isolated fixtures; retired pool tools remain for recovery;
           native-acceptance/ holds the native acceptance runner and its CI-only tools, outside

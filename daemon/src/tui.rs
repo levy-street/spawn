@@ -797,6 +797,7 @@ pub struct Spinner {
 impl Spinner {
     pub fn start(label: &str) -> Self {
         let active = styled_stderr();
+        SPINNING.store(active, Ordering::Release);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = active.then(|| {
             let stop = Arc::clone(&stop);
@@ -827,6 +828,7 @@ impl Spinner {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        SPINNING.store(false, Ordering::Release);
         if self.active {
             let g = glyphs();
             let glyph = if ok { g.done } else { g.failed };
@@ -847,6 +849,7 @@ impl Spinner {
 
 impl Drop for Spinner {
     fn drop(&mut self) {
+        SPINNING.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -1169,17 +1172,67 @@ fn ioctl_columns() -> Option<usize> {
     crate::platform::terminal_size().map(|(columns, _)| columns as usize)
 }
 
-fn utf8_locale() -> bool {
-    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Ok(value) = std::env::var(name) {
-            if value.is_empty() {
-                continue;
-            }
-            let upper = value.to_ascii_uppercase();
-            return upper.contains("UTF-8") || upper.contains("UTF8");
-        }
+pub fn utf8_locale() -> bool {
+    unicode_output(cfg!(windows), |name| std::env::var(name).ok())
+}
+
+/// A locale decides where one is set. Windows sets none, and its old console
+/// draws boxes for most of these glyphs, with no way to ask it; the terminals
+/// that do have them say who they are.
+fn unicode_output(windows: bool, variable: impl Fn(&str) -> Option<String>) -> bool {
+    let set = |name: &str| variable(name).filter(|value| !value.is_empty());
+    if let Some(locale) = ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().find_map(set) {
+        let upper = locale.to_ascii_uppercase();
+        return upper.contains("UTF-8") || upper.contains("UTF8");
     }
-    true
+    !windows
+        || ["WT_SESSION", "TERM_PROGRAM", "TERM"]
+            .into_iter()
+            .any(|name| set(name).is_some())
+}
+
+/// Prose for stdout: the punctuation this crate writes, spelled in ASCII
+/// where the terminal would draw boxes.
+pub fn console_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if utf8_locale() {
+        text.into()
+    } else {
+        ascii_punctuation(text).into()
+    }
+}
+
+fn ascii_punctuation(text: &str) -> String {
+    text.replace(['\u{2014}', '\u{2013}', '\u{b7}'], "-")
+        .replace('\u{21b3}', "->")
+        .replace('\u{2026}', "...")
+        .replace(['\u{2018}', '\u{2019}'], "'")
+}
+
+/// Where the log goes: stderr as it is, except on a terminal. There a line
+/// first clears the spinner it would otherwise land in the middle of, and its
+/// colours pass through `anstream`, which drops them on a console that would
+/// print the escape codes.
+pub struct LogStderr;
+
+static SPINNING: AtomicBool = AtomicBool::new(false);
+
+impl Write for LogStderr {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !std::io::stderr().is_terminal() {
+            return std::io::stderr().write(bytes);
+        }
+        let mut line = Vec::with_capacity(bytes.len() + 5);
+        if SPINNING.load(Ordering::Acquire) {
+            line.extend_from_slice(b"\r\x1b[2K");
+        }
+        line.extend_from_slice(bytes);
+        anstream::stderr().write_all(&line)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
 }
 
 /// The SPAWN D trident, traced from the alpha channel of
@@ -1211,6 +1264,24 @@ const ASCII_LOGO: &str = r#" ||  ||  ||
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_console_that_cannot_draw_the_glyphs_gets_ascii() {
+        let environment = |set: &'static [(&str, &str)]| {
+            move |name: &str| {
+                set.iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        assert!(!unicode_output(true, environment(&[])));
+        assert!(unicode_output(true, environment(&[("WT_SESSION", "x")])));
+        assert!(unicode_output(false, environment(&[])));
+        assert!(!unicode_output(false, environment(&[("LANG", "C")])));
+        assert!(unicode_output(false, environment(&[("LANG", "C.UTF-8")])));
+        let text = "a \u{2014} b \u{b7} c\n  \u{21b3} fix: server\u{2019}s";
+        assert_eq!(ascii_punctuation(text), "a - b - c\n  -> fix: server's");
+    }
 
     #[test]
     fn plain_step_text_is_the_pre_tui_text_with_only_the_required_prefix() {

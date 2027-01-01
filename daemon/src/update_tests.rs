@@ -1135,3 +1135,18 @@ async fn serve_responses(responses: Vec<Vec<u8>>) -> (Url, tokio::task::JoinHand
     });
     (Url::parse(&format!("http://{address}/")).unwrap(), task)
 }
+
+#[test]
+fn an_update_beside_another_is_not_called_a_failure() {
+    for (pending, says) in [
+        (None, "already running for alice"),
+        (Some(PendingUpdate::OnTrial), "already running for alice"),
+        (Some(PendingUpdate::Unsettled), "restart-it"),
+    ] {
+        let line = cli_busy_line("alice", pending, "restart-it");
+        assert!(line.contains(says), "{line}");
+        // What the server stores and scripts have matched.
+        assert!(line.contains("precondition: busy"), "{line}");
+        assert!(!line.contains("failed"), "{line}");
+    }
+}

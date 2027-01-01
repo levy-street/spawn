@@ -26,15 +26,20 @@ pub fn server_url_for_instance(cli_value: Option<String>, stored: Option<&str>) 
     server_url(cli_value.or_else(|| stored.map(str::to_string)))
 }
 
-/// Returns the daemon config dir, creating it if missing. Defaults to
-/// the platform-local SPAWN D config base; `SPAWN_CONFIG_DIR` overrides it so
-/// multiple daemons (e.g. one per server) can coexist without sharing
+/// Where the daemon config dir is, without creating or checking it. Defaults
+/// to the platform-local SPAWN D config base; `SPAWN_CONFIG_DIR` overrides it
+/// so multiple daemons (e.g. one per server) can coexist without sharing
 /// credentials.
+pub fn config_dir_path() -> Result<PathBuf> {
+    match std::env::var_os("SPAWN_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => crate::platform::default_config_base().context("cannot resolve user config dir"),
+    }
+}
+
+/// Returns the daemon config dir, creating it if missing.
 pub fn config_dir() -> Result<PathBuf> {
-    let dir = match std::env::var_os("SPAWN_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => crate::platform::default_config_base().context("cannot resolve user config dir")?,
-    };
+    let dir = config_dir_path()?;
     #[cfg(unix)]
     {
         let existed = dir.exists();
@@ -68,23 +73,6 @@ pub fn window_homes_dir() -> Result<PathBuf> {
 /// `<session id>.json` per window (`host_conv::ConversationMemory`).
 pub fn conversation_notes_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("conversations"))
-}
-
-/// Build the websocket URL for `/ws/daemon` from the server URL.
-pub fn ws_url(server: &Url) -> Result<Url> {
-    let mut ws = server.clone();
-    let scheme = match server.scheme() {
-        "https" => "wss",
-        "http" => "ws",
-        other => anyhow::bail!("unsupported server scheme {other:?}"),
-    };
-    ws.set_scheme(scheme)
-        .map_err(|_| anyhow::anyhow!("could not set ws scheme"))?;
-    // Append /ws/daemon to whatever base path the server URL has.
-    let mut path = ws.path().trim_end_matches('/').to_string();
-    path.push_str("/ws/daemon");
-    ws.set_path(&path);
-    Ok(ws)
 }
 
 /// Build a REST URL by joining `path` (which begins with `/`) onto the

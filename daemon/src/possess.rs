@@ -717,7 +717,7 @@ pub(crate) fn forget_release_selection(dir: &Path) {
 /// A daemon revokes its own host registration. 401/404 are treated as success
 /// (the registration is already gone).
 async fn deregister_self(server: &Url, token: &str) -> Result<()> {
-    let url = config::api_url(server, "/api/hosts/self")?;
+    let url = config::api_url(server, crate::routes::HOST_SELF)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
@@ -795,7 +795,16 @@ fn staging_token() -> Result<String> {
 fn relogin_hint(server: &Url, dir: &Path) -> String {
     format!(
         "spawn: need an approval link for a new browser or device? run:\n\
-         spawn:   spawnd login --no-run --server \"{server}\" --config-dir \"{}\"",
+         spawn:   {}",
+        login_command(server, dir)
+    )
+}
+
+/// The sign-in command for one instance, server and directory baked in. Every
+/// message that sends a person to sign in again prints this one.
+pub(crate) fn login_command(server: &Url, dir: &Path) -> String {
+    format!(
+        "spawnd login --no-run --server \"{server}\" --config-dir \"{}\"",
         dir.display()
     )
 }

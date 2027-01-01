@@ -95,7 +95,7 @@ pub async fn run_with_ui(
         .build()?;
 
     // 1. start
-    let start_url = config::api_url(&server, "/api/auth/device/start")?;
+    let start_url = config::api_url(&server, crate::routes::DEVICE_START)?;
     let start_req = DeviceStartRequest {
         host_name: &host_name,
         os: &os,
@@ -120,7 +120,7 @@ pub async fn run_with_ui(
     // private seed stays inside creds; only the fixed-width signature leaves.
     let possession_signature =
         creds::sign_host_pair_possession(&stored, &start.device_code, &start.approval_nonce)?;
-    let possession_url = config::api_url(&server, "/api/auth/device/possession")?;
+    let possession_url = config::api_url(&server, crate::routes::DEVICE_POSSESSION)?;
     let possession_response = client
         .post(possession_url.as_str())
         .json(&DevicePossessionRequest {
@@ -199,7 +199,7 @@ pub async fn run_with_ui(
     ui.status(&waiting_status(0, start.expires_in));
 
     // 2. poll
-    let poll_url = config::api_url(&server, "/api/auth/device/poll")?;
+    let poll_url = config::api_url(&server, crate::routes::DEVICE_POLL)?;
     let mut interval = Duration::from_secs(start.interval.max(1));
     let started_waiting = tokio::time::Instant::now();
     let poll_body = DevicePollRequest {
@@ -684,17 +684,14 @@ fn server_origin(server: &url::Url) -> String {
 }
 
 fn connect_error(server: &url::Url, error: &reqwest::Error) -> anyhow::Error {
-    let rendered = error.to_string().to_ascii_lowercase();
     let origin = server_origin(server);
     let host = server.host_str().unwrap_or("the server");
-    if rendered.contains("dns") || rendered.contains("resolve") {
-        user_error(format!("Can't find {host}. Check the server address — spawnd status shows what this machine uses."))
-    } else if rendered.contains("certificate") || rendered.contains("tls") {
-        user_error(format!("Secure connection to {origin} failed. If this machine's clock is wrong, fix that first (spawnd doctor checks it)."))
-    } else {
-        user_error(format!(
+    match crate::routes::transport_failure(error) {
+        crate::routes::Transport::Dns => user_error(format!("Can't find {host}. Check the server address — spawnd status shows what this machine uses.")),
+        crate::routes::Transport::Tls => user_error(format!("Secure connection to {origin} failed. If this machine's clock is wrong, fix that first (spawnd doctor checks it).")),
+        crate::routes::Transport::Silent => user_error(format!(
             "{origin} didn't answer. Is the machine online? A firewall or VPN may be blocking it."
-        ))
+        )),
     }
 }
 

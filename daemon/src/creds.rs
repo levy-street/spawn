@@ -1183,6 +1183,16 @@ fn with_credential_lock_at<T>(path: &Path, operation: impl FnOnce() -> Result<T>
     CREDENTIAL_FILE.lock(path, operation)
 }
 
+/// Whether the credential directory and file meet the rules `load` holds them
+/// to. `doctor` names a breach by these same rules.
+pub(crate) fn check_storage(dir: &Path) -> Result<()> {
+    validate_credential_directory(dir)?;
+    if let Some(mut raw) = read_credentials_file(&dir.join("credentials.json"))? {
+        raw.zeroize();
+    }
+    Ok(())
+}
+
 /// Load one complete credential generation. Backend records are never overlaid:
 /// reconciliation selects an entire versioned record, so tokens, host metadata,
 /// private identity, and browser pins cannot come from different commits.

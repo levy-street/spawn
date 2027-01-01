@@ -44,6 +44,10 @@ tests/          pytest; test_<module>.py mirrors the module it covers
 
 - A new endpoint: the matching `routes/<area>.py` (or a new one), request and
   response shapes in `schemas.py`, tests in `tests/test_<area>.py`.
+- A route in `proto/daemon-routes.json` is called by installed daemons, which
+  outlive a deploy: `tests/test_daemon_routes.py` fails when one is renamed or
+  dropped. So is the `invalid_frame` answer to a frame before `register`:
+  `spawnd doctor` reads it as "this token is accepted".
 - Hosted daemon installers are rendered by `routes/install.py` at `/install.sh`
   and `/install.ps1`. Prebuilt API paths stay extensionless; canonical Windows
   files and download filenames keep `.exe` (`spawnd.exe`,

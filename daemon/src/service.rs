@@ -431,13 +431,12 @@ fn launchd_uninstall(config_dir: &Path) -> Result<()> {
 /// command runs from the store, else this executable. For diagnostics that
 /// must not publish as a side effect of looking.
 pub fn expected_launch_bin(config_dir: &Path) -> Option<PathBuf> {
-    match crate::install::provenance() {
-        crate::install::Provenance::Unmanaged => current_bin().ok(),
-        _ => {
-            let layout = crate::install::layout_for_instance(config_dir).ok()?;
-            Some(crate::install::launch_path(&layout, config_dir))
-        }
+    let layout = crate::install::layout_for_instance(config_dir).ok()?;
+    let selected = crate::install::selected(&layout, config_dir).is_ok_and(|one| one.is_some());
+    if !selected && *crate::install::provenance() == crate::install::Provenance::Unmanaged {
+        return current_bin().ok();
     }
+    Some(crate::install::launch_path(&layout, config_dir))
 }
 
 /// Point an *existing* service definition at the instance's constant launch
@@ -857,10 +856,12 @@ pub fn status(config_dir: &Path) -> ServiceStatus {
         let uid = nix::unistd::Uid::effective().as_raw();
         let running = Command::new("launchctl")
             .args(["print", &format!("gui/{uid}/{label}")])
-            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && launchd_job_runs(&String::from_utf8_lossy(&output.stdout))
+            });
         return ServiceStatus {
             installed,
             running,
@@ -909,14 +910,92 @@ pub fn status(config_dir: &Path) -> ServiceStatus {
     }
 }
 
+/// `launchctl print` succeeds for a job that is merely loaded, so its `state`
+/// decides. A launchctl that prints none is taken at its exit status.
+fn launchd_job_runs(print: &str) -> bool {
+    let mut states = print
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("state = "));
+    match states.next() {
+        Some(state) => state.trim() == "running",
+        None => true,
+    }
+}
+
+/// Whether this shell can ask the service manager anything. `systemctl
+/// --user` needs the user's session bus, which `sudo` and some remote shells
+/// do not have; every unit looks stopped from there.
+pub fn manager_answers() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("systemctl")
+            .args(["--user", "show", "--property=Version"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// The command that restarts an installed service's daemon. `spawnd
+/// reconnect` is not it: a live daemon only redials the server on that. One
+/// line, because the person may be typing it in a SPAWN D terminal this
+/// daemon serves.
+pub fn restart_command(config_dir: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        format!("systemctl --user restart {}", systemd_unit_name(config_dir))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "launchctl kickstart -k gui/{}/{}",
+            effective_user_id(),
+            launchd_label(config_dir)
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let dir = config_dir.display();
+        format!("spawnd --config-dir \"{dir}\" disconnect; spawnd --config-dir \"{dir}\" reconnect")
+    }
+}
+
+/// The command that starts a stopped daemon, or `None` where `spawnd
+/// reconnect` does it: that installs a missing service and starts a stopped
+/// one, except a stopped Windows task, which it refuses to start blind.
+pub fn start_command(config_dir: &Path, installed: bool) -> Option<String> {
+    #[cfg(windows)]
+    {
+        (installed && preferred_mode(config_dir) == ServiceMode::Task).then(|| {
+            format!(
+                "schtasks /Run /TN \"{}\"",
+                windows_task::task_name(config_dir)
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (config_dir, installed);
+        None
+    }
+}
+
 pub fn user_linger_enabled() -> Option<bool> {
     // Each cfg block is the whole body on its platform, so neither needs a
     // `return`; clippy 1.97 flags one as needless.
     #[cfg(target_os = "linux")]
     {
         let user = std::env::var("USER").ok()?;
-        let output = Command::new("loginctl")
-            .args(["show-user", &user, "-p", "Linger", "--value"])
+        // A logind that does not answer holds `loginctl` for 25 seconds.
+        let output = Command::new("timeout")
+            .args(["3", "loginctl", "show-user", &user, "-p", "Linger"])
+            .arg("--value")
+            .stderr(std::process::Stdio::null())
             .output()
             .ok()?;
         output
@@ -1290,6 +1369,15 @@ mod tests {
         // number here would lower it.
         assert!(unit.contains("LimitNOFILE=65536:infinity"));
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn a_loaded_launchd_job_is_not_a_running_one() {
+        assert!(launchd_job_runs(
+            "gui/501/x = {\n\tstate = running\n\tpid = 7\n}"
+        ));
+        assert!(!launchd_job_runs("gui/501/x = {\n\tstate = not running\n}"));
+        assert!(launchd_job_runs(""));
     }
 
     #[test]

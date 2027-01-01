@@ -776,7 +776,7 @@
     },
     {
       "file": "src/update.rs",
-      "line": 487,
+      "line": 493,
       "field": "path",
       "source": "tracing::warn!(\n            stage = \"precondition\",\n            path = %path.display(),\n            \"downgrade consent has expired; touch the file again to re-arm it\"\n        )",
       "why": "Local downgrade-consent file path."

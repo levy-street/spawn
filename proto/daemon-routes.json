@@ -1,0 +1,18 @@
+[
+  { "method": "WEBSOCKET", "path": "/ws/daemon" },
+  { "method": "GET", "path": "/healthz" },
+  { "method": "GET", "path": "/api/release" },
+  { "method": "POST", "path": "/api/auth/device/start" },
+  { "method": "POST", "path": "/api/auth/device/possession" },
+  { "method": "POST", "path": "/api/auth/device/poll" },
+  { "method": "DELETE", "path": "/api/hosts/self" },
+  { "method": "GET", "path": "/api/install/manifest.json" },
+  { "method": "GET", "path": "/api/install/manifest.json.sig" },
+  { "method": "GET", "path": "/api/install/spawnd/{target}" },
+  { "method": "GET", "path": "/api/install/spawnd/{target}/{variant}" },
+  { "method": "GET", "path": "/api/install/spawn-worker/{target}" },
+  { "method": "GET", "path": "/api/install/spawn-worker/{target}/{variant}" },
+  { "method": "GET", "path": "/install.sh" },
+  { "method": "GET", "path": "/install.ps1" },
+  { "method": "POST", "path": "/api/support-log/uploads/{request_id}" }
+]

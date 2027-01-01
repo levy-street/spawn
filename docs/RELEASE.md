@@ -520,6 +520,12 @@ The repeatable local updater proof has three CI scripts, all run by
   that `status` and `doctor` run from the release build describe the
   diagnostics instance as what it is; and that each instance updates on its
   own with the other's release and sessions intact.
+- `scripts/test-doctor.sh` holds `spawnd doctor` to a real daemon and server:
+  a healthy host gets no failure and no warning, and a stopped daemon, a
+  server that is down and a revoked host are each reported as that and
+  nothing else. `server/tests/test_daemon_routes.py` fails when a route in
+  `proto/daemon-routes.json` is no longer served; installed daemons outlive a
+  deploy, so a route leaves that list only after the daemons that call it.
 
 Before every release that changes `daemon/`, run the previous/new compatibility
 matrix with the commit currently deployed to production supplied explicitly:
@@ -1527,7 +1533,7 @@ A host now keeps releases the way a package manager would:
   what the service manager will actually start. The command's own build is
   shown once, as `cli_version`. The 2026-09-09 state — a diagnostics daemon
   refusing sessions while a standard `spawnd status` said "up to date" — now
-  reads `pair MISMATCH — new sessions are refused; restart: spawnd reconnect`
+  reads `pair MISMATCH — new sessions are refused; restart: systemctl --user restart spawn-<tag>.service`
   and `doctor` fails the `worker binary` check with the same remedy.
 
 Two variants under one OS user are two instances with two pointers; see "The
@@ -1738,7 +1744,7 @@ diagnostics daemon that still launches from a hand-placed pair — dream's
 `ExecStart` — adopts that pair into the store on its first start with this
 build and rewrites the unit file, but the drop-in keeps winning until it is
 removed; `spawnd doctor` names the drop-in and the fix (remove it, `systemctl
---user daemon-reload`, `spawnd reconnect`). Until then the instance restarts
+--user daemon-reload`, restart the unit). Until then the instance restarts
 onto whatever the drop-in's path holds, not the release it is pointed at.
 
 **What happens without it.** A diagnostics daemon whose release carries no
