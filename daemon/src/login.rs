@@ -1618,7 +1618,8 @@ mod tests {
             .find(|r| r.contains("SHA256:zzz"))
             .expect("the fingerprint is on some row");
         // Nothing else shares the row it is on.
-        let content = row.trim_matches(|c| c == '│' || c == ' ');
+        // The border is ASCII where the console may not draw the other one.
+        let content = row.trim_matches(['│', '|', ' ']);
         assert_eq!(content, "SHA256:zzz", "fingerprint shares its row: {row:?}");
     }
 
