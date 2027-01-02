@@ -572,10 +572,13 @@ async def _start(client, token: str | None = None, **params: str) -> str:
 
 
 async def _callback(client, state: str) -> httpx.Response:
+    """Signs out afterwards but stays the browser that started the other flows."""
+    flows = {name: value for name, value in client.cookies.items() if name != "spawn_session"}
     response = await client.get(
         "/api/auth/oauth/google/callback", params={"state": state, "code": "provider-code"}
     )
     client.cookies.clear()
+    client.cookies.update(flows)
     return response
 
 
@@ -612,7 +615,7 @@ async def test_a_provider_link_ends_with_the_session_that_started_it(
     await _put_back(row)
     late = await _callback(client, state)
     assert late.status_code == 401
-    assert "set-cookie" not in late.headers
+    assert "spawn_session" not in late.headers.get("set-cookie", "")
     assert await _rows(AuthIdentity) == []
 
     assert (await _callback(client, other)).status_code == 302

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -267,6 +268,7 @@ async def test_provider_callback_rejects_unverified_email_and_state_replay(
 
     monkeypatch.setattr(auth_providers, "_exchange_provider_code", fake_exchange)
     state = await _provider_state(client, "google")
+    flow_cookie = dict(client.cookies)
     rejected = await client.get(
         "/api/auth/oauth/google/callback",
         params={"state": state, "code": "provider-code"},
@@ -276,6 +278,7 @@ async def test_provider_callback_rejects_unverified_email_and_state_replay(
     assert rejected.json()["detail"] == "Google did not return a verified email"
     assert await _identity_count() == 0
 
+    client.cookies.update(flow_cookie)
     replay = await client.get(
         "/api/auth/oauth/google/callback",
         params={"state": state, "code": "provider-code"},
@@ -518,3 +521,190 @@ async def test_google_still_needs_email_verified_and_ignores_the_microsoft_claim
     for claims in ({}, {"email_verified": False}, {"xms_edov": True}):
         with pytest.raises(auth_providers.ProviderAuthError):
             await _profile("google", email="person@example.com", **claims)
+
+
+NOT_THIS_BROWSER = (
+    "this sign-in was not started in this browser, or it took too long; "
+    "go back to SPAWN D and start sign-in again"
+)
+SEND = {"google": "GET", "apple": "POST"}
+
+
+@pytest.fixture
+def provider_calls(configured_providers, monkeypatch):
+    """Google and Apple on https, answering as one account; the codes they were asked about."""
+    monkeypatch.setenv("SPAWN_PUBLIC_URL", "https://localhost")
+    monkeypatch.setattr(auth_providers, "apple_is_configured", lambda _settings: True)
+    monkeypatch.setattr(auth_providers, "apple_client_secret", lambda _settings: "apple-secret")
+    monkeypatch.setenv("SPAWN_APPLE_CLIENT_ID", "apple-client")
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    calls: list[str] = []
+
+    async def exchange(*, config, code):
+        calls.append(code)
+        return ProviderProfile(config.definition.id, "sub", "person@example.com", True)
+
+    monkeypatch.setattr(auth_providers, "_exchange_provider_code", exchange)
+    return calls
+
+
+@pytest.fixture
+async def browsers(app):
+    """Two browsers, each with its own cookies."""
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://localhost"
+        ) as one,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://localhost"
+        ) as other,
+    ):
+        yield one, other
+
+
+async def _begin(browser, provider: str = "google", **params: str) -> tuple[str, httpx.Response]:
+    response = await browser.get(f"/api/auth/oauth/{provider}/start", params=params)
+    assert response.status_code == 302, response.text
+    return httpx.URL(response.headers["location"]).params["state"], response
+
+
+async def _finish(browser, state: str, provider: str = "google", code: str = "code"):
+    values = {"state": state, "code": code}
+    url = f"/api/auth/oauth/{provider}/callback"
+    if SEND[provider] == "POST":
+        return await browser.post(url, data=values)
+    return await browser.get(url, params=values)
+
+
+def _flow_cookies(browser) -> list[str]:
+    return [name for name in browser.cookies if name.startswith("spawn_oauth_")]
+
+
+@pytest.mark.parametrize("provider", ["google", "apple"])
+@pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize("native", [True, False])
+async def test_a_flow_finishes_only_in_the_browser_that_started_it(
+    browsers, provider_calls, provider, signed_in, native
+):
+    one, other = browsers
+    if signed_in:
+        signup = await one.post(
+            "/api/auth/signup", json={"email": "starter@example.com", "password": "passpasspass"}
+        )
+        assert signup.status_code == 200, signup.text
+    params = {"redirect_uri": "spawn://auth/oauth"} if native else {}
+    state, _ = await _begin(one, provider, **params)
+    # A flow of its own does not help it.
+    await _begin(other, provider, **params)
+
+    refused = await _finish(other, state, provider)
+    assert refused.status_code == 400
+    assert refused.json()["detail"] == NOT_THIS_BROWSER
+    assert "set-cookie" not in refused.headers
+    assert provider_calls == []
+    assert await _identity_count() == 0
+
+    # The refusal left the flow to the browser it belongs to.
+    done = await _finish(one, state, provider)
+    assert done.status_code == 302, done.text
+    assert await _identity_count() == 1
+    assert _flow_cookies(one) == []
+    if native:
+        assert done.headers["location"].startswith("spawn://auth/oauth?code=")
+    else:
+        me = (await one.get("/api/me")).json()["user"]["email"]
+        assert me == ("starter@example.com" if signed_in else "person@example.com")
+
+
+async def test_flows_side_by_side_in_one_browser_all_finish(browsers, provider_calls):
+    browser, _ = browsers
+    first, _ = await _begin(browser)
+    second, _ = await _begin(browser)
+    assert (await _finish(browser, second)).status_code == 302
+    assert (await _finish(browser, first)).status_code == 302
+    assert _flow_cookies(browser) == []
+
+
+async def test_only_the_newest_flows_are_kept(browsers, provider_calls, monkeypatch):
+    browser, _ = browsers
+    clock = auth_providers._now()
+    states = []
+    for second in range(auth_providers._MAX_FLOW_COOKIES + 2):
+        now = clock + timedelta(seconds=second)
+        monkeypatch.setattr(auth_providers, "_now", lambda now=now: now)
+        states.append((await _begin(browser))[0])
+    assert len(_flow_cookies(browser)) == auth_providers._MAX_FLOW_COOKIES
+    assert [(await _finish(browser, state)).status_code for state in states] == (
+        [400] * 2 + [302] * auth_providers._MAX_FLOW_COOKIES
+    )
+
+
+@pytest.mark.parametrize("value", [None, "", "altered", "\u00e9"])
+async def test_a_missing_or_altered_flow_cookie_is_refused(browsers, provider_calls, value):
+    browser, other = browsers
+    state, _ = await _begin(browser)
+    (name,) = _flow_cookies(browser)
+    headers = {} if value is None else {"Cookie": f"{name}={value}".encode("latin-1")}
+    refused = await other.get(
+        "/api/auth/oauth/google/callback", params={"state": state, "code": "c"}, headers=headers
+    )
+    assert refused.status_code == 400
+    assert refused.json()["detail"] == NOT_THIS_BROWSER
+    assert provider_calls == []
+
+
+async def test_a_state_without_a_binding_is_refused(browsers, provider_calls):
+    """Flows from before the binding, and states nobody issued."""
+    for state in ("x" * 43, "x" * 43 + ".0", ".0", "\u00e9"):
+        refused = await _finish(browsers[0], state)
+        assert refused.status_code == 400
+        assert refused.json()["detail"] == NOT_THIS_BROWSER
+
+
+async def test_an_expired_state_is_refused_with_its_cookie(browsers, provider_calls, monkeypatch):
+    browser, _ = browsers
+    state, _ = await _begin(browser)
+    later = auth_providers._now() + timedelta(minutes=11)
+    monkeypatch.setattr(auth_providers, "_now", lambda: later)
+    refused = await _finish(browser, state)
+    assert refused.status_code == 400
+    assert refused.json()["detail"] == "auth state expired"
+    assert provider_calls == []
+    assert _flow_cookies(browser) == []
+
+
+async def test_a_provider_error_leaves_the_flow_to_be_tried_again(browsers, provider_calls):
+    browser, _ = browsers
+    state, _ = await _begin(browser)
+    denied = await browser.get(
+        "/api/auth/oauth/google/callback", params={"state": state, "error": "access_denied"}
+    )
+    assert denied.status_code == 400
+    assert (await _finish(browser, state)).status_code == 302
+
+
+@pytest.mark.parametrize(
+    ("provider", "public_url", "expected"),
+    [
+        ("google", "https://localhost", {"SameSite=lax", "Secure"}),
+        ("google", "http://localhost", {"SameSite=lax"}),
+        ("apple", "https://localhost", {"SameSite=none", "Secure"}),
+        ("apple", "http://localhost", {"SameSite=none", "Secure"}),
+    ],
+)
+async def test_flow_cookie_attributes(
+    browsers, provider_calls, monkeypatch, provider, public_url, expected
+):
+    monkeypatch.setenv("SPAWN_PUBLIC_URL", public_url)
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    state, started = await _begin(browsers[0], provider)
+    (header,) = started.headers.get_list("set-cookie")
+    pair, *attributes = header.split("; ")
+    assert set(attributes) == expected | {
+        "HttpOnly",
+        "Max-Age=600",
+        f"Path=/api/auth/oauth/{provider}",
+    }
+    # The address bar carries the state, so it must not give the secret away.
+    assert pair.partition("=")[2] not in started.headers["location"]
+    assert pair.partition("=")[2] not in state
