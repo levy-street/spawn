@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -125,6 +125,22 @@ async def test_removing_one_ends_every_session_but_the_callers(client):
     fresh = removed.json()["access_token"]
     assert await _signed_in(client, fresh)
     assert (await _remove(client, fresh, first)).status_code == 404
+
+
+async def test_a_token_due_for_renewal_does_not_replace_the_new_session(client, monkeypatch):
+    user_id, _ = await _signup(client, "due@example.com")
+    identity_id = await _link(user_id, "google", "due@example.com")
+    now = datetime.now(UTC)
+    monkeypatch.setattr(auth, "_now", lambda: now - timedelta(days=16))
+    due = auth.issue_session_token(user_id)
+    monkeypatch.setattr(auth, "_now", lambda: now)
+
+    removed = await _remove(client, due, identity_id, password=PASSWORD)
+    assert removed.status_code == 200, removed.text
+    (cookie,) = removed.headers.get_list("set-cookie")
+    token = cookie.split("spawn_session=", 1)[1].split(";", 1)[0]
+    assert token == removed.json()["access_token"]
+    assert await _signed_in(client, token)
 
 
 async def test_somebody_elses_is_not_found_and_changes_nothing(client):
@@ -309,12 +325,20 @@ async def test_a_returning_sign_in_overtaken_after_its_link_was_read_gets_nothin
     assert await _links() == ({("google", google["email"])} if kept else set())
 
 
+@pytest.mark.parametrize("verified", [True, False])
 async def test_a_first_sign_in_overtaken_after_its_account_was_read_gets_nothing(
-    file_sqlite_client, google, monkeypatch
+    file_sqlite_client, google, monkeypatch, verified
 ):
     client = file_sqlite_client
     google["email"] = "by-email@example.com"
     user_id, token = await _signup(client, "by-email@example.com")
+    if not verified:
+        # Then the sign-in was about to retire the password.
+        async with get_sessionmaker()() as session:
+            await session.execute(
+                update(User).where(User.id == user_id).values(email_verified_at=None)
+            )
+            await session.commit()
     pending = _once_after_reading(
         monkeypatch, {User}, _ending(client, "reset", user_id, token)
     )
@@ -323,6 +347,8 @@ async def test_a_first_sign_in_overtaken_after_its_account_was_read_gets_nothing
     assert late.status_code == 401
     assert "set-cookie" not in late.headers
     assert await _links() == set()
+    login = {"email": "by-email@example.com", "password": NEW_PASSWORD}
+    assert (await client.post("/api/auth/login", json=login)).status_code == 200
 
 
 @pytest.mark.parametrize("already_linked", [True, False])

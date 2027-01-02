@@ -41,7 +41,7 @@ import {
   WaitlistJoinRequestSchema,
 } from "@/data/api/schemas/auth";
 import { clearChatTitles } from "@/data/stores/chat-titles";
-import { unregisterForPushNotifications } from "@/lib/push";
+import { suspendPushRegistration, unregisterForPushNotifications } from "@/lib/push";
 
 export function healthCheck(): Promise<HealthzResponse> {
   return api("/healthz", { auth: false, schema: HealthzResponseSchema });
@@ -83,6 +83,8 @@ export function logIn(body: LoginRequest): Promise<TokenResponse> {
 
 export async function logOut(): Promise<void> {
   const credentials = await authToken.snapshot();
+  // Any answer below may renew the session, which would register this phone again.
+  const resumePushRegistration = suspendPushRegistration(credentials);
   try {
     // Before the token goes: the call needs this session to authorize, and a
     // handset that keeps its registration would go on showing the previous
@@ -93,7 +95,11 @@ export async function logOut(): Promise<void> {
     // Chat names are this account's conversations; whoever signs in next on
     // this phone has no business seeing them.
     clearChatTitles();
-    await authToken.clearIfCurrent(credentials, "identity");
+    try {
+      await authToken.clearIfCurrent(credentials, "identity");
+    } finally {
+      resumePushRegistration();
+    }
   }
 }
 

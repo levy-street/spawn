@@ -167,7 +167,10 @@ test("an old anonymous login response cannot resurrect after logout", async () =
   await expect(authToken.get()).resolves.toBeNull();
 });
 
-jest.mock("@/lib/push", () => ({ unregisterForPushNotifications: jest.fn() }));
+jest.mock("@/lib/push", () => ({
+  suspendPushRegistration: () => () => undefined,
+  unregisterForPushNotifications: jest.fn(),
+}));
 
 test("logout clears its same-account token after unregister renews it", async () => {
   const { logOut } =

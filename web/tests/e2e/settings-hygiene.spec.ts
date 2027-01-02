@@ -39,7 +39,7 @@ const LINKED = [
     id: "00000000-0000-4000-8000-0000000000a1",
     provider: "google",
     name: "Google",
-    email: "tester@example.com",
+    email: "Tester@Example.com",
     created_at: "2026-05-24T12:00:00Z",
     last_login_at: "2026-06-01T12:00:00Z",
   },
@@ -60,18 +60,25 @@ test("Settings removes linked sign-ins, and the last one with the password", asy
   await expect(section.getByRole("listitem")).toHaveCount(2);
   await expect(section).toContainText("last used");
 
-  const confirmed = async (name: string) => {
+  const ownAddress = "It uses this account's own email address";
+  const confirmed = async (name: string, own: boolean) => {
     await section.getByRole("button", { name: `Remove ${name}` }).click();
     const dialog = page.getByRole("dialog", { name: `Remove ${name.split(" ")[0]} sign-in?` });
     await expect(dialog).toContainText("This one stays signed in.");
+    if (own) {
+      await expect(dialog).toContainText(ownAddress);
+      await expect(dialog).toContainText("signing in with Google can link it again.");
+    } else {
+      await expect(dialog).not.toContainText(ownAddress);
+    }
     await dialog.getByRole("button", { name: "Remove", exact: true }).click();
   };
-  await confirmed("GitHub someone@example.org");
+  await confirmed("GitHub someone@example.org", false);
   await expect(page.getByText("GitHub sign-in removed.")).toBeVisible();
   await expect(section.getByRole("listitem")).toHaveCount(1);
   await expect(section.getByLabel("Account password")).toHaveCount(0);
 
-  await confirmed("Google tester@example.com");
+  await confirmed("Google Tester@Example.com", true);
   const submit = section.getByRole("button", { name: "Remove Google sign-in" });
   await expect(section).toContainText("set one with a password reset");
   await section.getByLabel("Account password").fill("wrong");

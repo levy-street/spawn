@@ -16,8 +16,22 @@ function usage(row: LinkedSignIn): string {
     : `${added} · last used ${new Date(row.last_login_at).toLocaleDateString()}`;
 }
 
+function removalWarning(row: LinkedSignIn, accountEmail: string): string {
+  const ownAddress =
+    row.email.toLowerCase() === accountEmail.toLowerCase()
+      ? ` It uses this account's own email address, so removing it does not keep it out: signing in with ${row.name} can link it again.`
+      : "";
+  return `${row.email} will be unlinked from this account.${ownAddress} Every other browser and phone signed in to this account will be signed out. This one stays signed in.`;
+}
+
 /** Provider accounts that can sign in to this one, each with a way to end that. */
-export function LinkedSignIns({ accountId }: { accountId: string }) {
+export function LinkedSignIns({
+  accountId,
+  accountEmail,
+}: {
+  accountId: string;
+  accountEmail: string;
+}) {
   const queryClient = useQueryClient();
   const queryKey = ["linked-sign-ins", accountId];
   const linked = useQuery({
@@ -66,7 +80,7 @@ export function LinkedSignIns({ accountId }: { accountId: string }) {
     stopAsking();
     const accepted = await confirmAction({
       title: `Remove ${row.name} sign-in?`,
-      body: `${row.email} will be unlinked from this account. Every other browser and phone signed in to this account will be signed out. This one stays signed in.`,
+      body: removalWarning(row, accountEmail),
       confirmLabel: "Remove",
       cancelLabel: "Cancel",
       destructive: true,

@@ -529,7 +529,8 @@ def _is_the_mailbox_owners(identity: AuthIdentity, user: User) -> bool:
     """Whether a linked sign-in belongs to whoever just proved the address.
 
     Not for Microsoft: links from before its addresses needed proof are stored
-    as verified too. Where there is proof, the next sign-in links it again.
+    as verified too. Linking again takes that proof, which Microsoft may not
+    send, so for some people the removal is final.
     """
     return identity.provider != "microsoft" and _proves_address(identity, user)
 
@@ -601,6 +602,15 @@ async def _user_for_profile(
     # Reaching here means there is no identity on file, so this is a first
     # sign-in and an email is the only thing that can name the account.
     if not profile.email:
+        if profile.provider == "microsoft":
+            # It may have sent one; `_oidc_profile` drops it without proof.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "this Microsoft account is not linked to SPAWN D, and Microsoft did not "
+                    "confirm its email address, so it cannot be linked; sign in another way"
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(

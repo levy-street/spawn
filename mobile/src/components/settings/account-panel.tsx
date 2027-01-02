@@ -159,7 +159,9 @@ export function AccountPanel(): React.JSX.Element {
         </Button>
       )}
 
-      {user && <LinkedSignIns key={`sign-ins-${user.id}`} accountId={user.id} />}
+      {user && (
+        <LinkedSignIns key={`sign-ins-${user.id}`} accountId={user.id} accountEmail={user.email} />
+      )}
 
       {user && <AppLinkCode key={`identity-${user.id}`} />}
 

@@ -31,7 +31,7 @@ function show() {
         insets: { top: 0, right: 0, bottom: 0, left: 0 },
       }}
     >
-      <LinkedSignIns accountId="account-1" />
+      <LinkedSignIns accountId="account-1" accountEmail="owner@example.com" />
     </SafeAreaProvider>,
   );
 }
@@ -67,6 +67,25 @@ test("lists each one and removes it after a confirmation", async () => {
   expect(mockToast.success).toHaveBeenCalledWith("Google sign-in removed.", {
     detail: "Other devices were signed out.",
   });
+});
+
+test("says that one on the account's own address can come back", async () => {
+  const own =
+    /It uses this account's own email address.*signing in with Google can link it again\./;
+  const other = await show();
+  await fireEvent.press(
+    await other.findByRole("button", { name: "Remove Google someone@example.org" }),
+  );
+  expect(other.getByText(/This one stays signed in\./)).toBeOnTheScreen();
+  expect(other.queryByText(own)).toBeNull();
+  await other.unmount();
+
+  jest.mocked(listLinkedSignIns).mockResolvedValue([{ ...GOOGLE, email: "Owner@Example.com" }]);
+  const screen = await show();
+  await fireEvent.press(
+    await screen.findByRole("button", { name: "Remove Google Owner@Example.com" }),
+  );
+  expect(screen.getByText(own)).toBeOnTheScreen();
 });
 
 test("asks for the password only when the server needs it", async () => {

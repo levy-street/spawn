@@ -113,6 +113,18 @@ class TestAnUnverifiedAddress:
         assert user.email_verified_at is None
 
 
+    @pytest.mark.parametrize("provider", ["microsoft", "apple"])
+    async def test_a_first_sign_in_without_one_is_refused_in_the_providers_terms(
+        self, app, provider
+    ):
+        with pytest.raises(HTTPException) as refused:
+            await _link(_profile("", verified=False, provider=provider))
+        assert refused.value.status_code == 400
+        microsoft = provider == "microsoft"
+        assert ("Microsoft did not confirm" in refused.value.detail) is microsoft
+        assert ("revoke the app" in refused.value.detail) is not microsoft
+
+
 class TestAnotherAddress:
     async def test_linking_one_does_not_verify_the_accounts_own(self, app):
         user_id = await _account("mine@example.com")

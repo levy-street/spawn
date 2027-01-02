@@ -215,7 +215,8 @@ For the manual local setup above, the Google callback is
 A first Microsoft sign-in needs proof that the address is verified: an `xms_edov` claim, or a true
 `email_verified`. An `email` on its own is not accepted. As far as we know Microsoft sends `xms_edov`
 only in the ID token, while SPAWN D reads the userinfo endpoint, so new Microsoft users are refused
-until the ID token is read. Someone who linked Microsoft before still signs in.
+until the ID token is read. Someone who linked Microsoft before still signs in, until a password
+reset removes that link.
 
 </details>
 

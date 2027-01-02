@@ -19,7 +19,9 @@ jest.mock("expo-notifications", () => ({
   setNotificationChannelAsync: jest.fn(),
   AndroidImportance: { HIGH: 4 },
 }));
-jest.mock("@/data/api/auth-token", () => ({ authToken: { get: jest.fn() } }));
+jest.mock("@/data/api/auth-token", () => ({
+  authToken: { snapshot: jest.fn(), isCurrent: jest.fn() },
+}));
 jest.mock("@/data/api/endpoints/notifications", () => ({
   registerPushDevice: jest.fn(),
   unregisterPushDevice: jest.fn(),
@@ -43,9 +45,16 @@ function granted(token = TOKEN) {
 
 const DEVICE_ID = "00000000-0000-4000-8000-000000000123";
 
+function signedInAs(token: string | null): void {
+  jest
+    .mocked(authToken.snapshot)
+    .mockResolvedValue({ baseUrl: "https://spawn.test", token, revision: 1, identity: 1 });
+}
+
 beforeEach(() => {
   jest.clearAllMocks();
-  jest.mocked(authToken.get).mockResolvedValue("session-1");
+  signedInAs("session-1");
+  jest.mocked(authToken.isCurrent).mockResolvedValue(true);
   resetPushRegistration();
   withProjectId("project-abc");
 });
@@ -125,11 +134,11 @@ describe("registerForPushNotifications", () => {
     await registerForPushNotifications({ api });
     expect(registerPushDevice).toHaveBeenCalledTimes(1);
 
-    jest.mocked(authToken.get).mockResolvedValue("session-2");
+    signedInAs("session-2");
     await registerForPushNotifications({ api });
     expect(registerPushDevice).toHaveBeenCalledTimes(2);
 
-    jest.mocked(authToken.get).mockResolvedValue(null);
+    signedInAs(null);
     await expect(registerForPushNotifications({ api })).resolves.toMatchObject({
       status: "unavailable",
     });

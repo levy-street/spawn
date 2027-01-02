@@ -2,7 +2,7 @@ import Constants from "expo-constants";
 import * as Notifications from "expo-notifications";
 import { Platform } from "react-native";
 
-import { authToken } from "@/data/api/auth-token";
+import { type AuthTokenSnapshot, authToken } from "@/data/api/auth-token";
 import { registerPushDevice, unregisterPushDevice } from "@/data/api/endpoints/notifications";
 
 /**
@@ -21,6 +21,30 @@ export const ALERT_CHANNEL_ID = "alerts";
 let registeredToken: string | null = null;
 /** What the last successful registration told the server, to skip repeats. */
 let registeredKey: string | null = null;
+
+/** Registrations the server has been sent and not yet answered. */
+const registering = new Set<Promise<unknown>>();
+/** Sign-ins being ended, which must not register this phone any more. */
+const signingOut = new Set<AuthTokenSnapshot>();
+
+function sameSignIn(a: AuthTokenSnapshot, b: AuthTokenSnapshot): boolean {
+  return a.baseUrl === b.baseUrl && a.identity === b.identity;
+}
+
+/**
+ * Refuse registrations for this sign-in until the returned function is called,
+ * which also asks for one again: whoever is signed in by then, if anyone, may
+ * have lost theirs. Another sign-in is never held up.
+ */
+export function suspendPushRegistration(credentials: AuthTokenSnapshot): () => void {
+  // A copy, so that two sign-outs at once each lift only their own.
+  const held = { ...credentials };
+  signingOut.add(held);
+  return () => {
+    signingOut.delete(held);
+    requestPushRegistration();
+  };
+}
 
 const registrationRequests = new Set<() => void>();
 
@@ -105,6 +129,11 @@ export async function registerForPushNotifications(
     return { status: "unavailable", reason: "This build has no EAS project id." };
   }
 
+  const started = await authToken.snapshot().catch(() => null);
+  if (started === null || started.token === null) {
+    return { status: "unavailable", reason: "Nobody is signed in." };
+  }
+
   try {
     let permission = await api.getPermissionsAsync();
     if (permission.status === "undetermined" && (options.ask ?? true)) {
@@ -132,23 +161,37 @@ export async function registerForPushNotifications(
   const browserDeviceId = options.browserDeviceId ?? null;
   // The server drops an account's registrations when its sessions end, so one
   // made under an earlier session says nothing about this one.
-  const session = await authToken.get().catch(() => null);
-  if (session === null) return { status: "unavailable", reason: "Nobody is signed in." };
-  const key = `${token}:${browserDeviceId ?? ""}:${session}`;
+  const session = await authToken.snapshot().catch(() => null);
+  // Nothing may wait between this check and the request, which a sign-out
+  // starting now will find in `registering`.
+  if (
+    session === null ||
+    session.token === null ||
+    !sameSignIn(session, started) ||
+    [...signingOut].some((ending) => sameSignIn(ending, session))
+  ) {
+    return { status: "unavailable", reason: "That sign-in has ended." };
+  }
+  const key = `${token}:${browserDeviceId ?? ""}:${session.token}`;
   if (registeredKey === key) return { status: "registered", token };
 
+  // Before the answer: one that gets lost may still have registered it.
+  registeredToken = token;
+  const request = register({
+    token,
+    platform: Platform.OS === "android" ? "android" : "ios",
+    ...(options.label ? { label: options.label } : {}),
+    browser_device_id: browserDeviceId,
+  });
+  registering.add(request);
   try {
-    await register({
-      token,
-      platform: Platform.OS === "android" ? "android" : "ios",
-      ...(options.label ? { label: options.label } : {}),
-      browser_device_id: browserDeviceId,
-    });
+    await request;
   } catch {
     return { status: "unavailable", reason: "The server did not accept this device." };
+  } finally {
+    registering.delete(request);
   }
 
-  registeredToken = token;
   registeredKey = key;
   return { status: "registered", token };
 }
@@ -164,12 +207,16 @@ export async function registerForPushNotifications(
 export async function unregisterForPushNotifications(
   unregister: typeof unregisterPushDevice = unregisterPushDevice,
 ): Promise<void> {
-  const token = registeredToken;
-  registeredToken = null;
-  registeredKey = null;
-  if (token === null) return;
   try {
-    await unregister(token);
+    const credentials = await authToken.snapshot();
+    // One that reached the server after the removal would outlast it.
+    await Promise.allSettled([...registering]);
+    // Somebody else signed in meanwhile, and the registration is theirs now.
+    if (!(await authToken.isCurrent(credentials, "identity"))) return;
+    const token = registeredToken;
+    registeredToken = null;
+    registeredKey = null;
+    if (token !== null) await unregister(token);
   } catch {
     // See above.
   }
@@ -179,4 +226,6 @@ export async function unregisterForPushNotifications(
 export function resetPushRegistration(): void {
   registeredToken = null;
   registeredKey = null;
+  registering.clear();
+  signingOut.clear();
 }

@@ -166,6 +166,26 @@ async def _sign_out_everywhere(client, account: Account) -> str | None:
     return response.json()["access_token"]
 
 
+async def _linked_sign_in_removal(client, account: Account) -> str | None:
+    async with get_sessionmaker()() as session:
+        identity = AuthIdentity(
+            user_id=account.user_id,
+            provider="github",
+            provider_user_id="github-sub",
+            email=account.email,
+            email_verified=True,
+        )
+        session.add(identity)
+        await session.commit()
+    response = await client.post(
+        f"/api/auth/linked-sign-ins/{identity.id}/remove",
+        headers={"Authorization": f"Bearer {account.token}"},
+        json={"password": PASSWORD},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["access_token"]
+
+
 async def _provider_adoption(client, account: Account) -> str | None:
     tasks = BackgroundTasks()
     async with get_sessionmaker()() as session:
@@ -196,7 +216,13 @@ async def _account_deletion(client, account: Account) -> str | None:
 
 @pytest.mark.parametrize(
     "end_sessions",
-    [_password_reset, _sign_out_everywhere, _provider_adoption, _account_deletion],
+    [
+        _password_reset,
+        _sign_out_everywhere,
+        _linked_sign_in_removal,
+        _provider_adoption,
+        _account_deletion,
+    ],
 )
 async def test_every_open_socket_of_that_user_closes_and_no_other(client, accounts, end_sessions):
     victim = await accounts("cutoff@example.com")

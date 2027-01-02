@@ -2,7 +2,10 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { adoptAuthenticatedAccount } from "@/data/queries/auth";
 import { qk } from "@/data/queryKeys";
 
-jest.mock("@/lib/push", () => ({ unregisterForPushNotifications: jest.fn() }));
+jest.mock("@/lib/push", () => ({
+  suspendPushRegistration: () => () => undefined,
+  unregisterForPushNotifications: jest.fn(),
+}));
 const USER_B = {
   id: "22222222-2222-4222-8222-222222222222",
   email: "new@example.com",

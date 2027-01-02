@@ -264,7 +264,9 @@ export function AccountPanel() {
       )}
       <PasskeysSection />
 
-      {user && <LinkedSignIns key={`sign-ins-${user.id}`} accountId={user.id} />}
+      {user && (
+        <LinkedSignIns key={`sign-ins-${user.id}`} accountId={user.id} accountEmail={user.email} />
+      )}
 
       <div className="space-y-3 rounded-md border border-border p-3">
         <div>

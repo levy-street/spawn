@@ -40,7 +40,10 @@ jest.mock("expo-router", () => ({
   usePathname: () => "/workspaces",
   useRouter: () => ({ replace: jest.fn() }),
 }));
-jest.mock("@/lib/push", () => ({ unregisterForPushNotifications: jest.fn(async () => {}) }));
+jest.mock("@/lib/push", () => ({
+  suspendPushRegistration: () => () => undefined,
+  unregisterForPushNotifications: jest.fn(async () => {}),
+}));
 jest.mock(
   "react-native-safe-area-context",
   () => require("react-native-safe-area-context/jest/mock").default,
