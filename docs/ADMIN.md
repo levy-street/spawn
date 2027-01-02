@@ -12,6 +12,10 @@ means a separate cookie jar — signing in there does not reuse the product
 session. The hostname is packaging: `/admin` on the main origin is equally
 guarded, and the admin subdomain is equally useless to a non-admin.
 
+Sign in there with a password. Google, Apple and the other provider sign-ins
+finish only on the host name in `SPAWN_PUBLIC_URL`, so they are refused when
+started from the admin subdomain.
+
 ## Becoming an admin
 
 Two bootstraps, so nobody ever edits database rows by hand:

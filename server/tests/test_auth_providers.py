@@ -413,6 +413,20 @@ async def test_native_exchange_without_a_challenge_still_works_for_older_apps(
     assert accepted.json()["user"]["email"] == "legacy@example.com"
 
 
+async def test_native_exchange_refuses_a_code_from_a_flow_the_app_did_not_start(
+    client, configured_providers, monkeypatch
+):
+    """An app that sends a verifier also sent a challenge, so this is not its flow."""
+    code = await _native_code(client, monkeypatch, email="unbound@example.com", challenge=None)
+    body = {"code": code, "code_verifier": "v" * 64}
+    refused = await client.post("/api/auth/oauth/exchange", json=body)
+    assert refused.status_code == 400
+    assert refused.json()["detail"] == "this sign-in code was not issued to this app"
+
+    spent = await client.post("/api/auth/oauth/exchange", json={"code": code})
+    assert spent.status_code == 400
+
+
 async def test_start_refuses_a_plain_or_malformed_code_challenge(client, configured_providers):
     plain = await client.get(
         "/api/auth/oauth/google/start",

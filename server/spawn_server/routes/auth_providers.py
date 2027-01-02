@@ -1005,10 +1005,11 @@ async def provider_exchange(
     # attacker's account and possess that machine under it. Consuming the row
     # first would let a wrong guess burn the user's real code, so check before
     # marking it used, and mark it used on a failed verifier too so a bad code
-    # is spent either way.
-    if row.code_challenge is not None:
+    # is spent either way. An app that sends a verifier also sent a challenge, so
+    # a code without one came from a flow that app did not start.
+    if row.code_challenge is not None or body.code_verifier:
         verifier = body.code_verifier or ""
-        if not verifier or not _pkce_matches(row.code_challenge, verifier):
+        if not verifier or not _pkce_matches(row.code_challenge or "", verifier):
             row.used_at = _now()
             await session.commit()
             raise HTTPException(
