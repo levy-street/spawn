@@ -212,6 +212,9 @@ ${SPAWN_PUBLIC_URL}/api/auth/oauth/<provider>/callback
 For the manual local setup above, the Google callback is
 `http://localhost:3000/api/auth/oauth/google/callback`.
 
+Microsoft sign-in is refused unless the account info Microsoft returns says the address is
+verified: an `xms_edov` claim, or a true `email_verified`. An `email` on its own is not accepted.
+
 </details>
 
 ---

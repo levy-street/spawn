@@ -16,7 +16,7 @@ import logging
 import secrets
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +25,7 @@ from ..config import get_settings
 from ..db import get_session
 from ..mail import send_email
 from ..models import EmailToken, User
+from ..session_cutoff import publish_session_cutoff
 
 log = logging.getLogger(__name__)
 
@@ -161,6 +162,7 @@ async def request_password_reset(
 async def confirm_password_reset(
     body: schemas.PasswordResetConfirm,
     response: Response,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ) -> schemas.TokenResponse:
     user = await _consume_token(session, body.token, PURPOSE_PASSWORD_RESET)
@@ -174,6 +176,9 @@ async def confirm_password_reset(
         user.email_verified_at = datetime.now(UTC)
     await session.commit()
     await session.refresh(user)
+    # After the response, so this device has its new token before any socket it
+    # already had open closes and redials.
+    background_tasks.add_task(publish_session_cutoff, user.id, user.session_epoch)
 
     access_token = auth.issue_access_token(user.id, user.session_epoch)
     auth.set_session_cookie(response, auth.issue_session_token(user.id, user.session_epoch))

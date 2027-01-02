@@ -17,6 +17,7 @@ from ..config import get_settings
 from ..db import get_session
 from ..invites import is_first_account, redeem_invite, signup_is_open
 from ..models import AuthIdentity, Host, HostKeyClaim, User
+from ..session_cutoff import publish_session_cutoff
 from ..ws.broker import get_broker
 from .account_recovery import send_verification_email
 
@@ -166,6 +167,7 @@ async def renew_session(
 async def sign_out_everywhere(
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     _body: schemas.EmptyRequest | None = None,
     user: User = Depends(auth.current_user),
     session: AsyncSession = Depends(get_session),
@@ -180,6 +182,9 @@ async def sign_out_everywhere(
         )
     ).scalar_one()
     await session.commit()
+    # After the response, so this device has its new token before its own sockets
+    # close and redial.
+    background_tasks.add_task(publish_session_cutoff, user.id, int(epoch))
     token, _expires_at = _fresh_session(response, user.id, int(epoch))
     request.state.session_renewal_token = None
     return schemas.SessionTokenResponse(access_token=token)
@@ -249,6 +254,7 @@ async def delete_account(
     await session.execute(delete(HostKeyClaim).where(HostKeyClaim.owner_user_id == owner))
     await session.execute(delete(User).where(User.id == owner))
     await session.commit()
+    background_tasks.add_task(publish_session_cutoff, owner, None)
 
     response.delete_cookie(
         "spawn_session",

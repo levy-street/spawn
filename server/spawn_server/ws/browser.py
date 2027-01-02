@@ -14,12 +14,14 @@ from ..config import get_settings
 from ..db import get_sessionmaker
 from ..models import Session, User
 from ..redis import get_backend, session_event_channel
+from ..session_cutoff import SessionEndedError, watch_session_cutoff
 from ..turn import ice_servers_for_session, ice_transport_policy
 from .broker import BrowserConn, RtcSessionBinding, get_broker
 from .close_codes import (
     WS_CLOSE_CONTENT_FORBIDDEN,
     WS_CLOSE_PROTOCOL_REQUIRED,
     WS_CLOSE_SERVER_RESTART,
+    WS_CLOSE_SESSION_ENDED,
     WS_CLOSE_SUBSCRIPTION_LOST,
 )
 from .host_signal import (
@@ -489,6 +491,7 @@ async def browser_ws(
     rtc_task = asyncio.create_task(_pump_rtc_signals())
     keepalive_task = asyncio.create_task(_keepalive())
     config_task = asyncio.create_task(_refresh_rtc_config())
+    cutoff_task = asyncio.create_task(watch_session_cutoff(user))
 
     try:
         try:
@@ -505,7 +508,7 @@ async def browser_ws(
             )
             return
         while True:
-            msg = await receive_with_signal_pumps(websocket, (event_task, rtc_task))
+            msg = await receive_with_signal_pumps(websocket, (event_task, rtc_task, cutoff_task))
             if msg["type"] == "websocket.disconnect":
                 break
             data_text = msg.get("text")
@@ -982,6 +985,8 @@ async def browser_ws(
                     )
                 else:
                     await errors.send("unknown_frame", ftype)
+    except SessionEndedError:
+        await websocket.close(code=WS_CLOSE_SESSION_ENDED, reason="session ended")
     except SubscriptionLostError:
         await websocket.close(
             code=WS_CLOSE_SUBSCRIPTION_LOST,
@@ -995,13 +1000,14 @@ async def browser_ws(
     except Exception as e:  # noqa: BLE001
         log.exception("browser ws crashed: %s", e)
     finally:
-        for task in (rtc_task, event_task, keepalive_task, config_task):
+        for task in (rtc_task, event_task, keepalive_task, config_task, cutoff_task):
             task.cancel()
         await asyncio.gather(
             rtc_task,
             event_task,
             keepalive_task,
             config_task,
+            cutoff_task,
             return_exceptions=True,
         )
         bindings: list[RtcSessionBinding] = []

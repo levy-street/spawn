@@ -29,6 +29,7 @@ from ..apple_identity import (
 from ..config import Settings, get_settings
 from ..db import get_session
 from ..models import AuthIdentity, AuthProviderExchange, AuthProviderState, User
+from ..session_cutoff import publish_session_cutoff
 
 ProviderId = Literal["google", "microsoft", "github", "apple"]
 
@@ -408,12 +409,14 @@ async def _oidc_profile(
     if not provider_user_id:
         raise ProviderAuthError(f"{definition.name} did not return an account id")
 
+    email = _email_from_body(body, "email")
+    email_verified = body.get("email_verified") is True or body.get("email_verified") == "true"
     if definition.id == "microsoft":
-        email = _email_from_body(body, "email", "preferred_username", "upn")
-        email_verified = bool(email)
-    else:
-        email = _email_from_body(body, "email")
-        email_verified = body.get("email_verified") is True or body.get("email_verified") == "true"
+        # The `email` claim is a directory attribute any tenant administrator
+        # can set to someone else's address. `xms_edov` is Microsoft's statement
+        # that the domain's owner was verified; without it, or an explicit
+        # `email_verified`, the address proves nothing.
+        email_verified = email_verified or str(body.get("xms_edov")).lower() in {"true", "1"}
 
     if not email or not email_verified:
         raise ProviderAuthError(f"{definition.name} did not return a verified email")
@@ -537,6 +540,7 @@ async def _user_for_profile(
         )
 
     user: User | None = None
+    adopted = False
     if linked_user_id is not None:
         user = await session.get(User, linked_user_id)
         if user is None:
@@ -562,6 +566,7 @@ async def _user_for_profile(
             # here too, and recovering it is a password reset away.
             user.password_hash = auth.hash_random_password()
             user.session_epoch += 1
+            adopted = True
     invite = None
     if user is None:
         # Creating an account, which is the moment the deployment's admission
@@ -606,6 +611,8 @@ async def _user_for_profile(
     )
     await session.commit()
     await session.refresh(user)
+    if adopted:
+        await publish_session_cutoff(user.id, user.session_epoch)
     return user
 
 

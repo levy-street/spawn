@@ -17,6 +17,7 @@ from ..config import get_settings
 from ..db import get_sessionmaker
 from ..models import Host
 from ..redis import get_backend
+from ..session_cutoff import SessionEndedError, watch_session_cutoff
 from ..turn import ice_servers_for_session, ice_transport_policy
 from .broker import HostBrowserConn, get_broker
 from .browser import (
@@ -30,6 +31,7 @@ from .close_codes import (
     WS_CLOSE_CONTENT_FORBIDDEN,
     WS_CLOSE_PROTOCOL_REQUIRED,
     WS_CLOSE_SERVER_RESTART,
+    WS_CLOSE_SESSION_ENDED,
     WS_CLOSE_SUBSCRIPTION_LOST,
 )
 from .host_signal import (
@@ -56,7 +58,7 @@ from .host_signal import (
     host_presence_key,
     host_signal_channel,
     new_rtc_binding_nonce,
-    receive_with_signal_pump,
+    receive_with_signal_pumps,
     valid_rtc_binding_nonce,
     wait_for_signal_pump,
 )
@@ -707,6 +709,7 @@ async def host_ws(
     )
     keepalive_task = asyncio.create_task(keepalive())
     config_task = asyncio.create_task(refresh_rtc_config())
+    cutoff_task = asyncio.create_task(watch_session_cutoff(user))
 
     try:
         try:
@@ -717,7 +720,7 @@ async def host_ws(
         await conn.send_text(rtc_config_payload())
         conn.rtc_config_sent = True
         while True:
-            message = await receive_with_signal_pump(websocket, pump_task)
+            message = await receive_with_signal_pumps(websocket, (pump_task, cutoff_task))
             if message["type"] == "websocket.disconnect":
                 close_code = message.get("code")
                 conn.client_close_code = close_code if isinstance(close_code, int) else None
@@ -1087,6 +1090,8 @@ async def host_ws(
                     )
             else:
                 await errors.send("unknown_frame", frame_type)
+    except SessionEndedError:
+        await websocket.close(code=WS_CLOSE_SESSION_ENDED, reason="session ended")
     except SubscriptionLostError:
         await websocket.close(code=WS_CLOSE_SUBSCRIPTION_LOST, reason="subscription lost")
     except WebSocketDisconnect:
@@ -1148,6 +1153,7 @@ async def host_ws(
             tombstone_cleanup_task,
             keepalive_task,
             config_task,
+            cutoff_task,
         ):
             task.cancel()
         await asyncio.gather(
@@ -1155,5 +1161,6 @@ async def host_ws(
             tombstone_cleanup_task,
             keepalive_task,
             config_task,
+            cutoff_task,
             return_exceptions=True,
         )
