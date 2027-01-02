@@ -494,7 +494,7 @@ async def test_microsoft_without_proof_signs_in_a_linked_user_and_refuses_a_new_
     claims["sub"] = "someone-new"
     refused = await sign_in()
     assert refused.status_code == 400
-    assert "not linked yet" in refused.json()["detail"]
+    assert "Microsoft did not confirm" in refused.json()["detail"]
     assert await _identity_count() == 1
 
 

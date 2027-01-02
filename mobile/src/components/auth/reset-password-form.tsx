@@ -8,6 +8,7 @@ import { useAuthBack } from "@/components/auth/auth-navigation";
 import { AuthBlock, AuthShell } from "@/components/auth/auth-shell";
 import { Input } from "@/components/ui/input";
 import { Text } from "@/components/ui/text";
+import { useToast } from "@/components/ui/toast";
 import { ApiError } from "@/data/api/client";
 import { usePasswordResetConfirmMutation } from "@/data/queries/auth";
 import { matchingConfirmation, PASSWORD_MAX_LENGTH, validateResetPassword } from "@/lib/validation";
@@ -30,6 +31,7 @@ export function validateResetPasswordForm(
 export function ResetPasswordScreen({ token }: { token?: string }) {
   const router = useRouter();
   const goBack = useAuthBack();
+  const toast = useToast();
   const resetPassword = usePasswordResetConfirmMutation();
   const confirmRef = useRef<TextInput>(null);
   const [password, setPassword] = useState("");
@@ -45,7 +47,15 @@ export function ResetPasswordScreen({ token }: { token?: string }) {
     if (!valid || token === undefined) return;
     setRequestError(null);
     try {
-      await resetPassword.mutateAsync({ token, new_password: password });
+      const result = await resetPassword.mutateAsync({ token, new_password: password });
+      const removed = new Set((result.removed_sign_ins ?? []).map((row) => row.name));
+      if (removed.size > 0) {
+        // Held until dismissed: the gate may leave this screen at any moment.
+        toast.show(`Linked sign-ins removed: ${[...removed].join(", ")}`, {
+          detail: "They are not confirmed for your account’s email address.",
+          persistent: true,
+        });
+      }
       router.replace("/");
     } catch (error) {
       setRequestError(error instanceof ApiError ? error.message : "Could not reset your password");
@@ -131,7 +141,8 @@ export function ResetPasswordScreen({ token }: { token?: string }) {
           }}
         />
         <Text color="mutedForeground" style={styles.note} variant="caption">
-          Every device signed in to this account is cast out.
+          Every device signed in to this account is cast out. Linked sign-ins that are not confirmed
+          for its email address are removed.
         </Text>
       </AuthBlock>
     </AuthShell>

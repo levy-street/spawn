@@ -167,7 +167,10 @@ test("an old anonymous login response cannot resurrect after logout", async () =
   await expect(authToken.get()).resolves.toBeNull();
 });
 
-jest.mock("@/lib/push", () => ({ unregisterForPushNotifications: jest.fn() }));
+jest.mock("@/lib/push", () => ({
+  suspendPushRegistration: () => () => undefined,
+  unregisterForPushNotifications: jest.fn(),
+}));
 
 test("logout clears its same-account token after unregister renews it", async () => {
   const { logOut } =
@@ -348,10 +351,10 @@ test.each(["host", "session", "alerts"] as const)(
   },
 );
 
-test.each(["logout", "delete-account", "sign-out-everywhere"] as const)(
+test.each(["logout", "delete-account", "sign-out-everywhere", "remove-sign-in"] as const)(
   "a late %s response cannot change a newer login",
   async (operation) => {
-    const { logOut, signOutEverywhere } =
+    const { logOut, removeLinkedSignIn, signOutEverywhere } =
       require("@/data/api/endpoints/auth") as typeof import("@/data/api/endpoints/auth");
     const { deleteAccount } =
       require("@/data/api/endpoints/account") as typeof import("@/data/api/endpoints/account");
@@ -363,12 +366,14 @@ test.each(["logout", "delete-account", "sign-out-everywhere"] as const)(
         ? logOut()
         : operation === "delete-account"
           ? deleteAccount({ confirm_email: "owner@example.com", password: null })
-          : signOutEverywhere();
+          : operation === "remove-sign-in"
+            ? removeLinkedSignIn("identity")
+            : signOutEverywhere();
     await flush();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await authToken.set("new-account");
     pending.resolve(
-      operation === "sign-out-everywhere"
+      operation === "sign-out-everywhere" || operation === "remove-sign-in"
         ? { ...response(200), json: async () => ({ access_token: "old-account-rotated" }) }
         : response(204),
     );

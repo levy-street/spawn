@@ -5,7 +5,8 @@ every time, so without this a password reset or "sign out everywhere" would
 leave an already open socket in place for as long as it stayed connected.
 
 Whoever moves ``users.session_epoch`` does it with ``advance_session_epoch``,
-which also drops what those sessions had started and not finished, and calls
+which also drops what those sessions had started and not finished and stops
+alerts to the phones and browsers they registered, and calls
 ``ws.daemon.end_user_sessions`` after the commit (account deletion, in
 ``routes/auth.py``, takes the same steps itself, since its hosts are gone from
 the database by then). It ends two things, in this order:
@@ -38,6 +39,7 @@ import json
 import logging
 import math
 from contextlib import suppress
+from datetime import UTC, datetime
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException, status
@@ -46,7 +48,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
 from .db import get_sessionmaker
-from .models import AuthProviderExchange, AuthProviderState, DeviceCode, User
+from .models import (
+    AuthProviderExchange,
+    AuthProviderState,
+    DeviceCode,
+    PushDevice,
+    User,
+    WebPushSubscription,
+)
 from .redis import get_backend
 
 log = logging.getLogger("spawn.session.cutoff")
@@ -69,6 +78,9 @@ async def advance_session_epoch(
     session again. What is being started at this very moment is not here to
     delete, so each of them is also refused by its epoch when it is used or
     made: see ``require_session_epoch``, and the provider states and codes.
+
+    Push registrations are switched off with them: nothing says which session
+    made one, so a device that is still signed in registers again.
     """
     move = update(User).where(User.id == user_id)
     if expected is not None:
@@ -80,12 +92,19 @@ async def advance_session_epoch(
     )
     if epoch is None:
         raise _session_ended()
-    for unfinished in (
+    now = datetime.now(UTC)
+    for statement in (
         delete(AuthProviderState).where(AuthProviderState.user_id == user_id),
         delete(AuthProviderExchange).where(AuthProviderExchange.user_id == user_id),
         delete(DeviceCode).where(DeviceCode.user_id == user_id, DeviceCode.status == "approved"),
+        *(
+            update(registration)
+            .where(registration.user_id == user_id, registration.disabled_at.is_(None))
+            .values(disabled_at=now)
+            for registration in (PushDevice, WebPushSubscription)
+        ),
     ):
-        await session.execute(unfinished.execution_options(synchronize_session=False))
+        await session.execute(statement.execution_options(synchronize_session=False))
     return int(epoch)
 
 

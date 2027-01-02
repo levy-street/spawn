@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
-import { ApiError, auth } from "@/lib/api";
+import { ApiError, auth, type LinkedSignIn } from "@/lib/api";
 
 const MIN_PASSWORD_LENGTH = 12;
 
@@ -21,6 +21,7 @@ function ResetPasswordForm() {
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [removed, setRemoved] = useState<LinkedSignIn[]>([]);
 
   const tooShort = password.length > 0 && password.length < MIN_PASSWORD_LENGTH;
   const mismatch = confirm.length > 0 && confirm !== password;
@@ -34,7 +35,10 @@ function ResetPasswordForm() {
       const result = await auth.confirmPasswordReset({ token, new_password: password });
       queryClient.setQueryData(["me"], { user: result.user });
       void queryClient.invalidateQueries({ queryKey: ["me"] });
-      router.replace("/app");
+      const gone = result.removed_sign_ins ?? [];
+      // Said here, and held until read: the app would open over it.
+      if (gone.length > 0) setRemoved(gone);
+      else router.replace("/app");
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : "Could not reset your password");
     } finally {
@@ -50,6 +54,29 @@ function ResetPasswordForm() {
         </p>
         <Button asChild className="h-11 w-full">
           <Link href="/forgot-password">Request a reset link</Link>
+        </Button>
+      </div>
+    );
+  }
+
+  if (removed.length > 0) {
+    return (
+      <div className="space-y-4" data-testid="removed-sign-ins">
+        <div className="space-y-2 text-sm" role="status">
+          <p>
+            Your password is changed. These linked sign-ins were removed from your account, because
+            they are not confirmed for its email address:
+          </p>
+          <ul className="list-disc space-y-1 pl-5">
+            {removed.map((row) => (
+              <li key={row.id} className="break-words">
+                {row.name} ({row.email})
+              </li>
+            ))}
+          </ul>
+        </div>
+        <Button className="h-11 w-full" autoFocus onClick={() => router.replace("/app")}>
+          Continue
         </Button>
       </div>
     );
@@ -98,7 +125,8 @@ function ResetPasswordForm() {
         </p>
       ) : null}
       <p className="text-xs leading-5 text-muted-foreground">
-        Every device currently signed in to this account will be signed out.
+        Every device currently signed in to this account will be signed out. Linked sign-ins that
+        are not confirmed for its email address will be removed.
       </p>
       <Button
         type="submit"

@@ -3,6 +3,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { AppLinkCode } from "@/components/settings/AppLinkCode";
+import { LinkedSignIns } from "@/components/settings/LinkedSignIns";
 import { SupportLogSettings } from "@/components/settings/SupportLogSettings";
 import { Button } from "@/components/ui/button";
 import { confirm as confirmAction } from "@/components/ui/confirm";
@@ -262,6 +263,10 @@ export function AccountPanel() {
         </div>
       )}
       <PasskeysSection />
+
+      {user && (
+        <LinkedSignIns key={`sign-ins-${user.id}`} accountId={user.id} accountEmail={user.email} />
+      )}
 
       <div className="space-y-3 rounded-md border border-border p-3">
         <div>

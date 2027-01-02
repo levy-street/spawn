@@ -38,6 +38,7 @@ import { patchAgentPreferences } from "@/data/api/endpoints/agents";
 import {
   getOAuthStartUrl,
   logIn,
+  removeLinkedSignIn,
   renewSession,
   signOutEverywhere,
 } from "@/data/api/endpoints/auth";
@@ -97,6 +98,17 @@ it("renews the current session and keeps the caller signed in after signing out 
     expect.objectContaining({ method: "POST" }),
   );
   expect(authToken.set).toHaveBeenCalledWith("caller-session");
+
+  jest.mocked(api).mockResolvedValueOnce({ access_token: "after-removal" });
+  await removeLinkedSignIn("identity 1", "the password");
+  expect(api).toHaveBeenLastCalledWith(
+    "/api/auth/linked-sign-ins/identity%201/remove",
+    expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ password: "the password" }),
+    }),
+  );
+  expect(authToken.set).toHaveBeenCalledWith("after-removal");
 });
 
 it("constructs the OAuth route with an encoded return path", async () => {

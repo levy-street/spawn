@@ -27,6 +27,7 @@ from ..mail import send_email
 from ..models import EmailToken, User
 from ..session_cutoff import advance_session_epoch
 from ..ws.daemon import end_user_sessions
+from .auth_providers import linked_sign_in, remove_unproven_sign_ins
 
 log = logging.getLogger(__name__)
 
@@ -159,19 +160,22 @@ async def request_password_reset(
     return None
 
 
-@router.post("/password-reset/confirm", response_model=schemas.TokenResponse)
+@router.post("/password-reset/confirm", response_model=schemas.PasswordResetResponse)
 async def confirm_password_reset(
     body: schemas.PasswordResetConfirm,
     response: Response,
     background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
-) -> schemas.TokenResponse:
+) -> schemas.PasswordResetResponse:
     user = await _consume_token(session, body.token, PURPOSE_PASSWORD_RESET)
     user.password_hash = auth.hash_password(body.new_password)
     # Evict every existing session. A reset is what someone does when they
     # believe an attacker has access; leaving the attacker's session alive
     # would make the whole ceremony theatre.
     epoch = await advance_session_epoch(session, user.id)
+    # A linked sign-in opens the account without the password, so one that
+    # somebody else may have added goes with the sessions.
+    removed = await remove_unproven_sign_ins(session, user)
     # Reaching the mailbox proves control of the address.
     if user.email_verified_at is None:
         user.email_verified_at = datetime.now(UTC)
@@ -183,8 +187,10 @@ async def confirm_password_reset(
 
     access_token = auth.issue_access_token(user.id, epoch)
     auth.set_session_cookie(response, auth.issue_session_token(user.id, epoch))
-    return schemas.TokenResponse(
-        access_token=access_token, user=schemas.UserOut.model_validate(user)
+    return schemas.PasswordResetResponse(
+        access_token=access_token,
+        user=schemas.UserOut.model_validate(user),
+        removed_sign_ins=[linked_sign_in(identity) for identity in removed],
     )
 
 

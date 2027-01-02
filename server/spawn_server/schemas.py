@@ -453,6 +453,29 @@ class AuthProviderOut(BaseModel):
     name: str
 
 
+class LinkedSignInOut(BaseModel):
+    """A provider account that can sign in to this one. Never its provider-side id."""
+
+    id: str
+    provider: str
+    name: str
+    email: str
+    created_at: datetime
+    last_login_at: datetime | None
+
+
+class LinkedSignInRemoveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Needed only for the last one; the refusal without it says so.
+    password: str | None = Field(default=None, max_length=256)
+
+
+class PasswordResetResponse(TokenResponse):
+    # Additive: clients from before it ignore it.
+    removed_sign_ins: list[LinkedSignInOut] = []
+
+
 class OAuthExchangeRequest(BaseModel):
     """The one-time code a native app carries back from the provider callback."""
 

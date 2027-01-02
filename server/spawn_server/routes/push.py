@@ -24,6 +24,7 @@ from .. import auth, schemas
 from ..config import get_settings
 from ..db import get_session
 from ..models import PushDevice, User, WebPushSubscription
+from ..session_cutoff import require_session_epoch
 from ..web_push import vapid_public_key, web_push_configured
 
 router = APIRouter(prefix="/api/notifications", tags=["notifications"])
@@ -50,7 +51,10 @@ async def register_push_device(
     # `user.id` after that is a lazy reload, which is IO from a place
     # SQLAlchemy refuses to do it (MissingGreenlet). The recovery path below
     # needs this value precisely when it is no longer safe to ask for.
-    owner_id = user.id
+    owner_id, session_epoch = user.id, user.session_epoch
+    # Held to the commit: ending the sessions switches registrations off, and one
+    # still in flight must not put its own back.
+    await require_session_epoch(session, owner_id, session_epoch)
     await session.execute(
         delete(PushDevice).where(
             PushDevice.disabled_at.is_not(None),
@@ -112,6 +116,7 @@ async def register_push_device(
             # one of those attributes later reaches for the database from a
             # place SQLAlchemy will not do IO. Drop them and start clean.
             session.expunge_all()
+            await require_session_epoch(session, owner_id, session_epoch)
             claimed = await session.execute(
                 update(PushDevice)
                 .where(PushDevice.token == body.token)
@@ -206,7 +211,8 @@ async def register_web_push(
     now = _utcnow()
     # Read the dependency's ORM object once, before anything can roll back —
     # see the note in `register_push_device` for why this is not optional.
-    owner_id = user.id
+    owner_id, session_epoch = user.id, user.session_epoch
+    await require_session_epoch(session, owner_id, session_epoch)
     await session.execute(
         delete(WebPushSubscription).where(
             WebPushSubscription.disabled_at.is_not(None),
@@ -257,6 +263,7 @@ async def register_web_push(
             # index settles it and the loser adopts the winner's row.
             await session.rollback()
             session.expunge_all()
+            await require_session_epoch(session, owner_id, session_epoch)
             claimed = await session.execute(
                 update(WebPushSubscription)
                 .where(WebPushSubscription.endpoint == body.endpoint)

@@ -698,6 +698,17 @@ export const PasskeyCredentialSchema = z.object({
 });
 export type PasskeyCredential = z.infer<typeof PasskeyCredentialSchema>;
 
+/** A provider account that can sign in to this one. */
+export const LinkedSignInSchema = z.object({
+  id: z.string(),
+  provider: z.string(),
+  name: z.string(),
+  email: z.string(),
+  created_at: z.string(),
+  last_login_at: z.string().nullable(),
+});
+export type LinkedSignIn = z.infer<typeof LinkedSignInSchema>;
+
 // ---------- Endpoints ----------
 
 export const auth = {
@@ -720,6 +731,15 @@ export const auth = {
       body: JSON.stringify({}),
       schema: z.object({ access_token: z.string() }),
     }),
+  linkedSignIns: () =>
+    api("/api/auth/linked-sign-ins", { method: "GET", schema: z.array(LinkedSignInSchema) }),
+  /** Ends every other session. Refused with `password_required` for the last one. */
+  removeLinkedSignIn: (id: string, password?: string) =>
+    api(`/api/auth/linked-sign-ins/${encodeURIComponent(id)}/remove`, {
+      method: "POST",
+      body: JSON.stringify(password === undefined ? {} : { password }),
+      schema: z.object({ access_token: z.string() }),
+    }),
   /** Always succeeds, whether or not the address has an account. */
   requestPasswordReset: (email: string) =>
     api<void>("/api/auth/password-reset/request", {
@@ -730,7 +750,10 @@ export const auth = {
     api("/api/auth/password-reset/confirm", {
       method: "POST",
       body: JSON.stringify(body),
-      schema: AuthResponseSchema,
+      // Absent from a server that does not remove any.
+      schema: AuthResponseSchema.extend({
+        removed_sign_ins: z.array(LinkedSignInSchema).optional(),
+      }),
     }),
   requestEmailVerification: () => api<void>("/api/auth/verify-email/request", { method: "POST" }),
   confirmEmailVerification: (token: string) =>

@@ -68,6 +68,8 @@ jest.mock("@/data/api/client", () => ({
   },
 }));
 
+jest.mock("@/components/settings/linked-sign-ins", () => ({ LinkedSignIns: () => null }));
+
 jest.mock("@/data/queries/auth", () => ({
   useSignOutEverywhereMutation: () => ({
     isPending: false,

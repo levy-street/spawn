@@ -50,6 +50,8 @@ jest.mock("@/data/queries/settings", () => ({
   useDeleteAccountMutation: () => ({}),
 }));
 jest.mock("@/data/queries/auth", () => ({ useSignOutEverywhereMutation: () => ({}) }));
+// It makes a read of its own, which these count out.
+jest.mock("../linked-sign-ins", () => ({ LinkedSignIns: () => null }));
 
 function state(sharing: SupportLogState["sharing"] = "off"): SupportLogState {
   return {

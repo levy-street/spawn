@@ -84,6 +84,9 @@ also accepts `Bearer` for API testing).
 | POST   | `/api/auth/login`          | `{email, password}`                 | `{access_token, user}`                                                                                            |
 | POST   | `/api/auth/logout`         | —                                   | 204                                                                                                               |
 | GET    | `/api/me`                  | —                                   | `{user}`                                                                                                          |
+| POST   | `/api/auth/password-reset/confirm` | `{token, new_password}`     | `{access_token, user, removed_sign_ins: [LinkedSignIn]}`; linked sign-ins not confirmed for the account's email are removed and listed |
+| GET    | `/api/auth/linked-sign-ins` | —                                  | `[LinkedSignIn]`, each `{id, provider, name, email, created_at, last_login_at}` with `last_login_at` nullable |
+| POST   | `/api/auth/linked-sign-ins/{id}/remove` | `{password?}`          | `{access_token}` for the caller; every other session ends. 403 with `code` `password_required` (the last one, without a password) or `password_incorrect`; 404 when it is not the caller's |
 | GET    | `/api/auth/config`         | —                                   | `{providers: [{id,name}], email_verification_required, invite_only}` (replaces the deleted `/api/auth/providers`) |
 | POST   | `/api/auth/device/start`   | `{host_name, os, arch, version, host_key_algorithm:"ed25519", host_public_key}` | `{device_code, user_code, approval_nonce, verification_uri, interval, expires_in}` |
 | POST   | `/api/auth/device/possession` | `{device_code, approval_nonce, host_key_algorithm:"ed25519", host_public_key, signature}` | `{verified:true, version:1}` after exact unexpired host-key proof |

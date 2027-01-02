@@ -128,6 +128,28 @@ describe("authenticated API requests", () => {
     });
   });
 
+  test("removing a linked sign-in sends a password only when given one", async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), init });
+      return requests.length === 1
+        ? jsonResponse({ detail: "Why.", code: "password_required" }, { status: 403 })
+        : jsonResponse({ access_token: "fresh-session-token" });
+    }) as typeof fetch;
+
+    await expect(auth.removeLinkedSignIn("a/b")).rejects.toMatchObject({
+      status: 403,
+      code: "password_required",
+      message: "Why.",
+    });
+    await auth.removeLinkedSignIn("a/b", "the-password");
+    expect(requests[0]?.url).toEndWith("/api/auth/linked-sign-ins/a%2Fb/remove");
+    expect(requests.map((request) => request.init?.body)).toEqual([
+      "{}",
+      '{"password":"the-password"}',
+    ]);
+  });
+
   test("a layout write says how many tabs this client reads", async () => {
     // The server refuses a write that shrinks a workspace of more tabs than
     // the sender can read; a sender that says nothing is taken at eight.

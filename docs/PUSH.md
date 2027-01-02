@@ -87,6 +87,15 @@ server logs that as `web push rejected our VAPID credential` and leaves the
 subscription alone, because it is this server's configuration that is wrong,
 not the browser. Rotating the key means every browser must re-subscribe.
 
+## When an account's sessions end
+
+A password reset, "Sign out everywhere", or removing a linked sign-in switches
+off every registration of the account, phones and browsers alike, and a
+registration sent by an ended session is refused. The device that stays signed
+in, or signs in again, registers again. The phone app does that as soon as its
+session changes; an installed version from before that did so keeps quiet until
+it is next restarted.
+
 ## What the server does with failures
 
 - **404 or 410** — the subscription is gone. The row is switched off, never

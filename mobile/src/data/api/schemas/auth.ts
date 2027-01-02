@@ -27,6 +27,19 @@ export const TokenResponseSchema = z.object({
   access_token: z.string(),
   user: UserOutSchema,
 });
+/** A provider account that can sign in to this one. */
+export const LinkedSignInSchema = z.object({
+  id: z.string(),
+  provider: z.string(),
+  name: z.string(),
+  email: z.string(),
+  created_at: IsoDateTimeSchema,
+  last_login_at: IsoDateTimeSchema.nullable(),
+});
+// `removed_sign_ins` is absent from a server that does not remove any.
+export const PasswordResetResponseSchema = TokenResponseSchema.extend({
+  removed_sign_ins: z.array(LinkedSignInSchema).optional(),
+});
 export const SessionRenewResponseSchema = z.object({
   access_token: z.string(),
   expires_at: IsoDateTimeSchema,
@@ -77,6 +90,8 @@ export type UserOut = z.infer<typeof UserOutSchema>;
 export type SignupRequest = z.infer<typeof SignupRequestSchema>;
 export type LoginRequest = z.infer<typeof LoginRequestSchema>;
 export type TokenResponse = z.infer<typeof TokenResponseSchema>;
+export type LinkedSignIn = z.infer<typeof LinkedSignInSchema>;
+export type PasswordResetResponse = z.infer<typeof PasswordResetResponseSchema>;
 export type SessionRenewResponse = z.infer<typeof SessionRenewResponseSchema>;
 export type SignOutEverywhereResponse = z.infer<typeof SignOutEverywhereResponseSchema>;
 export type MeResponse = z.infer<typeof MeResponseSchema>;

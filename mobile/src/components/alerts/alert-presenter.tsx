@@ -12,6 +12,7 @@ import {
 } from "@/components/alerts/alert-delivery";
 import { useToast } from "@/components/ui/toast";
 import { AgentIcon } from "@/components/workspace-detail/agent-icon";
+import { authToken } from "@/data/api/auth-token";
 import type { HostOut } from "@/data/api/schemas/hosts";
 import { getAlertQueryContext, refreshAlertSession } from "@/data/queries/alerts";
 import { useRegisteredPhone } from "@/data/queries/pairing";
@@ -163,6 +164,9 @@ export function AlertPresenter({
     // The notifications panel asks for this once permission has been granted
     // from there, so the token goes out at that moment rather than next launch.
     const unsubscribeRequests = subscribePushRegistrationRequests(() => registerPush(true));
+    // A new session for the same account, after "Sign out everywhere" or a
+    // password reset: the server dropped the registration along with the old one.
+    const unsubscribeSession = authToken.subscribe(() => registerPush(false));
     // Coming back from the system Settings, where notifications may just have
     // been turned on: register if allowed now, but never put the prompt up.
     const foreground = AppState.addEventListener("change", (state) => {
@@ -171,6 +175,7 @@ export function AlertPresenter({
     return () => {
       unsubscribeResponses();
       unsubscribeRequests();
+      unsubscribeSession();
       foreground.remove();
     };
   }, [handleNotificationTarget, surfaceApproval, browserDeviceId, accountId]);
