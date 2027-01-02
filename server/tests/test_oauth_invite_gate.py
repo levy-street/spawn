@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fastapi import BackgroundTasks
 from sqlalchemy import select
 
 from spawn_server import auth, invites
@@ -69,6 +70,7 @@ async def _link(profile: ProviderProfile, invite_code: str | None = None, **kw) 
             session=session,
             profile=profile,
             linked_user_id=kw.get("linked_user_id"),
+            background_tasks=BackgroundTasks(),
             invite_code_hash=invites.hash_code(invite_code) if invite_code else None,
         )
 

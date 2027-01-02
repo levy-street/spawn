@@ -25,10 +25,11 @@ from ..config import get_settings
 from ..data_events import publish_data_changed
 from ..db import get_sessionmaker
 from ..limits import MAX_SAFE_FENCING_GENERATION
-from ..models import BrowserDevice, Host, HostBrowserPin, RevokedBrowserKey, Session
+from ..models import BrowserDevice, Host, HostBrowserPin, RevokedBrowserKey, Session, User
 from ..pin_liveness import live_browser_device_id_set
 from ..push import send_alert_push
 from ..redis import get_backend, session_event_channel, user_alert_channel
+from ..session_cutoff import epoch_deny_key, fence_sessions, publish_session_cutoff
 from ..trust_events import pin_undelivered_payload, publish_trust_event
 from .alerts import (
     ALERT_QUIET_SECONDS,
@@ -1378,7 +1379,12 @@ async def _revoked_browser_keys(account_id: str) -> list[str]:
     prunable rows alone would silently un-revoke a pruned key and re-admit a
     stolen device via its cached endorsement chain. The roster arm is kept as
     belt-and-braces for any stamp that has not (yet) been mirrored. The daemon
-    can only reject with this list, never admit."""
+    can only reject with this list, never admit.
+
+    Once the account's sessions have been ended, the list also holds that
+    epoch's ``epoch_deny_key``, which is what ends the peers of the sessions
+    before it. The daemon acts on it once, so the sockets those sessions still
+    have open are fenced before it is handed out, whoever asked for the list."""
 
     async with _bounded_host_ownership_session() as session:
         rows = await session.execute(
@@ -1393,7 +1399,12 @@ async def _revoked_browser_keys(account_id: str) -> list[str]:
                 )
             )
         )
-        return sorted(row[0] for row in rows)
+        keys = {row[0] for row in rows}
+        epoch = await session.scalar(select(User.session_epoch).where(User.id == account_id))
+    if epoch:
+        fence_sessions(account_id, epoch)
+        keys.add(epoch_deny_key(account_id, epoch))
+    return sorted(keys)
 
 
 async def _bounded_send_text(target: Any, payload: dict[str, object]) -> None:
@@ -3320,3 +3331,41 @@ async def push_browser_pins(host_id: str) -> bool:
         log.warning("could not push browser pins to daemon host=%s", host_id)
         return False
     return True
+
+
+END_SESSIONS_RETRY_SECONDS = (0.2, 1.0, 3.0)
+
+
+async def end_user_sessions(user_id: str, epoch: int) -> None:
+    """End the sockets and peer connections of a user's sessions before ``epoch``.
+
+    Call it after the epoch is committed. See ``session_cutoff.py``.
+    """
+
+    await publish_session_cutoff(user_id, epoch)
+    for wait in (*END_SESSIONS_RETRY_SECONDS, None):
+        try:
+            async with get_sessionmaker()() as session:
+                host_ids = (
+                    await session.scalars(select(Host.id).where(Host.owner_user_id == user_id))
+                ).all()
+            break
+        except Exception as e:  # noqa: BLE001
+            if wait is None:
+                log.error(
+                    "peer connections of ended sessions were not closed; each host does it "
+                    "when it next registers: %s",
+                    type(e).__name__,
+                )
+                return
+            await asyncio.sleep(wait)
+    for host_id in host_ids:
+        try:
+            delivered = await push_browser_pins(host_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not build the deny-list for a daemon: %s", type(e).__name__)
+            delivered = False
+        daemon = get_broker().get_daemon_for_host(host_id)
+        if not delivered and daemon is not None:
+            # Registering again delivers the same list.
+            await _close_daemon_consistency_failure(daemon)

@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,7 +18,14 @@ from ..config import get_settings
 from ..db import get_session
 from ..invites import is_first_account, redeem_invite, signup_is_open
 from ..models import AuthIdentity, Host, HostKeyClaim, User
+from ..session_cutoff import (
+    advance_session_epoch,
+    epoch_deny_key,
+    publish_session_cutoff,
+    require_session_epoch,
+)
 from ..ws.broker import get_broker
+from ..ws.daemon import end_user_sessions
 from .account_recovery import send_verification_email
 
 router = APIRouter(prefix="/api", tags=["auth"])
@@ -166,21 +174,17 @@ async def renew_session(
 async def sign_out_everywhere(
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     _body: schemas.EmptyRequest | None = None,
     user: User = Depends(auth.current_user),
     session: AsyncSession = Depends(get_session),
 ) -> schemas.SessionTokenResponse:
-    epoch = (
-        await session.execute(
-            update(User)
-            .where(User.id == user.id)
-            .values(session_epoch=User.session_epoch + 1)
-            .returning(User.session_epoch)
-            .execution_options(synchronize_session=False)
-        )
-    ).scalar_one()
+    epoch = await advance_session_epoch(session, user.id, expected=user.session_epoch)
     await session.commit()
-    token, _expires_at = _fresh_session(response, user.id, int(epoch))
+    # After the response, so this device has its new token before its own sockets
+    # close and redial.
+    background_tasks.add_task(end_user_sessions, user.id, epoch)
+    token, _expires_at = _fresh_session(response, user.id, epoch)
     request.state.session_renewal_token = None
     return schemas.SessionTokenResponse(access_token=token)
 
@@ -243,12 +247,16 @@ async def delete_account(
     from ..support_log_files import get_store
     from ..support_log_retention import account_file_ids, start_file_cleanup
 
-    owner = user.id
+    # Read now: a failed file lookup below rolls back and expires the user.
+    owner, session_epoch = user.id, user.session_epoch
     store = get_store(request.app)
     file_ids = await account_file_ids(session, owner) if store is not None else ()
     await session.execute(delete(HostKeyClaim).where(HostKeyClaim.owner_user_id == owner))
+    await require_session_epoch(session, owner, session_epoch)
     await session.execute(delete(User).where(User.id == owner))
     await session.commit()
+    background_tasks.add_task(publish_session_cutoff, owner, None)
+    background_tasks.add_task(_close_daemon_sockets, owner, host_ids)
 
     response.delete_cookie(
         "spawn_session",
@@ -257,15 +265,21 @@ async def delete_account(
     )
     if file_ids:
         background_tasks.add_task(start_file_cleanup, store, file_ids)
-    if host_ids:
-        background_tasks.add_task(_close_daemon_sockets, host_ids)
 
 
-async def _close_daemon_sockets(host_ids: Sequence[str]) -> None:
+async def _close_daemon_sockets(owner: str, host_ids: Sequence[str]) -> None:
+    # Told to drop its peers first: a daemon that is only refused keeps them.
+    drop_peers = {
+        "type": "host.browser_pins",
+        "account_id": owner,
+        "revoked_browser_keys": [epoch_deny_key(owner, None)],
+    }
     for host_id in host_ids:
         try:
             daemon = get_broker().get_daemon_for_host(host_id)
             if daemon is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(daemon.send_text(drop_peers), timeout=1.0)
                 await asyncio.wait_for(
                     daemon.websocket.close(code=4001, reason="host revoked"), timeout=1.0
                 )

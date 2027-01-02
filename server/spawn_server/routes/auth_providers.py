@@ -12,7 +12,16 @@ from typing import Any, Literal
 from urllib.parse import urlencode, urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +38,8 @@ from ..apple_identity import (
 from ..config import Settings, get_settings
 from ..db import get_session
 from ..models import AuthIdentity, AuthProviderExchange, AuthProviderState, User
+from ..session_cutoff import advance_session_epoch, require_session_epoch
+from ..ws.daemon import end_user_sessions
 
 ProviderId = Literal["google", "microsoft", "github", "apple"]
 
@@ -264,10 +275,24 @@ def _is_native_redirect(return_to: str) -> bool:
     return return_to in get_settings().oauth_native_redirect_uri_list
 
 
+def _with_epoch(secret: str, epoch: int) -> str:
+    """Bind a one-time secret to a session epoch.
+
+    Only the hash of the whole value is stored, so the epoch cannot be changed.
+    """
+    return f"{secret}.{epoch}"
+
+
+def _epoch_of(secret: str) -> int:
+    """Read it back. None at all means 0, as it does in a session token."""
+    _, bound, epoch = secret.rpartition(".")
+    return int(epoch) if bound else 0
+
+
 async def _issue_exchange_code(
     *, session: AsyncSession, user: User, code_challenge: str | None = None
 ) -> str:
-    code = secrets.token_urlsafe(32)
+    code = _with_epoch(secrets.token_urlsafe(32), user.session_epoch)
     settings = get_settings()
     session.add(
         AuthProviderExchange(
@@ -408,12 +433,19 @@ async def _oidc_profile(
     if not provider_user_id:
         raise ProviderAuthError(f"{definition.name} did not return an account id")
 
+    email = _email_from_body(body, "email")
+    email_verified = body.get("email_verified") is True or body.get("email_verified") == "true"
     if definition.id == "microsoft":
-        email = _email_from_body(body, "email", "preferred_username", "upn")
-        email_verified = bool(email)
-    else:
-        email = _email_from_body(body, "email")
-        email_verified = body.get("email_verified") is True or body.get("email_verified") == "true"
+        # The `email` claim is a directory attribute any tenant administrator
+        # can set to someone else's address. `xms_edov` is Microsoft's statement
+        # that the domain's owner was verified; without it, or an explicit
+        # `email_verified`, the address proves nothing.
+        email_verified = email_verified or str(body.get("xms_edov")).lower() in {"true", "1"}
+
+        if not email or not email_verified:
+            # Someone already linked signs in by `sub`; a first sign-in is
+            # refused for having no email, in `_user_for_profile`.
+            return ProviderProfile(definition.id, provider_user_id, email="", email_verified=False)
 
     if not email or not email_verified:
         raise ProviderAuthError(f"{definition.name} did not return a verified email")
@@ -492,6 +524,8 @@ async def _user_for_profile(
     session: AsyncSession,
     profile: ProviderProfile,
     linked_user_id: str | None,
+    background_tasks: BackgroundTasks,
+    linked_epoch: int = 0,
     invite_code_hash: str | None = None,
 ) -> User:
     now = _now()
@@ -537,7 +571,11 @@ async def _user_for_profile(
         )
 
     user: User | None = None
+    adopted = False
     if linked_user_id is not None:
+        # Held to the commit below, so the link is made by a live session or
+        # not at all.
+        await require_session_epoch(session, linked_user_id, linked_epoch)
         user = await session.get(User, linked_user_id)
         if user is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="user gone")
@@ -561,7 +599,8 @@ async def _user_for_profile(
             # it. A local password set legitimately but never verified is lost
             # here too, and recovering it is a password reset away.
             user.password_hash = auth.hash_random_password()
-            user.session_epoch += 1
+            await advance_session_epoch(session, user.id)
+            adopted = True
     invite = None
     if user is None:
         # Creating an account, which is the moment the deployment's admission
@@ -605,7 +644,11 @@ async def _user_for_profile(
         )
     )
     await session.commit()
-    await session.refresh(user)
+    if linked_user_id is None:
+        # Not for a link: its session must not be handed a later epoch.
+        await session.refresh(user)
+    if adopted:
+        background_tasks.add_task(end_user_sessions, user.id, user.session_epoch)
     return user
 
 
@@ -622,6 +665,8 @@ async def provider_start(
 ) -> RedirectResponse:
     config = _enabled_config(provider)
     state = secrets.token_urlsafe(32)
+    if user is not None:
+        state = _with_epoch(state, user.session_epoch)
     settings = get_settings()
     native = _native_redirect_uri(redirect_uri)
     challenge = _clean_code_challenge(code_challenge, code_challenge_method)
@@ -667,9 +712,11 @@ async def provider_callback(
     provider: ProviderId,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     return await _complete_callback(
+        background_tasks=background_tasks,
         provider=provider,
         values=dict(request.query_params),
         response=response,
@@ -682,6 +729,7 @@ async def provider_callback_post(
     provider: ProviderId,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     """Apple's half of the callback: response_mode=form_post arrives as a POST.
@@ -693,6 +741,7 @@ async def provider_callback_post(
     form = await request.form()
     values = {key: str(value) for key, value in form.items() if isinstance(value, str)}
     return await _complete_callback(
+        background_tasks=background_tasks,
         provider=provider,
         values=values,
         response=response,
@@ -702,6 +751,7 @@ async def provider_callback_post(
 
 async def _complete_callback(
     *,
+    background_tasks: BackgroundTasks,
     provider: ProviderId,
     values: dict[str, str],
     response: Response,
@@ -732,6 +782,8 @@ async def _complete_callback(
             session=session,
             profile=profile,
             linked_user_id=state_row.user_id,
+            linked_epoch=_epoch_of(state) if state_row.user_id else 0,
+            background_tasks=background_tasks,
             invite_code_hash=state_row.invite_code_hash,
         )
     except InviteRequired as e:
@@ -809,6 +861,11 @@ async def provider_exchange(
     user = await session.get(User, row.user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="user gone")
+    if user.session_epoch != _epoch_of(body.code):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="this sign-in code is invalid or has expired",
+        )
     auth.set_session_cookie(response, auth.issue_session_token(user.id, user.session_epoch))
     return schemas.TokenResponse(
         access_token=auth.issue_access_token(user.id, user.session_epoch),
@@ -823,6 +880,7 @@ async def provider_exchange(
 )
 async def apple_native_sign_in(
     body: schemas.AppleNativeSignInRequest,
+    background_tasks: BackgroundTasks,
     response: Response,
     session: AsyncSession = Depends(get_session),
 ) -> schemas.TokenResponse:
@@ -847,6 +905,7 @@ async def apple_native_sign_in(
             session=session,
             profile=profile,
             linked_user_id=None,
+            background_tasks=background_tasks,
             invite_code_hash=invites.hash_code(body.invite) if body.invite else None,
         )
     except InviteRequired as e:

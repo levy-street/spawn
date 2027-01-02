@@ -28,14 +28,16 @@ from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
 from ..data_events import forwardable_data_frame
 from ..redis import get_backend, user_alert_channel
+from ..session_cutoff import SessionEndedError, watch_session_cutoff
 from ..trust_events import forwardable_trust_frame
 from .browser import _resolve_user
 from .close_codes import (
     WS_CLOSE_PROTOCOL_REQUIRED,
     WS_CLOSE_SERVER_RESTART,
+    WS_CLOSE_SESSION_ENDED,
     WS_CLOSE_SUBSCRIPTION_LOST,
 )
-from .host_signal import SubscriptionLostError, receive_with_signal_pump
+from .host_signal import SubscriptionLostError, receive_with_signal_pumps
 from .reliability import ErrorFrameSender
 
 router = APIRouter()
@@ -320,6 +322,7 @@ async def alerts_ws(websocket: WebSocket, token: str | None = Query(default=None
     log.info("alert stream attached user=%s", user.id)
     pump_task = asyncio.create_task(_pump_alerts())
     keepalive_task = asyncio.create_task(_keepalive())
+    cutoff_task = asyncio.create_task(watch_session_cutoff(user))
     try:
         try:
             await asyncio.wait_for(ready.wait(), timeout=1.0)
@@ -333,7 +336,7 @@ async def alerts_ws(websocket: WebSocket, token: str | None = Query(default=None
             return
         # Nothing is expected inbound; receiving is how a disconnect is seen.
         while True:
-            message = await receive_with_signal_pump(websocket, pump_task)
+            message = await receive_with_signal_pumps(websocket, (pump_task, cutoff_task))
             if message["type"] == "websocket.disconnect":
                 break
             if message.get("bytes") is not None:
@@ -352,6 +355,8 @@ async def alerts_ws(websocket: WebSocket, token: str | None = Query(default=None
                 await errors.send("invalid_frame", None)
                 continue
             await errors.send("unknown_frame", obj.get("type"))
+    except SessionEndedError:
+        await websocket.close(code=WS_CLOSE_SESSION_ENDED, reason="session ended")
     except SubscriptionLostError:
         await websocket.close(
             code=WS_CLOSE_SUBSCRIPTION_LOST,
@@ -365,7 +370,7 @@ async def alerts_ws(websocket: WebSocket, token: str | None = Query(default=None
     except Exception as e:  # noqa: BLE001
         log.warning("alert ws crashed: %s", e)
     finally:
-        for task in (pump_task, keepalive_task):
+        for task in (pump_task, keepalive_task, cutoff_task):
             task.cancel()
             try:
                 await task

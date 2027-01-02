@@ -133,7 +133,7 @@ async def test_pump_sends_effective_stored_statement(app, pump, case):
 @pytest.mark.parametrize("flag", [True, False])
 async def test_registration_only_extends_existing_write(app, pump, flag):
     _, _, _, sql = await registration_trace(app, flag=flag)
-    assert len(sql) == 11
+    assert len(sql) == 12
     assert sum("support_log_capable=" in stmt for stmt in sql) == 1
     assert not any(
         "support_log_consents" in stmt or "support_log_collections" in stmt for stmt in sql

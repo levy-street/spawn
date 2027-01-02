@@ -212,6 +212,11 @@ ${SPAWN_PUBLIC_URL}/api/auth/oauth/<provider>/callback
 For the manual local setup above, the Google callback is
 `http://localhost:3000/api/auth/oauth/google/callback`.
 
+A first Microsoft sign-in needs proof that the address is verified: an `xms_edov` claim, or a true
+`email_verified`. An `email` on its own is not accepted. As far as we know Microsoft sends `xms_edov`
+only in the ID token, while SPAWN D reads the userinfo endpoint, so new Microsoft users are refused
+until the ID token is read. Someone who linked Microsoft before still signs in.
+
 </details>
 
 ---

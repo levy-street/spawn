@@ -6,6 +6,7 @@ import base64
 import hashlib
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import pytest
 from sqlalchemy import func, select
 
@@ -433,3 +434,87 @@ async def test_start_refuses_a_plain_or_malformed_code_challenge(client, configu
     )
     assert malformed.status_code == 400
     assert malformed.json()["detail"] == "code_challenge is malformed"
+
+
+def _userinfo_client(body: dict[str, object]) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=body))
+    )
+
+
+async def _profile(provider: str, **claims: object) -> ProviderProfile:
+    async with _userinfo_client({"sub": "provider-sub", **claims}) as http:
+        return await auth_providers._oidc_profile(
+            http, auth_providers.PROVIDER_DEFINITIONS[provider], "access-token"
+        )
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"email": "person@example.com"},
+        {"email": "person@example.com", "xms_edov": False},
+        {"email": "person@example.com", "xms_edov": "0"},
+        {"email": "person@example.com", "email_verified": False},
+        {"preferred_username": "person@example.com", "xms_edov": True},
+        {"upn": "person@example.com", "email_verified": True},
+    ],
+)
+async def test_microsoft_passes_on_no_address_that_nothing_vouches_for(claims):
+    profile = await _profile("microsoft", **claims)
+    assert (profile.provider_user_id, profile.email, profile.email_verified) == (
+        "provider-sub",
+        "",
+        False,
+    )
+
+
+async def test_microsoft_without_proof_signs_in_a_linked_user_and_refuses_a_new_one(
+    client, configured_providers, monkeypatch
+):
+    claims: dict[str, object] = {"email": "linked@example.com", "xms_edov": True}
+
+    async def exchange(**_kwargs):
+        return await _profile("microsoft", **claims)
+
+    monkeypatch.setattr(auth_providers, "_exchange_provider_code", exchange)
+
+    async def sign_in():
+        response = await client.get(
+            "/api/auth/oauth/microsoft/callback",
+            params={"state": await _provider_state(client, "microsoft"), "code": "code"},
+            follow_redirects=False,
+        )
+        client.cookies.clear()
+        return response
+
+    assert (await sign_in()).status_code == 302
+    del claims["xms_edov"]
+    assert (await sign_in()).status_code == 302
+    claims["sub"] = "someone-new"
+    refused = await sign_in()
+    assert refused.status_code == 400
+    assert "not linked yet" in refused.json()["detail"]
+    assert await _identity_count() == 1
+
+
+@pytest.mark.parametrize(
+    "assertion", [{"xms_edov": True}, {"xms_edov": "1"}, {"email_verified": True}]
+)
+async def test_microsoft_accepts_a_verified_email_and_only_that_one(assertion):
+    profile = await _profile(
+        "microsoft",
+        email="Person@Example.com",
+        preferred_username="someone-else@example.com",
+        **assertion,
+    )
+    assert (profile.email, profile.email_verified) == ("person@example.com", True)
+
+
+async def test_google_still_needs_email_verified_and_ignores_the_microsoft_claim():
+    for verified in (True, "true"):
+        profile = await _profile("google", email="person@example.com", email_verified=verified)
+        assert profile.email == "person@example.com"
+    for claims in ({}, {"email_verified": False}, {"xms_edov": True}):
+        with pytest.raises(auth_providers.ProviderAuthError):
+            await _profile("google", email="person@example.com", **claims)
