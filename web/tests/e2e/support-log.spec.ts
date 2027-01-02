@@ -127,6 +127,7 @@ for (const [failure, status, body] of [
     ).toEqual([
       { heading: "Account", buttons: [] },
       { heading: "Passkeys", buttons: ["Add passkey"] },
+      { heading: "Linked sign-ins", buttons: [] },
       { heading: "Sessions", buttons: ["Log out", "Sign out everywhere"] },
       { heading: "Account linking", buttons: ["Link an app"] },
       { heading: "Delete account", buttons: ["Delete account…"] },
