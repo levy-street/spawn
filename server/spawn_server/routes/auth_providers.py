@@ -520,6 +520,35 @@ async def _consume_state(
     return row
 
 
+def _proves_address(claim: ProviderProfile | AuthIdentity, user: User) -> bool:
+    """Whether the provider verified the account's own address, not just one."""
+    return claim.email_verified and claim.email.lower() == user.email.lower()
+
+
+def _is_the_mailbox_owners(identity: AuthIdentity, user: User) -> bool:
+    """Whether a linked sign-in belongs to whoever just proved the address.
+
+    Not for Microsoft: links from before its addresses needed proof are stored
+    as verified too. Where there is proof, the next sign-in links it again.
+    """
+    return identity.provider != "microsoft" and _proves_address(identity, user)
+
+
+async def remove_unproven_sign_ins(session: AsyncSession, user: User) -> list[AuthIdentity]:
+    """Unlink what somebody other than the mailbox's owner may have added.
+
+    The caller has moved the user's epoch in this transaction and commits it.
+    """
+    removed = [
+        identity
+        for identity in await linked_identities(session, user.id)
+        if not _is_the_mailbox_owners(identity, user)
+    ]
+    for identity in removed:
+        await session.delete(identity)
+    return removed
+
+
 async def _user_for_profile(
     *,
     session: AsyncSession,
@@ -562,7 +591,9 @@ async def _user_for_profile(
         # nothing to assert, and the claim on file is the one that was proved.
         # This also catches accounts linked before provider sign-ins were
         # trusted, which would otherwise stay stuck behind the gate forever.
-        if identity.email_verified and user.email_verified_at is None:
+        # Not for Microsoft, whose stored flag may predate its proof.
+        claim = profile if identity.provider == "microsoft" else identity
+        if user.email_verified_at is None and _proves_address(claim, user):
             user.email_verified_at = now
         await session.commit()
         return user
@@ -591,7 +622,19 @@ async def _user_for_profile(
                 select(User).where(func.lower(User.email) == profile.email.lower())
             )
         ).scalar_one_or_none()
-        if user is not None and profile.email_verified and user.email_verified_at is None:
+        if user is not None and not profile.email_verified:
+            # The address is all that names this account, and nobody proved it.
+            # With no account to open, an unproven one may still start its own,
+            # as it may with a password: that stays unverified, and adoption
+            # below takes it back for the address's owner.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{PROVIDER_DEFINITIONS[profile.provider].name} has not verified your email "
+                    "address, so it cannot sign you in to SPAWN D yet; sign in another way first"
+                ),
+            )
+        if user is not None and user.email_verified_at is None:
             # Adopting an account that exists but was never verified, on the
             # word of a provider that *has* verified this address.
             #
@@ -599,16 +642,18 @@ async def _user_for_profile(
             # to be the same person now signing in — planting an unverified
             # account under someone else's address and waiting for them to
             # arrive by provider is the standard pre-hijacking move. Retiring
-            # the password and bumping the epoch is what stops the plant from
-            # being worth anything: the address's real owner keeps the account,
-            # and anyone else is left holding a credential that no longer opens
-            # it. A local password set legitimately but never verified is lost
-            # here too, and recovering it is a password reset away.
+            # the password, bumping the epoch and dropping the sign-ins they may
+            # have linked is what stops the plant from being worth anything: the
+            # address's real owner keeps the account, and anyone else is left
+            # holding a credential that no longer opens it. A local password set
+            # legitimately but never verified is lost here too, and recovering it
+            # is a password reset away.
             user.password_hash = auth.hash_random_password()
             epoch = await advance_session_epoch(session, user.id, expected=user.session_epoch)
             # The session made here is under this epoch, not whatever is current
             # by the time it is issued.
             set_committed_value(user, "session_epoch", epoch)
+            await remove_unproven_sign_ins(session, user)
             adopted = True
         elif user is not None:
             await require_session_epoch(session, user.id, user.session_epoch)
@@ -636,7 +681,7 @@ async def _user_for_profile(
             invite.used_at = now
             invite.used_by_user_id = user.id
 
-    if profile.email_verified and user.email_verified_at is None:
+    if user.email_verified_at is None and _proves_address(profile, user):
         # The provider has already proved control of this address, which is a
         # stronger claim than a link clicked in an inbox — and on a relayed
         # Apple address the verification mail cannot arrive at all, so leaving

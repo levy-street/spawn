@@ -82,6 +82,9 @@ tests/          pytest; test_<module>.py mirrors the module it covers
   existing user, only while the epoch read beforehand is still current
   (`require_session_epoch`). That is what stops a provider callback in flight
   from outliving a removal or a password reset (`routes/auth_providers.py`).
+  A provider's address opens or verifies an existing account only when the
+  provider verified it and it is the account's own. Whatever newly proves the
+  owner and moves the epoch also calls `remove_unproven_sign_ins`.
 - A schema change: `models.py` plus an Alembic revision. Keep a single head —
   check `alembic heads` after any merge. Migrations run before the new server
   starts, so old code must tolerate the new schema (`docs/RELEASE.md`).

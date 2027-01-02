@@ -24,10 +24,10 @@ from .. import auth, email_templates, rate_limit, schemas
 from ..config import get_settings
 from ..db import get_session
 from ..mail import send_email
-from ..models import AuthIdentity, EmailToken, User
+from ..models import EmailToken, User
 from ..session_cutoff import advance_session_epoch
 from ..ws.daemon import end_user_sessions
-from .auth_providers import linked_identities, linked_sign_in
+from .auth_providers import linked_sign_in, remove_unproven_sign_ins
 
 log = logging.getLogger(__name__)
 
@@ -160,19 +160,6 @@ async def request_password_reset(
     return None
 
 
-def _is_the_mailbox_owners(identity: AuthIdentity, user: User) -> bool:
-    """Whether a linked sign-in belongs to whoever a password reset proved.
-
-    Not for Microsoft: links from before its addresses needed proof are stored
-    as verified too. Where there is proof, the next sign-in links it again.
-    """
-    return (
-        identity.provider != "microsoft"
-        and identity.email_verified
-        and identity.email.lower() == user.email.lower()
-    )
-
-
 @router.post("/password-reset/confirm", response_model=schemas.PasswordResetResponse)
 async def confirm_password_reset(
     body: schemas.PasswordResetConfirm,
@@ -188,13 +175,7 @@ async def confirm_password_reset(
     epoch = await advance_session_epoch(session, user.id)
     # A linked sign-in opens the account without the password, so one that
     # somebody else may have added goes with the sessions.
-    removed = [
-        identity
-        for identity in await linked_identities(session, user.id)
-        if not _is_the_mailbox_owners(identity, user)
-    ]
-    for identity in removed:
-        await session.delete(identity)
+    removed = await remove_unproven_sign_ins(session, user)
     # Reaching the mailbox proves control of the address.
     if user.email_verified_at is None:
         user.email_verified_at = datetime.now(UTC)
