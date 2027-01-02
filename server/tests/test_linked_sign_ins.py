@@ -321,7 +321,7 @@ async def test_a_returning_sign_in_overtaken_after_its_link_was_read_gets_nothin
     late = await _sign_in(client)
     assert pending == []
     assert late.status_code == 401
-    assert "set-cookie" not in late.headers
+    assert "spawn_session" not in late.headers.get("set-cookie", "")
     assert await _links() == ({("google", google["email"])} if kept else set())
 
 
@@ -345,7 +345,7 @@ async def test_a_first_sign_in_overtaken_after_its_account_was_read_gets_nothing
     late = await _sign_in(client)
     assert pending == []
     assert late.status_code == 401
-    assert "set-cookie" not in late.headers
+    assert "spawn_session" not in late.headers.get("set-cookie", "")
     assert await _links() == set()
     login = {"email": "by-email@example.com", "password": NEW_PASSWORD}
     assert (await client.post("/api/auth/login", json=login)).status_code == 200
@@ -406,7 +406,7 @@ async def test_a_link_gone_while_the_provider_answers_is_not_made_again(
     else:
         late = await _sign_in(client)
         assert "invite_required" in late.headers["location"]
-    assert "set-cookie" not in late.headers
+    assert "spawn_session" not in late.headers.get("set-cookie", "")
     assert await _links() == set()
 
 

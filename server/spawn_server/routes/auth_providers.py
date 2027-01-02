@@ -153,10 +153,13 @@ def _clean_code_challenge(challenge: str | None, method: str | None) -> str | No
     return challenge
 
 
+def _s256(value: str) -> str:
+    digest = hashlib.sha256(value.encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
 def _pkce_matches(challenge: str, verifier: str) -> bool:
-    digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    expected = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-    return secrets.compare_digest(expected, challenge)
+    return secrets.compare_digest(_s256(verifier), challenge)
 
 
 def _public_url(path: str = "") -> str:
@@ -288,6 +291,50 @@ def _epoch_of(secret: str) -> int:
     """Read it back. None at all means 0, as it does in a session token."""
     _, bound, epoch = secret.rpartition(".")
     return int(epoch) if bound else 0
+
+
+_FLOW_COOKIE_PREFIX = "spawn_oauth_"
+# Per provider. Starting one more drops the oldest.
+_MAX_FLOW_COOKIES = 8
+
+
+def _flow_cookie_name(state: str) -> str:
+    """One name per flow, so flows side by side do not overwrite each other."""
+    return f"{_FLOW_COOKIE_PREFIX}{_hash_state(state)[:16]}"
+
+
+def _flow_cookie_attributes(provider: ProviderId) -> dict[str, Any]:
+    """Apple answers with a cross-site POST, which only SameSite=None is sent
+    with, and browsers take that only with Secure. Plain http other than
+    localhost therefore cannot carry it; Apple accepts no such callback anyway.
+
+    The path covers the callback and, so that it can count them, the start.
+    """
+    apple = provider == "apple"
+    return {
+        "path": f"/api/auth/oauth/{provider}",
+        "httponly": True,
+        "samesite": "none" if apple else "lax",
+        "secure": apple or get_settings().public_url.startswith("https://"),
+    }
+
+
+def _require_starting_browser(cookies: dict[str, str], state: str) -> None:
+    """Let a callback finish only in the browser that `start` answered.
+
+    The state carries the hash of a secret that only that browser was given.
+    Nothing is read or written here, so a refusal leaves the flow usable.
+    """
+    secret = cookies.get(_flow_cookie_name(state), "")
+    expected = state.partition(".")[0]
+    if not secrets.compare_digest(_s256(secret).encode(), expected.encode("utf-8")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "this sign-in was not started in this browser, or it took too long; "
+                "go back to SPAWN D and start sign-in again"
+            ),
+        )
 
 
 async def _issue_exchange_code(
@@ -718,6 +765,7 @@ async def _user_for_profile(
 @router.get("/oauth/{provider}/start")
 async def provider_start(
     provider: ProviderId,
+    request: Request,
     return_to: str | None = Query(default="/"),
     redirect_uri: str | None = Query(default=None),
     invite: str | None = Query(default=None, max_length=256),
@@ -727,7 +775,9 @@ async def provider_start(
     user: User | None = Depends(auth.current_user_optional),
 ) -> RedirectResponse:
     config = _enabled_config(provider)
-    state = secrets.token_urlsafe(32)
+    # Dated, so the oldest can be told apart when there are too many.
+    browser_secret = f"{int(_now().timestamp())}.{secrets.token_urlsafe(32)}"
+    state = _s256(browser_secret)
     if user is not None:
         state = _with_epoch(state, user.session_epoch)
     settings = get_settings()
@@ -764,10 +814,24 @@ async def provider_start(
         # Apple requires form_post the moment any scope is requested, and then
         # delivers the result as a POST body rather than query parameters.
         params["response_mode"] = "form_post"
-    return RedirectResponse(
+    redirect = RedirectResponse(
         f"{config.definition.authorization_endpoint}?{urlencode(params)}",
         status_code=status.HTTP_302_FOUND,
     )
+    attributes = _flow_cookie_attributes(config.definition.id)
+    pending = sorted(
+        (name for name in request.cookies if name.startswith(_FLOW_COOKIE_PREFIX)),
+        key=lambda name: request.cookies[name],
+    )
+    for name in pending[: -(_MAX_FLOW_COOKIES - 1)]:
+        redirect.delete_cookie(name, **attributes)
+    redirect.set_cookie(
+        _flow_cookie_name(state),
+        browser_secret,
+        max_age=settings.oauth_provider_state_ttl_minutes * 60,
+        **attributes,
+    )
+    return redirect
 
 
 @router.get("/oauth/{provider}/callback")
@@ -781,6 +845,7 @@ async def provider_callback(
     return await _complete_callback(
         background_tasks=background_tasks,
         provider=provider,
+        cookies=request.cookies,
         values=dict(request.query_params),
         response=response,
         session=session,
@@ -799,13 +864,15 @@ async def provider_callback_post(
 
     No CSRF token guards this route and none can — the request is a cross-site
     form submission from Apple, by design. The `state` value consumed below is
-    what ties it to a flow this server started, and it is single-use.
+    what ties it to a flow this server started, and it is single-use; the cookie
+    checked against it ties it to the browser that started that flow.
     """
     form = await request.form()
     values = {key: str(value) for key, value in form.items() if isinstance(value, str)}
     return await _complete_callback(
         background_tasks=background_tasks,
         provider=provider,
+        cookies=request.cookies,
         values=values,
         response=response,
         session=session,
@@ -816,6 +883,7 @@ async def _complete_callback(
     *,
     background_tasks: BackgroundTasks,
     provider: ProviderId,
+    cookies: dict[str, str],
     values: dict[str, str],
     response: Response,
     session: AsyncSession,
@@ -834,6 +902,35 @@ async def _complete_callback(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="state and code are required",
         )
+    _require_starting_browser(cookies, state)
+    ended = Response()
+    ended.delete_cookie(_flow_cookie_name(state), **_flow_cookie_attributes(config.definition.id))
+    clear_cookie = ended.headers["set-cookie"]
+    try:
+        answer = await _finish_flow(
+            background_tasks=background_tasks,
+            config=config,
+            state=state,
+            code=code,
+            response=response,
+            session=session,
+        )
+    except HTTPException as e:
+        e.headers = {**(e.headers or {}), "set-cookie": clear_cookie}
+        raise
+    answer.headers.append("set-cookie", clear_cookie)
+    return answer
+
+
+async def _finish_flow(
+    *,
+    background_tasks: BackgroundTasks,
+    config: AuthProviderConfig,
+    state: str,
+    code: str,
+    response: Response,
+    session: AsyncSession,
+) -> Response:
     state_row = await _consume_state(session=session, provider=config.definition.id, state=state)
     try:
         profile = await _exchange_provider_code(config=config, code=code)
@@ -863,7 +960,7 @@ async def _complete_callback(
         # The app cannot read the cookie this would otherwise set: its sign-in
         # ran in a system web view with its own jar. Hand back a single-use code
         # instead and let it trade that for a token over the API, and set no
-        # cookie at all — nothing here is a browser session.
+        # session cookie — nothing here is a browser session.
         code = await _issue_exchange_code(
             session=session, user=user, code_challenge=state_row.code_challenge
         )
@@ -908,10 +1005,11 @@ async def provider_exchange(
     # attacker's account and possess that machine under it. Consuming the row
     # first would let a wrong guess burn the user's real code, so check before
     # marking it used, and mark it used on a failed verifier too so a bad code
-    # is spent either way.
-    if row.code_challenge is not None:
+    # is spent either way. An app that sends a verifier also sent a challenge, so
+    # a code without one came from a flow that app did not start.
+    if row.code_challenge is not None or body.code_verifier:
         verifier = body.code_verifier or ""
-        if not verifier or not _pkce_matches(row.code_challenge, verifier):
+        if not verifier or not _pkce_matches(row.code_challenge or "", verifier):
             row.used_at = _now()
             await session.commit()
             raise HTTPException(

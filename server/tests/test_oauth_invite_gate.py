@@ -237,4 +237,4 @@ class TestTheBrowserNeverSeesJson:
         assert r.status_code == 302
         assert r.headers["location"].startswith("spawn://auth/oauth?")
         assert "error=invite_required" in r.headers["location"]
-        assert "set-cookie" not in r.headers
+        assert "spawn_session" not in r.headers.get("set-cookie", "")

@@ -212,6 +212,10 @@ ${SPAWN_PUBLIC_URL}/api/auth/oauth/<provider>/callback
 For the manual local setup above, the Google callback is
 `http://localhost:3000/api/auth/oauth/google/callback`.
 
+A provider sign-in finishes only in the browser that started it, which is recognised by a cookie. So
+open SPAWN D, and point the phone and desktop apps, at the host name in `SPAWN_PUBLIC_URL`; a sign-in
+started under another host name is refused at the callback.
+
 A first Microsoft sign-in needs proof that the address is verified: an `xms_edov` claim, or a true
 `email_verified`. An `email` on its own is not accepted. As far as we know Microsoft sends `xms_edov`
 only in the ID token, while SPAWN D reads the userinfo endpoint, so new Microsoft users are refused

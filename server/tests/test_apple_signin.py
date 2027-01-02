@@ -191,6 +191,7 @@ class TestWebFlow:
 
     async def test_the_callback_accepts_a_post(self, client, monkeypatch):
         """Apple delivers form_post as a POST, so a GET-only callback 405s."""
+        client.base_url = "https://testserver"
         from urllib.parse import parse_qs, urlparse
 
         start = await client.get("/api/auth/oauth/apple/start", follow_redirects=False)
@@ -212,15 +213,16 @@ class TestWebFlow:
             follow_redirects=False,
         )
         assert response.status_code == 302
-        assert "set-cookie" in response.headers
+        assert "spawn_session=" in response.headers["set-cookie"]
 
         sm = get_sessionmaker()
         async with sm() as session:
             user = (await session.execute(select(User))).scalar_one()
             assert user.email == "web@example.com"
 
-    async def test_a_native_redirect_gets_a_code_and_no_cookie(self, client, monkeypatch):
+    async def test_a_native_redirect_gets_a_code_and_no_session_cookie(self, client, monkeypatch):
         """The app cannot read a cookie set on a system web view's jar."""
+        client.base_url = "https://testserver"
         from urllib.parse import parse_qs, urlparse
 
         start = await client.get(
@@ -248,7 +250,7 @@ class TestWebFlow:
         assert response.status_code == 302
         location = response.headers["location"]
         assert location.startswith("spawn://auth/oauth?")
-        assert "set-cookie" not in response.headers
+        assert "spawn_session" not in response.headers["set-cookie"]
 
         code = parse_qs(urlparse(location).query)["code"][0]
         exchanged = await client.post("/api/auth/oauth/exchange", json={"code": code})

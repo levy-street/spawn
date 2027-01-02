@@ -219,14 +219,18 @@ test("starting to scroll while an output pin is queued is not pulled back", asyn
     };
   });
 
-  await sendPty(page, "\x1b[12;1Hpin-race\r\n");
-  await page.waitForTimeout(50);
-  expect(
-    await page.evaluate(
-      () =>
-        (window as typeof window & { __heldFrameCount?: () => number }).__heldFrameCount?.() ?? 0,
-    ),
-  ).toBeGreaterThan(0);
+  // Output that is slow to arrive, or that finds a frame from before the hold
+  // still pending, queues nothing to hold. Send until a frame is held.
+  await expect(async () => {
+    await sendPty(page, "\x1b[12;1Hpin-race\r\n");
+    await page.waitForTimeout(50);
+    expect(
+      await page.evaluate(
+        () =>
+          (window as typeof window & { __heldFrameCount?: () => number }).__heldFrameCount?.() ?? 0,
+      ),
+    ).toBeGreaterThan(0);
+  }).toPass({ timeout: 10_000 });
 
   await page.mouse.wheel(0, -1_200);
   await page.waitForTimeout(50);
