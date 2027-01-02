@@ -72,6 +72,12 @@ export interface ToastOptions {
    * handler and this one is dropped.
    */
   onDismiss?: () => void;
+  /**
+   * Identity of the event this notice reports. Pushing the same event again
+   * rewrites its live notice even when the words have changed: the names in
+   * them can load between two deliveries of one event.
+   */
+  eventKey?: string;
 }
 
 type Toast = {
@@ -86,6 +92,9 @@ type Toast = {
   actions?: ToastAction[];
   progress?: ToastProgress;
   onDismiss?: () => void;
+  /** Every event this notice stands for: distinct ones that read the same
+   *  share a notice. */
+  eventKeys: string[];
   expiresAt: number;
   /** Playing its exit animation; removed a beat later. */
   leaving?: boolean;
@@ -121,16 +130,25 @@ function push(kind: ToastKind, message: string, options?: ToastOptions): number 
   const ttl = durationFor(kind, options);
   // A persistent notice never expires, so it carries no deadline to refresh.
   const expiresAt = options?.persistent ? Number.POSITIVE_INFINITY : now + ttl;
-  const duplicate = toasts.find(
-    (item) =>
-      !item.leaving &&
-      item.kind === kind &&
-      item.message === text &&
-      item.detail === options?.detail,
-  );
+  const eventKey = options?.eventKey;
+  const live = toasts.filter((item) => !item.leaving);
+  // Words before event, so a rewrite never leaves two notices reading the same.
+  const duplicate =
+    live.find(
+      (item) => item.kind === kind && item.message === text && item.detail === options?.detail,
+    ) ??
+    live.find(
+      (item) => item.kind === kind && eventKey !== undefined && item.eventKeys.includes(eventKey),
+    );
   if (duplicate) {
     // Refresh rather than repeat: the same event keeps one toast alive.
-    toasts = toasts.map((item) => (item === duplicate ? { ...item, expiresAt } : item));
+    let refreshed: Toast = { ...duplicate, expiresAt };
+    if (eventKey !== undefined) {
+      refreshed = duplicate.eventKeys.includes(eventKey)
+        ? { ...refreshed, ...options, message: text }
+        : { ...refreshed, eventKeys: [...duplicate.eventKeys, eventKey] };
+    }
+    toasts = toasts.map((item) => (item === duplicate ? refreshed : item));
     emit();
     return duplicate.id;
   }
@@ -146,6 +164,7 @@ function push(kind: ToastKind, message: string, options?: ToastOptions): number 
     actions: options?.actions,
     progress: options?.progress,
     onDismiss: options?.onDismiss,
+    eventKeys: eventKey === undefined ? [] : [eventKey],
     expiresAt,
   };
   // Keep the newest MAX_VISIBLE. Anything already on its way out does not
@@ -156,7 +175,6 @@ function push(kind: ToastKind, message: string, options?: ToastOptions): number 
   // condition someone still has to answer — an update waiting to be taken —
   // and losing it to a burst of five transient notices would silently drop
   // the only notice on screen that was asking a question.
-  const live = toasts.filter((item) => !item.leaving);
   const leaving = toasts.filter((item) => item.leaving);
   const candidates = [...live, entry];
   const sticky = candidates.filter((item) => item.persistent);
@@ -204,7 +222,10 @@ toast.error = (message: string, options?: ToastOptions): number => {
  * Unknown ids are ignored: the notice may have been dismissed by hand while
  * the work that owns it was still running.
  */
-toast.update = (id: number, patch: Partial<Omit<ToastOptions, "durationMs">>): void => {
+toast.update = (
+  id: number,
+  patch: Partial<Omit<ToastOptions, "durationMs" | "eventKey">>,
+): void => {
   const target = toasts.find((item) => item.id === id && !item.leaving);
   if (!target) return;
   toasts = toasts.map((item) => (item.id === id ? { ...item, ...patch } : item));

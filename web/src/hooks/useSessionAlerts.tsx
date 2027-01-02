@@ -117,6 +117,7 @@ async function deliverAlert(
 
   if (!hidden && prefs.toast) {
     toast(title, {
+      eventKey: alertKey(event),
       detail,
       durationMs: ALERT_TOAST_MS,
       onClick: () => surface.open(event.session_id, url),
