@@ -31,6 +31,7 @@ export const SETTINGS_PANELS = [
       "Signed in as",
       "Resend verification email",
       "Log out",
+      "Linked sign-ins",
       supportLogCopy.switchLabel,
       "Delete account…",
       "Type your email to confirm",

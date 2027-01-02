@@ -2,6 +2,7 @@ export const qk = {
   me: () => ["me"] as const,
   identityCode: () => ["identity-code"] as const,
   authConfig: () => ["auth-config"] as const,
+  linkedSignIns: (accountId: string) => ["linked-sign-ins", accountId] as const,
   release: () => ["release"] as const,
 
   hosts: () => ["hosts"] as const,

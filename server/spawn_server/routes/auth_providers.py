@@ -22,9 +22,10 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from .. import auth, invites, rate_limit, schemas
 from ..apple_identity import (
@@ -529,15 +530,26 @@ async def _user_for_profile(
     invite_code_hash: str | None = None,
 ) -> User:
     now = _now()
-    identity = (
+    if linked_user_id is not None:
+        # Held to the commit below, so the link is made by a live session or
+        # not at all.
+        await require_session_epoch(session, linked_user_id, linked_epoch)
+    on_file = (
         await session.execute(
-            select(AuthIdentity).where(
+            select(AuthIdentity, User)
+            .join(User, User.id == AuthIdentity.user_id)
+            .where(
                 AuthIdentity.provider == profile.provider,
                 AuthIdentity.provider_user_id == profile.provider_user_id,
             )
         )
-    ).scalar_one_or_none()
-    if identity is not None:
+    ).one_or_none()
+    if on_file is not None:
+        identity, user = on_file
+        # A link is only ever removed along with its user's epoch. The two were
+        # read together, so while that epoch is current the link still exists,
+        # and the session made from it ends with the next one.
+        await require_session_epoch(session, user.id, user.session_epoch)
         # An empty email means the provider simply did not resend it (Apple after
         # the first authorization), not that the account lost one — so keep what
         # is already on file rather than blanking it.
@@ -545,9 +557,6 @@ async def _user_for_profile(
             identity.email = profile.email
             identity.email_verified = profile.email_verified
         identity.last_login_at = now
-        user = await session.get(User, identity.user_id)
-        if user is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="user gone")
         # Reads the stored flag rather than this sign-in's, because Apple sends
         # the email only on a first authorization: a returning user arrives with
         # nothing to assert, and the claim on file is the one that was proved.
@@ -573,9 +582,6 @@ async def _user_for_profile(
     user: User | None = None
     adopted = False
     if linked_user_id is not None:
-        # Held to the commit below, so the link is made by a live session or
-        # not at all.
-        await require_session_epoch(session, linked_user_id, linked_epoch)
         user = await session.get(User, linked_user_id)
         if user is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="user gone")
@@ -599,8 +605,13 @@ async def _user_for_profile(
             # it. A local password set legitimately but never verified is lost
             # here too, and recovering it is a password reset away.
             user.password_hash = auth.hash_random_password()
-            await advance_session_epoch(session, user.id)
+            epoch = await advance_session_epoch(session, user.id, expected=user.session_epoch)
+            # The session made here is under this epoch, not whatever is current
+            # by the time it is issued.
+            set_committed_value(user, "session_epoch", epoch)
             adopted = True
+        elif user is not None:
+            await require_session_epoch(session, user.id, user.session_epoch)
     invite = None
     if user is None:
         # Creating an account, which is the moment the deployment's admission
@@ -644,9 +655,6 @@ async def _user_for_profile(
         )
     )
     await session.commit()
-    if linked_user_id is None:
-        # Not for a link: its session must not be handed a later epoch.
-        await session.refresh(user)
     if adopted:
         background_tasks.add_task(end_user_sessions, user.id, user.session_epoch)
     return user
@@ -915,3 +923,89 @@ async def apple_native_sign_in(
         access_token=auth.issue_access_token(user.id, user.session_epoch),
         user=schemas.UserOut.model_validate(user),
     )
+
+
+def linked_sign_in(identity: AuthIdentity) -> schemas.LinkedSignInOut:
+    definition = PROVIDER_DEFINITIONS.get(identity.provider)  # type: ignore[call-overload]
+    return schemas.LinkedSignInOut(
+        id=identity.id,
+        provider=identity.provider,
+        name=definition.name if definition else identity.provider,
+        email=identity.email,
+        created_at=_aware(identity.created_at),
+        last_login_at=_aware(identity.last_login_at) if identity.last_login_at else None,
+    )
+
+
+async def linked_identities(session: AsyncSession, user_id: str) -> list[AuthIdentity]:
+    rows = await session.scalars(
+        select(AuthIdentity)
+        .where(AuthIdentity.user_id == user_id)
+        .order_by(AuthIdentity.created_at, AuthIdentity.id)
+    )
+    return list(rows)
+
+
+@router.get("/linked-sign-ins", response_model=list[schemas.LinkedSignInOut])
+async def list_linked_sign_ins(
+    user: User = Depends(auth.current_user),
+    session: AsyncSession = Depends(get_session),
+) -> list[schemas.LinkedSignInOut]:
+    return [linked_sign_in(row) for row in await linked_identities(session, user.id)]
+
+
+def _password_refusal(code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_403_FORBIDDEN, content={"detail": message, "code": code}
+    )
+
+
+@router.post("/linked-sign-ins/{identity_id}/remove", response_model=schemas.SessionTokenResponse)
+async def remove_linked_sign_in(
+    identity_id: str,
+    body: schemas.LinkedSignInRemoveRequest,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(auth.current_user),
+    session: AsyncSession = Depends(get_session),
+) -> schemas.SessionTokenResponse | JSONResponse:
+    """Unlink one provider account and end every session but the caller's.
+
+    Nothing records which sign-in a session came from, so one made through this
+    link can only be ended along with the rest.
+
+    An account made by a provider has a password nobody knows. Without its last
+    link there would be no way in, so removing that one takes the password.
+    """
+    user_id = user.id
+    if body.password is not None:
+        # Per account, since the caller is signed in to it: an address can be
+        # changed at will.
+        await rate_limit.enforce_identifier(user_id, rate_limit.LOGIN)
+        if not auth.verify_password(body.password, user.password_hash):
+            return _password_refusal("password_incorrect", "That password is not correct.")
+    # First, for its lock: a second removal waits here, and then finds its
+    # session ended instead of counting a link that is about to go.
+    epoch = await advance_session_epoch(session, user_id, expected=user.session_epoch)
+    identities = await linked_identities(session, user_id)
+    identity = next((row for row in identities if row.id == identity_id), None)
+    if identity is None:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="This sign-in is not linked."
+        )
+    if len(identities) == 1 and body.password is None:
+        await session.rollback()
+        return _password_refusal(
+            "password_required",
+            "This is the last sign-in linked to your account, so removing it takes your account "
+            "password. If you have none, set one with a password reset, then try again.",
+        )
+    await session.delete(identity)
+    await session.commit()
+    background_tasks.add_task(end_user_sessions, user_id, epoch)
+    token = auth.issue_session_token(user_id, epoch)
+    auth.set_session_cookie(response, token)
+    request.state.session_renewal_token = None
+    return schemas.SessionTokenResponse(access_token=token)

@@ -2,6 +2,7 @@ import Constants from "expo-constants";
 import * as Notifications from "expo-notifications";
 import { Platform } from "react-native";
 
+import { authToken } from "@/data/api/auth-token";
 import { registerPushDevice, unregisterPushDevice } from "@/data/api/endpoints/notifications";
 
 /**
@@ -129,7 +130,11 @@ export async function registerForPushNotifications(
   }
 
   const browserDeviceId = options.browserDeviceId ?? null;
-  const key = `${token}:${browserDeviceId ?? ""}`;
+  // The server drops an account's registrations when its sessions end, so one
+  // made under an earlier session says nothing about this one.
+  const session = await authToken.get().catch(() => null);
+  if (session === null) return { status: "unavailable", reason: "Nobody is signed in." };
+  const key = `${token}:${browserDeviceId ?? ""}:${session}`;
   if (registeredKey === key) return { status: "registered", token };
 
   try {

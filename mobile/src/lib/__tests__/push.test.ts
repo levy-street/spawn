@@ -1,5 +1,6 @@
 import Constants from "expo-constants";
 
+import { authToken } from "@/data/api/auth-token";
 import { registerPushDevice, unregisterPushDevice } from "@/data/api/endpoints/notifications";
 import {
   registerForPushNotifications,
@@ -18,6 +19,7 @@ jest.mock("expo-notifications", () => ({
   setNotificationChannelAsync: jest.fn(),
   AndroidImportance: { HIGH: 4 },
 }));
+jest.mock("@/data/api/auth-token", () => ({ authToken: { get: jest.fn() } }));
 jest.mock("@/data/api/endpoints/notifications", () => ({
   registerPushDevice: jest.fn(),
   unregisterPushDevice: jest.fn(),
@@ -43,6 +45,7 @@ const DEVICE_ID = "00000000-0000-4000-8000-000000000123";
 
 beforeEach(() => {
   jest.clearAllMocks();
+  jest.mocked(authToken.get).mockResolvedValue("session-1");
   resetPushRegistration();
   withProjectId("project-abc");
 });
@@ -111,6 +114,25 @@ describe("registerForPushNotifications", () => {
     );
     // The same pairing again is a no-op: the server already knows.
     await registerForPushNotifications({ api, browserDeviceId: DEVICE_ID });
+    expect(registerPushDevice).toHaveBeenCalledTimes(2);
+  });
+
+  it("registers again under a new session, and not without one", async () => {
+    // The server dropped the registration when the old session ended.
+    const api = granted();
+    (registerPushDevice as jest.Mock).mockResolvedValue({ id: "d1" });
+    await registerForPushNotifications({ api });
+    await registerForPushNotifications({ api });
+    expect(registerPushDevice).toHaveBeenCalledTimes(1);
+
+    jest.mocked(authToken.get).mockResolvedValue("session-2");
+    await registerForPushNotifications({ api });
+    expect(registerPushDevice).toHaveBeenCalledTimes(2);
+
+    jest.mocked(authToken.get).mockResolvedValue(null);
+    await expect(registerForPushNotifications({ api })).resolves.toMatchObject({
+      status: "unavailable",
+    });
     expect(registerPushDevice).toHaveBeenCalledTimes(2);
   });
 

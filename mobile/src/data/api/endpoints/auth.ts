@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { authToken } from "@/data/api/auth-token";
 import { api } from "@/data/api/client";
 import { getBaseUrl } from "@/data/api/config";
@@ -11,6 +12,8 @@ import {
   EmailVerifyConfirmSchema,
   type HealthzResponse,
   HealthzResponseSchema,
+  type LinkedSignIn,
+  LinkedSignInSchema,
   type LoginRequest,
   LoginRequestSchema,
   type MeResponse,
@@ -21,6 +24,8 @@ import {
   PasswordResetConfirmSchema,
   type PasswordResetRequest,
   PasswordResetRequestSchema,
+  type PasswordResetResponse,
+  PasswordResetResponseSchema,
   type ProviderId,
   type SessionRenewResponse,
   SessionRenewResponseSchema,
@@ -110,6 +115,26 @@ export async function signOutEverywhere(): Promise<SignOutEverywhereResponse> {
   return result;
 }
 
+export function listLinkedSignIns(): Promise<LinkedSignIn[]> {
+  return api("/api/auth/linked-sign-ins", { schema: z.array(LinkedSignInSchema) });
+}
+
+/** Ends every other session. Refused with `password_required` for the last one. */
+export async function removeLinkedSignIn(
+  id: string,
+  password?: string,
+): Promise<SignOutEverywhereResponse> {
+  const credentials = await authToken.snapshot();
+  const result = await api(`/api/auth/linked-sign-ins/${pathPart(id)}/remove`, {
+    method: "POST",
+    body: jsonBody(password === undefined ? {} : { password }),
+    schema: SignOutEverywhereResponseSchema,
+  });
+  // As for signing out everywhere: the body is authoritative.
+  await authToken.setIfCurrent(result.access_token, credentials, "identity");
+  return result;
+}
+
 export function requestPasswordReset(body: PasswordResetRequest): Promise<void> {
   return api("/api/auth/password-reset/request", {
     method: "POST",
@@ -118,13 +143,13 @@ export function requestPasswordReset(body: PasswordResetRequest): Promise<void> 
   });
 }
 
-export function confirmPasswordReset(body: PasswordResetConfirm): Promise<TokenResponse> {
+export function confirmPasswordReset(body: PasswordResetConfirm): Promise<PasswordResetResponse> {
   return api("/api/auth/password-reset/confirm", {
     method: "POST",
     auth: false,
     replaceSession: true,
     body: jsonBody(PasswordResetConfirmSchema.parse(body)),
-    schema: TokenResponseSchema,
+    schema: PasswordResetResponseSchema,
   });
 }
 

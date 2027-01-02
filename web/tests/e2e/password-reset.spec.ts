@@ -79,3 +79,38 @@ test("a reset link with no token sends the user back to request one", async ({ p
   await expect(page.getByText(/missing its token/i)).toBeVisible();
   await expect(page.getByRole("link", { name: "Request a reset link" })).toBeVisible();
 });
+
+test("a reset names the sign-ins it removed before moving on", async ({ page }) => {
+  await page.route("**/api/auth/password-reset/confirm", async (route) => {
+    await route.fulfill({
+      status: 200,
+      json: {
+        access_token: "token",
+        user: {
+          id: "00000000-0000-4000-8000-000000000001",
+          email: "tester@example.com",
+          created_at: "2026-05-24T00:00:00Z",
+          email_verified_at: "2026-05-24T00:00:00Z",
+        },
+        removed_sign_ins: [
+          {
+            id: "00000000-0000-4000-8000-0000000000a2",
+            provider: "github",
+            name: "GitHub",
+            email: "someone@example.org",
+            created_at: "2026-05-25T12:00:00Z",
+            last_login_at: null,
+          },
+        ],
+      },
+    });
+  });
+  await page.goto("/reset-password?token=abcdefghijklmnopqrstuvwx");
+  await page.locator("#new-password").fill("a-long-enough-password");
+  await page.locator("#confirm-password").fill("a-long-enough-password");
+  await page.getByRole("button", { name: "Set new password" }).click();
+  await expect(page.getByRole("status")).toContainText("GitHub (someone@example.org)");
+  expect(new URL(page.url()).pathname).toBe("/reset-password");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.waitForURL((url) => !url.pathname.startsWith("/reset-password"), { timeout: 15_000 });
+});

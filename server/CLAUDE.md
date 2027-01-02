@@ -68,7 +68,7 @@ tests/          pytest; test_<module>.py mirrors the module it covers
   `receive_with_signal_pumps` beside its other pumps. Code that moves
   `users.session_epoch` does it with `advance_session_epoch`, which also drops
   what the old sessions left unfinished (provider states and codes, approved
-  host pairings), and calls `end_user_sessions` (`ws/daemon.py`) after the
+  host pairings) and switches off the account's push registrations, and calls `end_user_sessions` (`ws/daemon.py`) after the
   commit, and after the response when the caller gets a new token. It closes
   the sockets and then the peer connections to that user's hosts: the daemon
   deny-list gains one `epoch_deny_key` per epoch, and a daemon drops every
@@ -77,6 +77,11 @@ tests/          pytest; test_<module>.py mirrors the module it covers
   both frontends redial like any drop; the redial's token then gets in or is
   refused with 1008. Closing with 1008 directly would stop the live sockets of
   the very device that did the reset.
+- A linked sign-in (`AuthIdentity`) is deleted only in a transaction that moves
+  its user's epoch, and a session is made from one, or one is added to an
+  existing user, only while the epoch read beforehand is still current
+  (`require_session_epoch`). That is what stops a provider callback in flight
+  from outliving a removal or a password reset (`routes/auth_providers.py`).
 - A schema change: `models.py` plus an Alembic revision. Keep a single head —
   check `alembic heads` after any merge. Migrations run before the new server
   starts, so old code must tolerate the new schema (`docs/RELEASE.md`).

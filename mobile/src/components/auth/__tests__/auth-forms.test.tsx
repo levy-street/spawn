@@ -44,6 +44,8 @@ jest.mock("expo-router", () => ({
   }),
 }));
 
+const mockToastShow = jest.fn();
+jest.mock("@/components/ui/toast", () => ({ useToast: () => ({ show: mockToastShow }) }));
 jest.mock("@/data/api/endpoints/account", () => ({ getMe: jest.fn() }));
 jest.mock("@/data/api/endpoints/hosts", () => ({ listHosts: jest.fn() }));
 jest.mock("@/data/api/endpoints/auth", () => ({
@@ -193,6 +195,52 @@ describe("auth form wiring", () => {
       await waitFor(() => expect(screen.getByText(message)).toBeTruthy());
     },
   );
+
+  it.each([
+    ["says which sign-ins a reset removed", ["GitHub", "Microsoft"], true],
+    ["says nothing when it removed none", [], false],
+    ["says nothing for a server that does not tell", undefined, false],
+  ] as const)("%s", async (_name, removed, told) => {
+    mockToastShow.mockClear();
+    jest.mocked(confirmPasswordReset).mockResolvedValueOnce({
+      access_token: "fresh",
+      user: {
+        id: "11111111-1111-4111-8111-111111111111",
+        email: "owner@example.com",
+        created_at: "2026-01-01T00:00:00Z",
+        email_verified_at: "2026-01-01T00:00:00Z",
+        is_admin: false,
+      },
+      ...(removed === undefined
+        ? {}
+        : {
+            removed_sign_ins: removed.map((name) => ({
+              id: name,
+              provider: name.toLowerCase(),
+              name,
+              email: "someone@example.org",
+              created_at: "2026-01-01T00:00:00Z",
+              last_login_at: null,
+            })),
+          }),
+    });
+    const screen = await renderAuth(<ResetPasswordScreen token="valid-reset-token" />);
+    await fireEvent.changeText(screen.getByTestId("reset-new-password"), "123456789012");
+    await fireEvent.changeText(screen.getByTestId("reset-confirm-password"), "123456789012");
+    await fireEvent.press(screen.getByRole("button", { name: "Set new password" }));
+
+    await waitFor(() => expect(mockReplace).toHaveBeenCalledWith("/"));
+    expect(mockToastShow.mock.calls).toEqual(
+      told
+        ? [
+            [
+              "Linked sign-ins removed: GitHub, Microsoft",
+              expect.objectContaining({ persistent: true }),
+            ],
+          ]
+        : [],
+    );
+  });
 });
 
 describe("closed signup", () => {

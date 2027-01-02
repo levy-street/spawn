@@ -305,6 +305,8 @@ export interface AppMockOptions {
   deviceApproveError?: { status: number; code?: string; message?: string; detail?: unknown };
   /** False models a pre-Phase-D server. */
   signOutEverywhereAvailable?: boolean;
+  /** Linked provider sign-ins; null models a server without the route. */
+  linkedSignIns?: JsonRecord[] | null;
   agents?: unknown[];
   workspaceTemplates?: JsonRecord[];
   skills?: unknown[];
@@ -453,6 +455,7 @@ export async function mockApp(page: Page, options: AppMockOptions = {}): Promise
   };
   const hostList = store.hosts;
   const skillList = store.skills;
+  const linkedSignIns = [...(options.linkedSignIns ?? [])];
   const browserDeviceList: Array<Record<string, unknown>> = [
     ...(options.extraBrowserDevices ?? []),
   ];
@@ -1066,6 +1069,36 @@ export async function mockApp(page: Page, options: AppMockOptions = {}): Promise
         await json(route, { detail: "not found" }, 404);
         return;
       }
+      await json(route, { access_token: "fresh-session-token" });
+      return;
+    }
+    if (path === "/api/auth/linked-sign-ins" && method === "GET") {
+      if (options.linkedSignIns === null) await json(route, { detail: "Not Found" }, 404);
+      else await json(route, linkedSignIns);
+      return;
+    }
+    const unlinked = /^\/api\/auth\/linked-sign-ins\/([^/]+)\/remove$/.exec(path);
+    if (unlinked && method === "POST") {
+      const body = await readBody();
+      store.requests.auth.push({ path, ...body });
+      if (linkedSignIns.length === 1 && body.password !== "the-password") {
+        const wrong = body.password !== undefined;
+        await json(
+          route,
+          {
+            code: wrong ? "password_incorrect" : "password_required",
+            detail: wrong
+              ? "That password is not correct."
+              : "This is the last sign-in linked to your account, so removing it takes your account password. If you have none, set one with a password reset, then try again.",
+          },
+          403,
+        );
+        return;
+      }
+      linkedSignIns.splice(
+        linkedSignIns.findIndex((row) => row.id === unlinked[1]),
+        1,
+      );
       await json(route, { access_token: "fresh-session-token" });
       return;
     }
