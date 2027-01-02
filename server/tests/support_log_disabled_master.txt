@@ -53,6 +53,9 @@ FROM browser_devices
 WHERE browser_devices.owner_user_id = '<account>' AND browser_devices.revoked_at IS NOT NULL UNION SELECT revoked_browser_keys.public_key 
 FROM revoked_browser_keys 
 WHERE revoked_browser_keys.owner_user_id = '<account>'
+SELECT users.session_epoch 
+FROM users 
+WHERE users.id = '<account>'
 2 x driver rollback
 SELECT hosts.id 
 FROM hosts 

@@ -29,7 +29,7 @@ from ..apple_identity import (
 from ..config import Settings, get_settings
 from ..db import get_session
 from ..models import AuthIdentity, AuthProviderExchange, AuthProviderState, User
-from ..session_cutoff import publish_session_cutoff
+from ..ws.daemon import end_user_sessions
 
 ProviderId = Literal["google", "microsoft", "github", "apple"]
 
@@ -612,7 +612,7 @@ async def _user_for_profile(
     await session.commit()
     await session.refresh(user)
     if adopted:
-        await publish_session_cutoff(user.id, user.session_epoch)
+        await end_user_sessions(user.id, user.session_epoch)
     return user
 
 

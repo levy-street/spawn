@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from fastapi import WebSocketDisconnect
 
 from ..redis import get_backend
+from ..session_cutoff import session_is_fenced
 from .close_codes import WS_CLOSE_SUPERSEDED
 from .owner_dispatch import (
     OwnerResultEnvelope,
@@ -108,11 +109,14 @@ class BrowserConn:
     user_id: str
     session_id: str
     websocket: WebSocket
+    session_epoch: int = 0
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def send_text(self, payload: dict) -> None:
         async with self.send_lock:
+            if session_is_fenced(self.user_id, self.session_epoch):
+                return
             await _send_or_disconnect(
                 self.websocket,
                 json.dumps(payload, ensure_ascii=SIGNED_ENVELOPE_FIELD not in payload),
@@ -128,6 +132,7 @@ class HostBrowserConn:
     user_id: str
     host_id: str
     websocket: WebSocket
+    session_epoch: int = 0
     rtc_protocol_version: int = 1
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -148,6 +153,8 @@ class HostBrowserConn:
 
     async def send_text(self, payload: dict) -> None:
         async with self.send_lock:
+            if session_is_fenced(self.user_id, self.session_epoch):
+                return
             await _send_or_disconnect(
                 self.websocket,
                 json.dumps(payload, ensure_ascii=SIGNED_ENVELOPE_FIELD not in payload),

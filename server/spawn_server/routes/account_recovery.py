@@ -25,7 +25,7 @@ from ..config import get_settings
 from ..db import get_session
 from ..mail import send_email
 from ..models import EmailToken, User
-from ..session_cutoff import publish_session_cutoff
+from ..ws.daemon import end_user_sessions
 
 log = logging.getLogger(__name__)
 
@@ -178,7 +178,7 @@ async def confirm_password_reset(
     await session.refresh(user)
     # After the response, so this device has its new token before any socket it
     # already had open closes and redials.
-    background_tasks.add_task(publish_session_cutoff, user.id, user.session_epoch)
+    background_tasks.add_task(end_user_sessions, user.id, user.session_epoch)
 
     access_token = auth.issue_access_token(user.id, user.session_epoch)
     auth.set_session_cookie(response, auth.issue_session_token(user.id, user.session_epoch))

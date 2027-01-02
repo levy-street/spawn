@@ -1,4 +1,4 @@
-"""Open websockets end when the session they were opened with does."""
+"""Open websockets and peer connections end when the session behind them does."""
 
 from __future__ import annotations
 
@@ -7,13 +7,16 @@ import json
 from typing import Any
 
 import pytest
+from sqlalchemy import update
 
 from spawn_server import auth
 from spawn_server.db import get_sessionmaker
 from spawn_server.models import Host, Session, User
 from spawn_server.routes import account_recovery, auth_providers
 from spawn_server.routes import auth as auth_routes
+from spawn_server.session_cutoff import session_is_fenced
 from spawn_server.ws import alerts, browser, host
+from spawn_server.ws import daemon as daemon_mod
 
 PASSWORD = "passpasspass"
 KINDS = ("browser", "host", "alerts")
@@ -214,14 +217,14 @@ async def test_a_socket_on_the_new_token_survives_the_cutoff_that_follows_it(
     old = account.connect("alerts")
     assert await _answers(old)
     early: list[FakeWebSocket] = []
-    publish = auth_routes.publish_session_cutoff
+    end_sessions = auth_routes.end_user_sessions
 
     async def connect_first(user_id: str, epoch: int | None) -> None:
         early.append(account.connect("alerts", auth.issue_access_token(user_id, epoch or 0)))
         assert await _answers(early[0])
-        await publish(user_id, epoch)
+        await end_sessions(user_id, epoch)
 
-    monkeypatch.setattr(auth_routes, "publish_session_cutoff", connect_first)
+    monkeypatch.setattr(auth_routes, "end_user_sessions", connect_first)
     await _sign_out_everywhere(client, account)
 
     assert await _closed(old) == SESSION_ENDED
@@ -244,3 +247,236 @@ async def test_a_cutoff_while_the_socket_is_opening_is_not_missed(
     monkeypatch.setattr(module, "_resolve_user", resolve_then_reset)
     ws = account.connect(kind)
     assert await _closed(ws) == SESSION_ENDED
+
+
+class FakeDaemon:
+    """The daemon's rule for peers (`RevocationSet::absorb`, `daemon/src/run.rs`).
+
+    It drops every peer it has when a deny-list names a key it has not seen
+    since it started, and not otherwise. The server need not know the peers.
+    """
+
+    def __init__(self, account: Account) -> None:
+        self.account = account
+        self.denied: set[str] = set()
+        self.drops = 0
+        self.task: asyncio.Task[None] | None = None
+
+    async def register(self, live_bindings: list[dict[str, Any]] | None = None) -> None:
+        account = self.account
+        token = auth.issue_daemon_token(account.host_id, account.user_id)
+        self.ws = FakeWebSocket(token, "spawn.control.v3")
+        self.task = asyncio.create_task(daemon_mod.daemon_ws(self.ws, token=None))
+        self.send(
+            type="register",
+            host_name="box",
+            os="linux",
+            arch="x86_64",
+            version="test",
+            existing_sessions=[account.session_id],
+            supports_device_connections=True,
+            keeps_peers_across_reconnect=True,
+            live_bindings=live_bindings or [],
+        )
+        await self.wait_for("registered")
+        self.read()
+
+    def send(self, **frame: Any) -> None:
+        self.ws.queue({"type": "websocket.receive", "text": json.dumps(frame)})
+
+    def frames(self, kind: str) -> list[dict[str, Any]]:
+        return [frame for frame in self.ws.sent if frame["type"] == kind]
+
+    async def wait_for(self, kind: str) -> dict[str, Any]:
+        for _ in range(200):
+            if self.frames(kind):
+                return self.frames(kind)[-1]
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"the daemon was never sent {kind}")
+
+    def read(self) -> int:
+        """Apply what has arrived since the last call; how often peers were dropped."""
+        before = self.drops
+        for frame in self.ws.sent:
+            keys = set(frame.get("revoked_browser_keys") or ())
+            self.drops += bool(keys - self.denied)
+            self.denied |= keys
+        return self.drops - before
+
+    async def leave(self) -> None:
+        self.ws.queue({"type": "websocket.disconnect"})
+        assert self.task is not None
+        await asyncio.wait_for(self.task, timeout=2)
+
+
+@pytest.fixture
+async def daemons(accounts):
+    made: list[FakeDaemon] = []
+
+    async def make(email: str) -> FakeDaemon:
+        daemon = FakeDaemon(await accounts(email))
+        await daemon.register()
+        made.append(daemon)
+        return daemon
+
+    yield make
+    for daemon in made:
+        if daemon.task is not None and not daemon.task.done():
+            await daemon.leave()
+
+
+async def _session_status(account: Account) -> str | None:
+    async with get_sessionmaker()() as session:
+        row = await session.get(Session, account.session_id)
+        return row.status if row is not None else None
+
+
+@pytest.mark.parametrize(
+    "end_sessions",
+    [_password_reset, _sign_out_everywhere, _provider_adoption, _account_deletion],
+)
+async def test_every_peer_of_that_user_is_dropped_with_no_signaling_socket_open(
+    client, daemons, end_sessions
+):
+    victim = await daemons("peers@example.com")
+    bystander = await daemons("peers-bystander@example.com")
+
+    await end_sessions(client, victim.account)
+
+    assert victim.read() == 1
+    assert bystander.read() == 0
+    for daemon in (victim, bystander):
+        assert not daemon.frames("session.kill")
+    assert await _session_status(bystander.account) == "running"
+    if end_sessions is _account_deletion:
+        assert victim.ws.closed == (4001, "host revoked")
+    else:
+        assert victim.ws.closed is None
+        assert await _session_status(victim.account) == "running"
+        # Done once: what the daemon is told from now on changes nothing for it.
+        await daemon_mod.push_browser_pins(victim.account.host_id)
+        assert len(victim.frames("host.browser_pins")) == 2
+        assert victim.read() == 0
+    assert bystander.ws.closed is None
+
+
+async def test_a_host_that_was_away_drops_its_peers_once_when_it_returns(client, daemons):
+    daemon = await daemons("away@example.com")
+    account = daemon.account
+    metadata = {
+        "scope_type": "host",
+        "scope_id": account.host_id,
+        "protocol": "spawn.host.ctl",
+        "protocol_version": 1,
+    }
+    legacy = FakeWebSocket(account.token, "spawn.host.v1")
+    handler = host.host_ws(legacy, host_id=account.host_id, token=None, rtc_version=1)
+    account.open.append((legacy, asyncio.create_task(handler)))
+    legacy.queue(
+        {
+            "type": "websocket.receive",
+            "text": json.dumps(
+                {"type": "rtc.offer", "session_id": "peer", "sdp": "v=0\r\n", **metadata}
+            ),
+        }
+    )
+    offer = await daemon.wait_for("rtc.offer")
+    live = {
+        "session_id": "peer",
+        "binding_nonce": offer["binding_nonce"],
+        "binding_generation": offer["binding_generation"],
+        **metadata,
+    }
+    # The server holds on to this binding for a minute, so the daemon is told
+    # the peer is still good when it returns; only the deny-list ends it.
+    await daemon.leave()
+    await _sign_out_everywhere(client, account)
+    drops = daemon.drops
+    await daemon.register([live])
+    assert daemon.drops == drops + 1
+    assert not daemon.frames("rtc.close")
+
+    await daemon.leave()
+    await daemon.register()
+    assert daemon.drops == drops + 1
+
+
+async def test_an_offer_in_flight_is_never_answered_even_if_the_socket_stays_open(
+    client, daemons, monkeypatch
+):
+    async def never(_user: User) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(host, "watch_session_cutoff", never)
+    daemon = await daemons("in-flight@example.com")
+    account = daemon.account
+    ws = FakeWebSocket(account.token, "spawn.host.v1")
+    handler = host.host_ws(ws, host_id=account.host_id, token=None, rtc_version=1)
+    account.open.append((ws, asyncio.create_task(handler)))
+    metadata = {
+        "scope_type": "host",
+        "scope_id": account.host_id,
+        "protocol": "spawn.host.ctl",
+        "protocol_version": 1,
+    }
+
+    async def offer_and_answer(session_id: str, before_answer=None) -> bool:
+        offer = {"type": "rtc.offer", "session_id": session_id, "sdp": "v=0\r\n", **metadata}
+        ws.queue({"type": "websocket.receive", "text": json.dumps(offer)})
+        for _ in range(200):
+            offers = [o for o in daemon.frames("rtc.offer") if o["session_id"] == session_id]
+            if offers:
+                break
+            await asyncio.sleep(0.01)
+        if before_answer is not None:
+            await before_answer()
+        daemon.send(
+            type="rtc.answer",
+            session_id=session_id,
+            binding_nonce=offers[0]["binding_nonce"],
+            sdp="v=0\r\n",
+            **metadata,
+        )
+        for _ in range(30):
+            if any(f["type"] == "rtc.answer" and f["session_id"] == session_id for f in ws.sent):
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    assert await offer_and_answer("before")
+
+    async def reset() -> None:
+        await _sign_out_everywhere(client, account)
+
+    assert not await offer_and_answer("across", reset)
+    assert ws.closed is None
+    assert not await offer_and_answer("after")
+
+
+async def test_a_daemon_told_of_the_new_epoch_early_cannot_be_offered_to_again(client, daemons):
+    """It acts on the key once, so whoever hands it out first fences first."""
+    daemon = await daemons("early-key@example.com")
+    account = daemon.account
+    async with get_sessionmaker()() as session:
+        await session.execute(
+            update(User).where(User.id == account.user_id).values(session_epoch=1)
+        )
+        await session.commit()
+    assert not session_is_fenced(account.user_id, 0)
+    await daemon_mod.push_browser_pins(account.host_id)
+    assert daemon.read() == 1
+    assert session_is_fenced(account.user_id, 0)
+    assert not session_is_fenced(account.user_id, 1)
+
+
+async def test_a_daemon_that_could_not_be_told_is_made_to_register_again(
+    client, daemons, monkeypatch
+):
+    daemon = await daemons("untold@example.com")
+
+    async def unreadable(_host_id: str) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(daemon_mod, "_browser_pins_frame", unreadable)
+    await _sign_out_everywhere(client, daemon.account)
+    assert daemon.ws.closed is not None and daemon.ws.closed[0] == 4004

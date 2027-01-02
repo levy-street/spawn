@@ -4,28 +4,44 @@ A websocket proves its token once, when it opens. HTTP requests prove theirs
 every time, so without this a password reset or "sign out everywhere" would
 leave an already open socket in place for as long as it stayed connected.
 
-Whoever moves ``users.session_epoch`` or deletes a user calls
-``publish_session_cutoff`` after the commit. Every websocket that
-authenticates a user session runs ``watch_session_cutoff`` and passes the task
-to ``receive_with_signal_pumps``. Nothing polls: the watch subscribes first and
-then reads the epoch once, which covers a cutoff that lands while the socket
-is opening. A watch that stops for any other reason ends the socket as a lost
-subscription, so the client comes back and proves its token again.
+Whoever moves ``users.session_epoch`` calls
+``ws.daemon.end_user_sessions`` after the commit (account deletion, in
+``routes/auth.py``, takes the same steps itself, since its hosts are gone from
+the database by then). It ends two things, in this order:
 
-Daemon sockets carry host tokens, which have no epoch, and are not watched.
-Nor does this end a peer connection a browser already has with a host: that
-traffic never reaches the server, and removing the device is what cuts it off.
+1. The sockets. ``fence_sessions`` mutes every signaling socket of an earlier
+   epoch at once, so no answer to an offer still in flight can reach it. Then
+   ``publish_session_cutoff`` closes them: every websocket that authenticates a
+   user session runs ``watch_session_cutoff`` and passes the task to
+   ``receive_with_signal_pumps``. Nothing polls: the watch subscribes first and
+   then reads the epoch once, which covers a cutoff that lands while the socket
+   is opening. A watch that stops for any other reason ends the socket as a
+   lost subscription, so the client comes back and proves its token again.
+2. The peer connections, which carry terminals straight between a device and a
+   host. Only the daemon can end those. It drops every one it has, and checks
+   each new offer afresh, when its deny-list gains a key, so the epoch is part
+   of that list as ``epoch_deny_key``: a key nobody holds, new for each epoch.
+   A host that is away gets the list, and so the key, when it next registers.
+
+Daemon sockets carry host tokens, which have no epoch, and are not closed.
+Sessions and their workers are not touched.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import math
 from contextlib import suppress
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import select
 
+from .config import get_settings
 from .db import get_sessionmaker
 from .models import User
 from .redis import get_backend
@@ -37,12 +53,44 @@ class SessionEndedError(Exception):
     """The session this socket was opened with is no longer valid."""
 
 
+# The lowest epoch still valid, for each user whose epoch moved while this
+# process ran; infinity for a deleted one.
+_valid_from: dict[str, float] = {}
+
+
+def fence_sessions(user_id: str, epoch: int | None) -> None:
+    """Mute signaling sockets opened under an epoch before ``epoch`` (None: all)."""
+    valid_from = math.inf if epoch is None else epoch
+    _valid_from[user_id] = max(valid_from, _valid_from.get(user_id, 0))
+
+
+def session_is_fenced(user_id: str, epoch: int) -> bool:
+    return epoch < _valid_from.get(user_id, 0)
+
+
+def epoch_deny_key(user_id: str, epoch: int | None) -> str:
+    """The deny-list entry that makes a daemon drop peers from earlier epochs.
+
+    Always the same for one epoch, so a daemon that has dropped its peers for it
+    does not do so again at every reconnect. Derived from the server's secret,
+    so no device can hold the matching private key.
+    """
+    seed = hmac.new(
+        get_settings().jwt_secret.encode(),
+        f"spawn/epoch-deny-key/v1/{user_id}/{epoch}".encode(),
+        hashlib.sha256,
+    ).digest()
+    public = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+    return base64.urlsafe_b64encode(public).rstrip(b"=").decode()
+
+
 def session_cutoff_channel(user_id: str) -> str:
     return f"spawn:user:{user_id}:session-cutoff"
 
 
 async def publish_session_cutoff(user_id: str, epoch: int | None) -> None:
     """End sockets opened under an epoch before ``epoch``; None ends them all."""
+    fence_sessions(user_id, epoch)
     try:
         await get_backend().publish_channel(
             session_cutoff_channel(user_id), json.dumps({"epoch": epoch}).encode()

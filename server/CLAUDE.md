@@ -66,11 +66,15 @@ tests/          pytest; test_<module>.py mirrors the module it covers
 - A websocket that authenticates a user session runs
   `watch_session_cutoff(user)` (`session_cutoff.py`) and hands the task to
   `receive_with_signal_pumps` beside its other pumps. Code that moves
-  `users.session_epoch` or deletes a user calls `publish_session_cutoff` after
-  the commit, and after the response when the caller gets a new token. The
-  socket closes with 4011, which both frontends redial like any drop; the
-  redial's token then gets in or is refused with 1008. Closing with 1008
-  directly would stop the live sockets of the very device that did the reset.
+  `users.session_epoch` calls `end_user_sessions` (`ws/daemon.py`) after the
+  commit, and after the response when the caller gets a new token. It closes
+  the sockets and then the peer connections to that user's hosts: the daemon
+  deny-list gains one `epoch_deny_key` per epoch, and a daemon drops every
+  peer when that list gains a key. Account deletion does the same in
+  `routes/auth.py`. Sessions keep running. The socket closes with 4011, which
+  both frontends redial like any drop; the redial's token then gets in or is
+  refused with 1008. Closing with 1008 directly would stop the live sockets of
+  the very device that did the reset.
 - A schema change: `models.py` plus an Alembic revision. Keep a single head —
   check `alembic heads` after any merge. Migrations run before the new server
   starts, so old code must tolerate the new schema (`docs/RELEASE.md`).

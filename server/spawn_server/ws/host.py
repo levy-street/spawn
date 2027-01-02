@@ -642,6 +642,7 @@ async def host_ws(
         user_id=user.id,
         host_id=host_id,
         websocket=websocket,
+        session_epoch=user.session_epoch,
         rtc_protocol_version=rtc_version,
         accepted_at=accepted_at,
     )

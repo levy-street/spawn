@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
@@ -17,8 +18,9 @@ from ..config import get_settings
 from ..db import get_session
 from ..invites import is_first_account, redeem_invite, signup_is_open
 from ..models import AuthIdentity, Host, HostKeyClaim, User
-from ..session_cutoff import publish_session_cutoff
+from ..session_cutoff import epoch_deny_key, publish_session_cutoff
 from ..ws.broker import get_broker
+from ..ws.daemon import end_user_sessions
 from .account_recovery import send_verification_email
 
 router = APIRouter(prefix="/api", tags=["auth"])
@@ -184,7 +186,7 @@ async def sign_out_everywhere(
     await session.commit()
     # After the response, so this device has its new token before its own sockets
     # close and redial.
-    background_tasks.add_task(publish_session_cutoff, user.id, int(epoch))
+    background_tasks.add_task(end_user_sessions, user.id, int(epoch))
     token, _expires_at = _fresh_session(response, user.id, int(epoch))
     request.state.session_renewal_token = None
     return schemas.SessionTokenResponse(access_token=token)
@@ -255,6 +257,7 @@ async def delete_account(
     await session.execute(delete(User).where(User.id == owner))
     await session.commit()
     background_tasks.add_task(publish_session_cutoff, owner, None)
+    background_tasks.add_task(_close_daemon_sockets, owner, host_ids)
 
     response.delete_cookie(
         "spawn_session",
@@ -263,15 +266,21 @@ async def delete_account(
     )
     if file_ids:
         background_tasks.add_task(start_file_cleanup, store, file_ids)
-    if host_ids:
-        background_tasks.add_task(_close_daemon_sockets, host_ids)
 
 
-async def _close_daemon_sockets(host_ids: Sequence[str]) -> None:
+async def _close_daemon_sockets(owner: str, host_ids: Sequence[str]) -> None:
+    # Told to drop its peers first: a daemon that is only refused keeps them.
+    drop_peers = {
+        "type": "host.browser_pins",
+        "account_id": owner,
+        "revoked_browser_keys": [epoch_deny_key(owner, None)],
+    }
     for host_id in host_ids:
         try:
             daemon = get_broker().get_daemon_for_host(host_id)
             if daemon is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(daemon.send_text(drop_peers), timeout=1.0)
                 await asyncio.wait_for(
                     daemon.websocket.close(code=4001, reason="host revoked"), timeout=1.0
                 )

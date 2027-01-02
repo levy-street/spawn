@@ -316,7 +316,12 @@ async def browser_ws(
         session_status = session_row.status
 
     broker = get_broker()
-    conn = BrowserConn(user_id=user.id, session_id=pty_session_id, websocket=websocket)
+    conn = BrowserConn(
+        user_id=user.id,
+        session_id=pty_session_id,
+        websocket=websocket,
+        session_epoch=user.session_epoch,
+    )
     errors = ErrorFrameSender(conn.send_text)
     config_requests = FrameRateLimiter(RTC_CONFIG_REQUEST_MIN_INTERVAL_SECONDS)
     log.info("browser signaling attached session=%s user=%s", pty_session_id, user.id)

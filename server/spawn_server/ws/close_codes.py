@@ -5,8 +5,9 @@ fencing or consistency failure (database/Redis ownership disagreement, pool or
 bounded-send failure). ``4010`` means a Redis subscription ended and the peer
 must reconnect to subscribe again. ``4011`` means the session the socket was
 opened with has ended: clients redial it like any other drop, and the new
-socket either carries the replacement token or is refused with 1008. ``1012`` is reserved for server shutdown.
-Protocol/content errors keep their existing ``4003``/``4002`` meanings.
+socket either carries the replacement token or is refused with 1008. ``1012`` is
+reserved for server shutdown. Protocol/content errors keep their existing
+``4003``/``4002`` meanings.
 """
 
 WS_CLOSE_SUPERSEDED = 4000
