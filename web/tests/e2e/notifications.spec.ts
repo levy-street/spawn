@@ -150,6 +150,84 @@ test("a repeated frame for the same event does not stack a second toast", async 
   await expect(page.getByRole("status").filter({ hasText: "finished" })).toHaveCount(1);
 });
 
+/** The session on a tab that is not open, with its names held back until `load`. */
+async function mockNamesLoadingLate(page: Page): Promise<{ load: () => Promise<void> }> {
+  const tab = (id: string, name: string, tiles: unknown[]) => ({
+    id,
+    name,
+    host_id: null,
+    cwd: null,
+    layout: { version: 3, tiles },
+  });
+  await mockApp(page, {
+    sessions: [RUNNING_AGENT],
+    workspaces: [
+      workspace({
+        layout: {
+          version: 3,
+          active_tab: "tab-1",
+          tabs: [
+            tab("tab-1", "Tab 1", []),
+            tab("tab-2", "Tab 2", [{ session_id: SESSION_ID, x: 0, y: 0, w: 24, h: 24 }]),
+          ],
+        },
+      }),
+    ],
+  });
+  await page.routeWebSocket(/\/ws\/browser/, () => {});
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(/\/api\/(sessions|workspaces)(\?|$)/, async (route) => {
+    await held;
+    await route.fallback();
+  });
+  return {
+    load: async () => {
+      release();
+      // "Tab 2" wears its window's name once both lists are in.
+      await expect(page.getByRole("tab", { name: "api" })).toBeVisible();
+    },
+  };
+}
+
+test("a repeated frame rewrites its toast when the names loaded in between", async ({ page }) => {
+  const names = await mockNamesLoadingLate(page);
+  const push = await mockAlertSocket(page);
+  await page.goto(`/w/${WORKSPACE_ID}`);
+
+  const toast = page.getByRole("status").filter({ hasText: "finished" });
+  await push(finishedFrame());
+  await expect(toast).toContainText("Session 00000000");
+  await names.load();
+  await push(finishedFrame());
+
+  await expect(toast.filter({ hasText: "api" })).toHaveCount(1);
+  await expect(toast).toHaveCount(1);
+  // The action is the newer one too: the tab, not the standalone session page.
+  await toast.getByRole("button", { name: /^Go to / }).click();
+  await expect(page).toHaveURL(new RegExp(`tab=tab-2.*focus=${SESSION_ID}`));
+});
+
+test("different events that read the same share one toast", async ({ page }) => {
+  const names = await mockNamesLoadingLate(page);
+  const push = await mockAlertSocket(page);
+  await page.goto(`/w/${WORKSPACE_ID}`);
+
+  const toast = page.getByRole("status").filter({ hasText: "finished" });
+  const later = finishedFrame({ at: "2026-08-21T10:01:00+00:00" });
+  await push(finishedFrame());
+  await push(later);
+  await expect(toast).toContainText("Session 00000000");
+  await expect(toast).toHaveCount(1);
+  // That toast stands for both events, so a repeat of either rewrites it.
+  await names.load();
+  await push(later);
+  await expect(toast.filter({ hasText: "api" })).toHaveCount(1);
+  await expect(toast).toHaveCount(1);
+});
+
 test("a quiet agent is reported as waiting, not as finished", async ({ page }) => {
   await mockApp(page, { sessions: [RUNNING_AGENT] });
   const push = await mockAlertSocket(page);
