@@ -3333,6 +3333,9 @@ async def push_browser_pins(host_id: str) -> bool:
     return True
 
 
+END_SESSIONS_RETRY_SECONDS = (0.2, 1.0, 3.0)
+
+
 async def end_user_sessions(user_id: str, epoch: int) -> None:
     """End the sockets and peer connections of a user's sessions before ``epoch``.
 
@@ -3340,10 +3343,22 @@ async def end_user_sessions(user_id: str, epoch: int) -> None:
     """
 
     await publish_session_cutoff(user_id, epoch)
-    async with get_sessionmaker()() as session:
-        host_ids = (
-            await session.scalars(select(Host.id).where(Host.owner_user_id == user_id))
-        ).all()
+    for wait in (*END_SESSIONS_RETRY_SECONDS, None):
+        try:
+            async with get_sessionmaker()() as session:
+                host_ids = (
+                    await session.scalars(select(Host.id).where(Host.owner_user_id == user_id))
+                ).all()
+            break
+        except Exception as e:  # noqa: BLE001
+            if wait is None:
+                log.error(
+                    "peer connections of ended sessions were not closed; each host does it "
+                    "when it next registers: %s",
+                    type(e).__name__,
+                )
+                return
+            await asyncio.sleep(wait)
     for host_id in host_ids:
         try:
             delivered = await push_browser_pins(host_id)

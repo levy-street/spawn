@@ -6,17 +6,29 @@ import asyncio
 import json
 from typing import Any
 
+import httpx
 import pytest
-from sqlalchemy import update
+from fastapi import BackgroundTasks, Depends, Request
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from spawn_server import auth
-from spawn_server.db import get_sessionmaker
-from spawn_server.models import Host, Session, User
+from spawn_server.config import get_settings
+from spawn_server.db import get_session, get_sessionmaker
+from spawn_server.models import (
+    AuthIdentity,
+    AuthProviderExchange,
+    AuthProviderState,
+    Host,
+    Session,
+    User,
+)
 from spawn_server.routes import account_recovery, auth_providers
 from spawn_server.routes import auth as auth_routes
-from spawn_server.session_cutoff import session_is_fenced
+from spawn_server.session_cutoff import advance_session_epoch, session_is_fenced
 from spawn_server.ws import alerts, browser, host
 from spawn_server.ws import daemon as daemon_mod
+from tests import test_device as pairing
 
 PASSWORD = "passpasspass"
 KINDS = ("browser", "host", "alerts")
@@ -155,6 +167,7 @@ async def _sign_out_everywhere(client, account: Account) -> str | None:
 
 
 async def _provider_adoption(client, account: Account) -> str | None:
+    tasks = BackgroundTasks()
     async with get_sessionmaker()() as session:
         user = await auth_providers._user_for_profile(
             session=session,
@@ -165,7 +178,9 @@ async def _provider_adoption(client, account: Account) -> str | None:
                 email_verified=True,
             ),
             linked_user_id=None,
+            background_tasks=tasks,
         )
+        await tasks()
         return auth.issue_session_token(user.id, user.session_epoch)
 
 
@@ -480,3 +495,302 @@ async def test_a_daemon_that_could_not_be_told_is_made_to_register_again(
     monkeypatch.setattr(daemon_mod, "_browser_pins_frame", unreadable)
     await _sign_out_everywhere(client, daemon.account)
     assert daemon.ws.closed is not None and daemon.ws.closed[0] == 4004
+
+
+@pytest.mark.parametrize("module, kind", [(browser, "browser"), (host, "host")])
+async def test_a_signaling_socket_is_muted_even_while_it_stays_open(
+    client, accounts, monkeypatch, module, kind
+):
+    async def never(_user: User) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, "watch_session_cutoff", never)
+    account = await accounts("muted@example.com")
+    bystander = await accounts("not-muted@example.com")
+    ws, other = account.connect(kind), bystander.connect(kind)
+    assert await _answers(ws) and await _answers(other)
+    await asyncio.sleep(1.0)  # past the error-frame rate limit
+    token = await _sign_out_everywhere(client, account)
+    assert await _answers(other)
+    assert not await _answers(ws)
+    assert ws.closed is None
+    assert await _answers(account.connect(kind, token))
+
+
+@pytest.fixture
+def google(monkeypatch):
+    """Google sign-in, as the address and the hook the test puts in the dict."""
+    monkeypatch.setenv("SPAWN_GOOGLE_CLIENT_ID", "google-client")
+    monkeypatch.setenv("SPAWN_GOOGLE_CLIENT_SECRET", "google-secret")
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    answer: dict[str, Any] = {"email": "provider@example.com", "meanwhile": None}
+
+    async def exchange(**_kwargs):
+        if answer["meanwhile"] is not None:
+            await answer["meanwhile"]()
+        return auth_providers.ProviderProfile("google", "google-sub", answer["email"], True)
+
+    monkeypatch.setattr(auth_providers, "_exchange_provider_code", exchange)
+    yield answer
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+
+
+async def _start(client, token: str | None = None, **params: str) -> str:
+    started = await client.get(
+        "/api/auth/oauth/google/start",
+        params=params,
+        headers={"Authorization": f"Bearer {token}"} if token else {},
+    )
+    assert started.status_code == 302, started.text
+    return httpx.URL(started.headers["location"]).params["state"]
+
+
+async def _callback(client, state: str) -> httpx.Response:
+    response = await client.get(
+        "/api/auth/oauth/google/callback", params={"state": state, "code": "provider-code"}
+    )
+    client.cookies.clear()
+    return response
+
+
+async def _rows(model) -> list[Any]:
+    async with get_sessionmaker()() as session:
+        return list((await session.scalars(select(model))).all())
+
+
+async def _put_back(row: Any) -> None:
+    """The same row, committed by a request the epoch overtook."""
+    values = {c.name: getattr(row, c.name) for c in row.__table__.columns}
+    async with get_sessionmaker()() as session:
+        session.add(type(row)(**values))
+        await session.commit()
+
+
+ENDINGS = [_password_reset, _sign_out_everywhere]
+
+
+@pytest.mark.parametrize("end_sessions", ENDINGS)
+async def test_a_provider_link_ends_with_the_session_that_started_it(
+    client, accounts, google, end_sessions
+):
+    account = await accounts("link@example.com")
+    bystander = await accounts("link-bystander@example.com")
+    state = await _start(client, account.token)
+    (row,) = await _rows(AuthProviderState)
+    other = await _start(client, bystander.token)
+
+    await end_sessions(client, account)
+    assert [left.user_id for left in await _rows(AuthProviderState)] == [bystander.user_id]
+    assert (await _callback(client, state)).status_code == 400
+
+    await _put_back(row)
+    late = await _callback(client, state)
+    assert late.status_code == 401
+    assert "set-cookie" not in late.headers
+    assert await _rows(AuthIdentity) == []
+
+    assert (await _callback(client, other)).status_code == 302
+    assert [link.user_id for link in await _rows(AuthIdentity)] == [bystander.user_id]
+
+
+async def test_a_provider_link_is_refused_when_the_epoch_moves_during_it(client, accounts, google):
+    account = await accounts("link-late@example.com")
+    state = await _start(client, account.token)
+
+    async def reset() -> None:
+        await _password_reset(client, account)
+
+    google["meanwhile"] = reset
+    assert (await _callback(client, state)).status_code == 401
+    assert await _rows(AuthIdentity) == []
+
+
+async def test_a_link_just_made_is_not_handed_a_later_epoch(client, accounts, google, monkeypatch):
+    account = await accounts("link-then-move@example.com")
+    state = await _start(client, account.token)
+    commit = AsyncSession.commit
+
+    async def commit_then_move(self) -> None:
+        linking = any(isinstance(row, AuthIdentity) for row in self.new)
+        await commit(self)
+        if linking:
+            async with get_sessionmaker()() as other:
+                await advance_session_epoch(other, account.user_id)
+                await commit(other)
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_then_move)
+    linked = await _callback(client, state)
+    token = linked.cookies["spawn_session"]
+    me = await client.get("/api/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 401
+
+
+async def test_a_provider_link_started_on_a_later_epoch_completes(client, accounts, google):
+    account = await accounts("link-new@example.com")
+    token = await _sign_out_everywhere(client, account)
+    assert (await _callback(client, await _start(client, token))).status_code == 302
+    assert [link.user_id for link in await _rows(AuthIdentity)] == [account.user_id]
+
+
+@pytest.mark.parametrize("end_sessions", ENDINGS)
+async def test_a_native_sign_in_code_ends_with_the_epoch_it_was_made_in(
+    client, accounts, google, end_sessions
+):
+    account = await accounts("native@example.com")
+    google["email"] = account.email
+
+    async def native_code() -> str:
+        done = await _callback(client, await _start(client, redirect_uri="spawn://auth/oauth"))
+        return httpx.URL(done.headers["location"]).params["code"]
+
+    async def redeem(code: str) -> httpx.Response:
+        response = await client.post("/api/auth/oauth/exchange", json={"code": code})
+        client.cookies.clear()
+        return response
+
+    # The first sign-in verifies the address, and so moves the epoch itself.
+    account.token = (await redeem(await native_code())).json()["access_token"]
+    code = await native_code()
+    (row,) = [row for row in await _rows(AuthProviderExchange) if row.used_at is None]
+
+    await end_sessions(client, account)
+    assert await _rows(AuthProviderExchange) == []
+    await _put_back(row)
+    assert (await redeem(code)).status_code == 400
+    assert (await redeem(await native_code())).status_code == 200
+
+
+@pytest.fixture
+def overtaken(app):
+    """Every signed-in request finds its epoch moved right after it authenticated."""
+
+    async def resolve(request: Request, session=Depends(get_session)) -> User:
+        user = await auth.current_user(request, request.headers["authorization"], session=session)
+        async with get_sessionmaker()() as other:
+            await advance_session_epoch(other, user.id)
+            await other.commit()
+        return user
+
+    def start() -> None:
+        app.dependency_overrides[auth.current_user] = resolve
+
+    yield start
+    app.dependency_overrides.pop(auth.current_user, None)
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/api/auth/sign-out-everywhere", {}),
+        ("/api/account/delete", {"confirm_email": "overtaken@example.com", "password": PASSWORD}),
+    ],
+)
+async def test_a_request_the_epoch_overtook_ends_nothing(client, accounts, overtaken, path, body):
+    account = await accounts("overtaken@example.com")
+    overtaken()
+    response = await client.post(
+        path, json=body, headers={"Authorization": f"Bearer {account.token}"}
+    )
+    assert response.status_code == 401
+    assert "set-cookie" not in response.headers
+    (user,) = await _rows(User)
+    assert user.session_epoch == 1
+
+
+async def test_a_reset_does_not_land_on_an_epoch_another_request_just_reached(
+    client, accounts, monkeypatch
+):
+    account = await accounts("two-moves@example.com")
+    consume = account_recovery._consume_token
+    other: list[str | None] = []
+
+    async def overtaken_consume(session, token, purpose):
+        user = await consume(session, token, purpose)
+        await session.commit()
+        other.append(await _sign_out_everywhere(client, account))
+        return user
+
+    monkeypatch.setattr(account_recovery, "_consume_token", overtaken_consume)
+    new = await _password_reset(client, account)
+    client.cookies.clear()
+    statuses = [
+        (await client.get("/api/me", headers={"Authorization": f"Bearer {token}"})).status_code
+        for token in (account.token, other[0], new)
+    ]
+    assert statuses == [401, 401, 200]
+
+
+@pytest.mark.parametrize("when", ["approved before", "overtaken"])
+async def test_a_host_approved_by_an_ended_session_gets_no_token(client, overtaken, when):
+    user_id, headers = await pairing._signup(client, "host-approval@example.com")
+    device = await pairing._register_browser(client, user_id, headers)
+    public_key = pairing._public_key(5)
+    start = await pairing._start(client, public_key)
+    review = await pairing._review(client, start, headers)
+    if when == "overtaken":
+        overtaken()
+    approval = await pairing._approve(client, start, user_id, headers, review, device)
+    assert approval.status_code == (401 if when == "overtaken" else 200), approval.text
+    if when == "approved before":
+        ended = await client.post("/api/auth/sign-out-everywhere", headers=headers)
+        assert ended.status_code == 200
+    polled = await pairing._poll(client, start, public_key)
+    assert "access_token" not in polled.json()
+    async with get_sessionmaker()() as session:
+        assert await session.scalar(select(func.count(Host.id))) == 0
+
+
+@pytest.mark.parametrize("trigger", ["reset", "sign out", "adoption"])
+async def test_the_cutoff_runs_after_the_response(app, accounts, google, monkeypatch, trigger):
+    account = await accounts("ordered@example.com")
+    google["email"] = account.email
+    events: list[str] = []
+
+    async def cutoff(_user_id: str, _epoch: int) -> None:
+        events.append("cutoff")
+
+    for module in (account_recovery, auth_routes, auth_providers):
+        monkeypatch.setattr(module, "end_user_sessions", cutoff)
+
+    async def recording(scope, receive, send) -> None:
+        async def record(message) -> None:
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                events.append("response")
+
+        await app(scope, receive, record)
+
+    transport = httpx.ASGITransport(app=recording)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+        if trigger == "reset":
+            await _password_reset(http, account)
+        elif trigger == "sign out":
+            await _sign_out_everywhere(http, account)
+        else:
+            state = await _start(http)
+            events.clear()
+            assert (await _callback(http, state)).status_code == 302
+    assert events == ["response", "cutoff"]
+
+
+@pytest.mark.parametrize("failures, told", [(2, True), (99, False)])
+async def test_the_host_lookup_is_retried_and_its_failure_is_logged(
+    client, daemons, monkeypatch, caplog, failures, told
+):
+    daemon = await daemons("lookup@example.com")
+    daemon.read()
+    left = failures
+
+    def unreliable():
+        nonlocal left
+        if left:
+            left -= 1
+            raise TimeoutError
+        return get_sessionmaker()
+
+    monkeypatch.setattr(daemon_mod, "END_SESSIONS_RETRY_SECONDS", (0, 0, 0))
+    monkeypatch.setattr(daemon_mod, "get_sessionmaker", unreliable)
+    await _sign_out_everywhere(client, daemon.account)
+    monkeypatch.undo()
+    assert bool(daemon.read()) is told
+    assert ("peer connections of ended sessions were not closed" in caplog.text) is not told

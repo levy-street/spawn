@@ -25,6 +25,7 @@ from ..config import get_settings
 from ..db import get_session
 from ..mail import send_email
 from ..models import EmailToken, User
+from ..session_cutoff import advance_session_epoch
 from ..ws.daemon import end_user_sessions
 
 log = logging.getLogger(__name__)
@@ -170,7 +171,7 @@ async def confirm_password_reset(
     # Evict every existing session. A reset is what someone does when they
     # believe an attacker has access; leaving the attacker's session alive
     # would make the whole ceremony theatre.
-    user.session_epoch = int(user.session_epoch or 0) + 1
+    epoch = await advance_session_epoch(session, user.id)
     # Reaching the mailbox proves control of the address.
     if user.email_verified_at is None:
         user.email_verified_at = datetime.now(UTC)
@@ -178,10 +179,10 @@ async def confirm_password_reset(
     await session.refresh(user)
     # After the response, so this device has its new token before any socket it
     # already had open closes and redials.
-    background_tasks.add_task(end_user_sessions, user.id, user.session_epoch)
+    background_tasks.add_task(end_user_sessions, user.id, epoch)
 
-    access_token = auth.issue_access_token(user.id, user.session_epoch)
-    auth.set_session_cookie(response, auth.issue_session_token(user.id, user.session_epoch))
+    access_token = auth.issue_access_token(user.id, epoch)
+    auth.set_session_cookie(response, auth.issue_session_token(user.id, epoch))
     return schemas.TokenResponse(
         access_token=access_token, user=schemas.UserOut.model_validate(user)
     )

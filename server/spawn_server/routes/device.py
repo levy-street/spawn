@@ -20,6 +20,7 @@ from ..host_pair_approval import verify_host_pair_approval_proof
 from ..host_pair_possession import verify_host_pair_possession_proof
 from ..models import BrowserDevice, DeviceCode, Host, HostBrowserPin, User
 from ..pin_liveness import live_browser_device_id_set
+from ..session_cutoff import require_session_epoch
 
 router = APIRouter(prefix="/api/auth/device", tags=["device"])
 
@@ -821,7 +822,7 @@ async def device_approve(
             detail="host identity changed since review; review the device code again",
         )
 
-    user_id = user.id
+    user_id, session_epoch = user.id, user.session_epoch
     verify_host_pair_approval_proof(
         user_id=user_id,
         approval_nonce_wire=body.approval_nonce,
@@ -877,6 +878,7 @@ async def device_approve(
         await session.commit()
         raise HTTPException(status_code=409, detail="host key is already paired")
 
+    await require_session_epoch(session, user_id, session_epoch)
     approved = await session.execute(
         update(DeviceCode)
         .where(

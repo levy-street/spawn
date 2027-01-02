@@ -117,6 +117,7 @@ FROM hosts
 WHERE hosts.owner_user_id = '<account>'
 BEGIN 
 DELETE FROM host_key_claims WHERE host_key_claims.owner_user_id = '<account>'
+UPDATE users SET session_epoch=users.session_epoch WHERE users.id = '<account>' AND users.session_epoch = 0 RETURNING id
 51 x DELETE FROM users WHERE users.id = '<account>'
 driver commit
 COMMIT

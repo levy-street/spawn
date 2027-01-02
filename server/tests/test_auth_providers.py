@@ -460,9 +460,42 @@ async def _profile(provider: str, **claims: object) -> ProviderProfile:
         {"upn": "person@example.com", "email_verified": True},
     ],
 )
-async def test_microsoft_refuses_an_address_nothing_vouches_for(claims):
-    with pytest.raises(auth_providers.ProviderAuthError, match="did not return a verified email"):
-        await _profile("microsoft", **claims)
+async def test_microsoft_passes_on_no_address_that_nothing_vouches_for(claims):
+    profile = await _profile("microsoft", **claims)
+    assert (profile.provider_user_id, profile.email, profile.email_verified) == (
+        "provider-sub",
+        "",
+        False,
+    )
+
+
+async def test_microsoft_without_proof_signs_in_a_linked_user_and_refuses_a_new_one(
+    client, configured_providers, monkeypatch
+):
+    claims: dict[str, object] = {"email": "linked@example.com", "xms_edov": True}
+
+    async def exchange(**_kwargs):
+        return await _profile("microsoft", **claims)
+
+    monkeypatch.setattr(auth_providers, "_exchange_provider_code", exchange)
+
+    async def sign_in():
+        response = await client.get(
+            "/api/auth/oauth/microsoft/callback",
+            params={"state": await _provider_state(client, "microsoft"), "code": "code"},
+            follow_redirects=False,
+        )
+        client.cookies.clear()
+        return response
+
+    assert (await sign_in()).status_code == 302
+    del claims["xms_edov"]
+    assert (await sign_in()).status_code == 302
+    claims["sub"] = "someone-new"
+    refused = await sign_in()
+    assert refused.status_code == 400
+    assert "not linked yet" in refused.json()["detail"]
+    assert await _identity_count() == 1
 
 
 @pytest.mark.parametrize(

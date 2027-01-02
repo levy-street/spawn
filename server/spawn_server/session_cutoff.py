@@ -4,7 +4,8 @@ A websocket proves its token once, when it opens. HTTP requests prove theirs
 every time, so without this a password reset or "sign out everywhere" would
 leave an already open socket in place for as long as it stayed connected.
 
-Whoever moves ``users.session_epoch`` calls
+Whoever moves ``users.session_epoch`` does it with ``advance_session_epoch``,
+which also drops what those sessions had started and not finished, and calls
 ``ws.daemon.end_user_sessions`` after the commit (account deletion, in
 ``routes/auth.py``, takes the same steps itself, since its hosts are gone from
 the database by then). It ends two things, in this order:
@@ -39,11 +40,13 @@ import math
 from contextlib import suppress
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from sqlalchemy import select
+from fastapi import HTTPException, status
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
 from .db import get_sessionmaker
-from .models import User
+from .models import AuthProviderExchange, AuthProviderState, DeviceCode, User
 from .redis import get_backend
 
 log = logging.getLogger("spawn.session.cutoff")
@@ -51,6 +54,61 @@ log = logging.getLogger("spawn.session.cutoff")
 
 class SessionEndedError(Exception):
     """The session this socket was opened with is no longer valid."""
+
+
+async def advance_session_epoch(
+    session: AsyncSession, user_id: str, *, expected: int | None = None
+) -> int:
+    """Move a user to the next epoch, in the caller's transaction, and return it.
+
+    ``expected`` is the epoch the request authenticated with, for a caller whose
+    only authority is its session: once that has ended, it cannot move the
+    epoch again and be handed a session under the new one.
+
+    The rows deleted here each turn into access later without asking for a
+    session again. What is being started at this very moment is not here to
+    delete, so each of them is also refused by its epoch when it is used or
+    made: see ``require_session_epoch``, and the provider states and codes.
+    """
+    move = update(User).where(User.id == user_id)
+    if expected is not None:
+        move = move.where(User.session_epoch == expected)
+    epoch = await session.scalar(
+        move.values(session_epoch=User.session_epoch + 1)
+        .returning(User.session_epoch)
+        .execution_options(synchronize_session=False)
+    )
+    if epoch is None:
+        raise _session_ended()
+    for unfinished in (
+        delete(AuthProviderState).where(AuthProviderState.user_id == user_id),
+        delete(AuthProviderExchange).where(AuthProviderExchange.user_id == user_id),
+        delete(DeviceCode).where(DeviceCode.user_id == user_id, DeviceCode.status == "approved"),
+    ):
+        await session.execute(unfinished.execution_options(synchronize_session=False))
+    return int(epoch)
+
+
+async def require_session_epoch(session: AsyncSession, user_id: str, epoch: int) -> None:
+    """Refuse unless ``epoch`` is current, and keep it so until the commit.
+
+    A write, so that it takes the row lock ``advance_session_epoch`` needs.
+    """
+    held = await session.scalar(
+        update(User)
+        .where(User.id == user_id, User.session_epoch == epoch)
+        .values(session_epoch=User.session_epoch)
+        .returning(User.id)
+        .execution_options(synchronize_session=False)
+    )
+    if held is None:
+        raise _session_ended()
+
+
+def _session_ended() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED, detail="session ended; sign in again"
+    )
 
 
 # The lowest epoch still valid, for each user whose epoch moved while this

@@ -9,7 +9,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,7 +18,12 @@ from ..config import get_settings
 from ..db import get_session
 from ..invites import is_first_account, redeem_invite, signup_is_open
 from ..models import AuthIdentity, Host, HostKeyClaim, User
-from ..session_cutoff import epoch_deny_key, publish_session_cutoff
+from ..session_cutoff import (
+    advance_session_epoch,
+    epoch_deny_key,
+    publish_session_cutoff,
+    require_session_epoch,
+)
 from ..ws.broker import get_broker
 from ..ws.daemon import end_user_sessions
 from .account_recovery import send_verification_email
@@ -174,20 +179,12 @@ async def sign_out_everywhere(
     user: User = Depends(auth.current_user),
     session: AsyncSession = Depends(get_session),
 ) -> schemas.SessionTokenResponse:
-    epoch = (
-        await session.execute(
-            update(User)
-            .where(User.id == user.id)
-            .values(session_epoch=User.session_epoch + 1)
-            .returning(User.session_epoch)
-            .execution_options(synchronize_session=False)
-        )
-    ).scalar_one()
+    epoch = await advance_session_epoch(session, user.id, expected=user.session_epoch)
     await session.commit()
     # After the response, so this device has its new token before its own sockets
     # close and redial.
-    background_tasks.add_task(end_user_sessions, user.id, int(epoch))
-    token, _expires_at = _fresh_session(response, user.id, int(epoch))
+    background_tasks.add_task(end_user_sessions, user.id, epoch)
+    token, _expires_at = _fresh_session(response, user.id, epoch)
     request.state.session_renewal_token = None
     return schemas.SessionTokenResponse(access_token=token)
 
@@ -250,10 +247,12 @@ async def delete_account(
     from ..support_log_files import get_store
     from ..support_log_retention import account_file_ids, start_file_cleanup
 
-    owner = user.id
+    # Read now: a failed file lookup below rolls back and expires the user.
+    owner, session_epoch = user.id, user.session_epoch
     store = get_store(request.app)
     file_ids = await account_file_ids(session, owner) if store is not None else ()
     await session.execute(delete(HostKeyClaim).where(HostKeyClaim.owner_user_id == owner))
+    await require_session_epoch(session, owner, session_epoch)
     await session.execute(delete(User).where(User.id == owner))
     await session.commit()
     background_tasks.add_task(publish_session_cutoff, owner, None)

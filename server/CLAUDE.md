@@ -66,7 +66,9 @@ tests/          pytest; test_<module>.py mirrors the module it covers
 - A websocket that authenticates a user session runs
   `watch_session_cutoff(user)` (`session_cutoff.py`) and hands the task to
   `receive_with_signal_pumps` beside its other pumps. Code that moves
-  `users.session_epoch` calls `end_user_sessions` (`ws/daemon.py`) after the
+  `users.session_epoch` does it with `advance_session_epoch`, which also drops
+  what the old sessions left unfinished (provider states and codes, approved
+  host pairings), and calls `end_user_sessions` (`ws/daemon.py`) after the
   commit, and after the response when the caller gets a new token. It closes
   the sockets and then the peer connections to that user's hosts: the daemon
   deny-list gains one `epoch_deny_key` per epoch, and a daemon drops every

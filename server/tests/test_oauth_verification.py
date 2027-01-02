@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from fastapi import BackgroundTasks
 from sqlalchemy import select
 
 from spawn_server import auth
@@ -25,7 +26,10 @@ async def _link(profile: ProviderProfile, linked_user_id: str | None = None) -> 
     sm = get_sessionmaker()
     async with sm() as session:
         return await _user_for_profile(
-            session=session, profile=profile, linked_user_id=linked_user_id
+            session=session,
+            profile=profile,
+            linked_user_id=linked_user_id,
+            background_tasks=BackgroundTasks(),
         )
 
 
